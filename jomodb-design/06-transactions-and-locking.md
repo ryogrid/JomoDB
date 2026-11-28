@@ -1,0 +1,180 @@
+# 06. Transactions and Locking
+
+## 1. Transaction lifecycle
+
+A transaction is created by `Db.Begin`, which allocates a transaction ID
+from the `Db` atomic counter and returns a `Tx` object in state
+**active**. From active, exactly one terminal transition happens:
+
+- `Tx.Commit()` -> **committed**: append the Commit record, flush the WAL
+  past it, release all locks, discard the write set.
+- `Tx.Rollback()` -> **aborted**: undo the write set (section 4), append
+  an Abort record, release all locks.
+- A no-wait lock conflict, a `BufferFull` from the buffer pool, or an I/O
+  error during any operation -> **aborted**, forced: the library performs
+  the same steps as rollback immediately (R16), and the operation that
+  triggered the abort returns `TxAborted` (or the I/O error code)
+  instead of its normal result.
+
+After the terminal transition the `Tx` object is inert: every method on
+it returns `TxNotActive`. A `Tx` object is never reused for a second
+transaction; `Db.Begin` makes a new one. If a `Tx` object is dropped
+while still active (the owner forgot to finish it), finalization rolls
+it back — an active transaction must never leak locks. (If Mojo
+finalization timing makes this unreliable in a given build, `Db.Close`
+also force-rolls-back every still-active transaction it knows about;
+`Db` keeps a registry of live `Tx` objects for this purpose.)
+
+## 2. The lock manager
+
+### 2.1 What is locked
+
+Locks are per **key** (the exact key byte string). There are no range
+locks, no table locks, and no intention locks — the single namespace and
+key-level granularity keep the lock table simple:
+
+- `Get(key)`: **shared** lock on `key`.
+- `Put(key, ...)`, `Delete(key)`: **exclusive** lock on `key`.
+- `ScanRange(start, end)`: **shared** lock on each key actually returned,
+  acquired as the scan visits it (see section 6 for the phantom
+  consequence).
+- Existence checks inside `Put`/`Delete` are covered by the exclusive
+  lock on that key; no separate lock is taken for "the gap".
+
+### 2.2 Lock table
+
+A hash map from key bytes to a lock entry:
+
+```
+LockEntry {
+  holders: small list of (txnID, mode)   # mode in {S, X}
+  # no wait queue exists — no-wait means nobody ever queues
+}
+```
+
+An entry with no holders is removed from the map. The whole table is
+guarded by the lock manager mutex; grant checks and releases are single
+critical sections. Lock counts are tiny per transaction (one per key
+touched), so holder lists are simple arrays scanned linearly.
+
+### 2.3 Grant rule (no-wait)
+
+A request `(txn, key, mode)` is granted iff for every current holder
+`(other, otherMode)` with `other != txn`: not (mode = X or otherMode =
+X). Re-requesting a lock the transaction already holds succeeds
+trivially; upgrading S -> X succeeds iff the transaction is the only
+holder. If the request is not grantable, it is denied **immediately** —
+the requesting transaction is aborted (section 3). There is no waiting,
+no queueing, and no deadlock detection, because a system in which no one
+waits cannot deadlock (R15).
+
+### 2.4 Strictness and two-phase discipline
+
+- Locks are acquired on first access to a key and **never released
+  before the transaction's terminal transition** (strict 2PL). Release
+  happens in one step at commit/rollback, under the lock manager mutex,
+  iterating the transaction's lock list.
+- Because locks are held to the end, no other transaction can read or
+  write a key this transaction has written (its X lock blocks both),
+  and this transaction never reads another's uncommitted data (their X
+  lock blocks its S request — which under no-wait means this
+  transaction aborts rather than waiting; that is the specified
+  behaviour of SS2PL-NoWait, not an accident).
+
+## 3. Abort semantics (R16)
+
+When any operation of an active transaction cannot proceed — lock
+conflict, `BufferFull`, I/O error — the library, before returning the
+error code to the caller:
+
+1. Marks the transaction aborted (no further operations will run).
+2. Rolls back its write set (section 4).
+3. Appends an Abort record (section 5 of `05-wal-and-recovery.md` for
+   the flush discipline).
+4. Releases all its locks.
+5. Returns `TxAborted` for a lock conflict (the caller is told the
+   transaction aborted, per R16), or the specific error code for other
+   causes (`BufferFull`, `IoError`), with the transaction equally dead.
+
+The caller may then start a fresh transaction with `Db.Begin` and retry
+the whole unit of work if it wishes; retry policy is the application's
+business, the library never retries internally.
+
+## 4. Runtime rollback (undo)
+
+The transaction's write set is the in-memory list of (key, before-image)
+pairs recorded at each `Put`/`Delete` (`05-wal-and-recovery.md` section
+3, step 3). Rollback processes it in reverse order and for each entry
+applies the before-image through the tree: restore the old value, or
+delete the key if it did not exist before. Reverse order matters when a
+transaction wrote the same key several times: the earliest before-image
+is the true pre-transaction state.
+
+Rollback uses raw tree operations (no lock acquisition — the transaction
+still holds all its locks, so no other transaction can be touching these
+keys) and does not write new Update records; the Abort record covers
+recovery. Pages dirtied by rollback are stamped with the Abort record's
+LSN as described in `05-wal-and-recovery.md`.
+
+If rollback itself hits an I/O error, the transaction is still released
+(locks dropped, state = aborted) and the error is reported; recovery at
+the next open will finish the undo from the WAL, since the transaction
+has no Commit record. Correctness never depends on runtime rollback
+having succeeded.
+
+## 5. Interaction between locks and latches
+
+The two mechanisms meet at one rule, already stated in
+`01-architecture.md`: **the key lock is acquired before the tree
+operation starts; the tree operation then works with latches only.**
+
+Order inside `Tx.Put(key, val)`:
+
+1. Validate arguments (key/value size, UTF-8) — no locks needed.
+2. Lock manager: request X lock on `key`. Denied -> abort path.
+3. Tree search under latches to read the before-image (safe: the X lock
+   guarantees no concurrent writer; concurrent readers holding S locks
+   from before are excluded by the X grant, so the value read is the
+   latest committed-or-own value).
+4. WAL append (log mutex only).
+5. Tree modification under latches; stamp page LSN; unpin dirty.
+
+No thread ever holds a page latch while requesting a key lock, and key
+locks never wait, so the lock/latch composition has no deadlock cycle:
+latch waits form a DAG by tree order (`03-b-link-tree.md` section 6),
+key "waits" do not exist, and internal mutexes are held only for
+in-memory updates.
+
+## 6. ScanRange locking and phantoms
+
+`ScanRange` acquires a shared lock on each key at the moment the scan
+copies that entry out of its leaf. Keys are locked in ascending order as
+the scan proceeds. Consequences, stated plainly:
+
+- Every returned entry is protected: its value cannot be changed by
+  another transaction until the scanning transaction ends (strict 2PL).
+- The scan does **not** lock keys that do not exist, and does not lock
+  the range as such. A concurrent transaction can insert a key inside
+  the scanned range after the scan has passed it (a phantom), or into a
+  part of the range the scan has not reached yet (in which case the scan
+  will see it, and lock it, when it arrives — or abort if the inserter
+  still holds its X lock at that moment, per no-wait).
+- This matches R18: `ScanRange` is not required to return a
+  call-point snapshot. It also matches the reference semantics of SS2PL
+  with record locks, in which phantoms are the known and accepted gap.
+
+## 7. Read-only transactions
+
+A transaction that only calls `Get`/`ScanRange` takes shared locks,
+writes no WAL records, and its commit is a no-op apart from lock
+release. It can still abort: a `Get` on a key exclusively locked by an
+active writer aborts the reader under no-wait. Applications that cannot
+tolerate reader aborts should retry; this is inherent to the specified
+protocol.
+
+## 8. What the transaction layer does not do
+
+- No deadlock detection (unnecessary, R15).
+- No lock escalation, no timeouts (no waiting exists to time out).
+- No savepoints; rollback is whole-transaction only.
+- No distributed transactions; one `Db`, one process.
