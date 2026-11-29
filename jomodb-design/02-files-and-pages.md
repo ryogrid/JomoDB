@@ -28,8 +28,8 @@ appends only and is never truncated (R8), so a byte offset in the WAL file
 is a stable, never-reused identifier for a log record — JomoDB uses the
 offset itself as the record's LSN.
 
-All multi-byte integers in both files are little-endian (x64 Linux only,
-R3). All offsets and sizes below are in bytes.
+All multi-byte integers in both files are little-endian (both target
+platforms are little-endian, R3). All offsets and sizes below are in bytes.
 
 ## 2. Meta page (page 0)
 

@@ -2,8 +2,8 @@
 
 ## 1. Purpose
 
-JomoDB is an embedded, on-disk key-value store library for x64 Linux, written
-in C++23. It stores one namespace of unique UTF-8 string keys mapped to byte
+JomoDB is an embedded, on-disk key-value store library for x64 Linux and
+AArch64 macOS, written in C++23. It stores one namespace of unique UTF-8 string keys mapped to byte
 string values, supports concurrent transactions, and survives process crashes
 through write-ahead logging. It is deliberately small: one container data
 structure (a B-link tree), one buffer pool, one lock manager, one log.
@@ -22,7 +22,9 @@ without embellishment.
   access, so file I/O uses the POSIX file-descriptor interface of the
   fixed target platform; this is recorded as decision D2 in
   `10-open-decisions.md`, not treated as a third-party library.)
-- R3. Target platform is x64 Linux only.
+- R3. Target platforms are x64 Linux and AArch64 macOS (the macOS
+  target was added 2026-11-29; decision D16 in
+  `10-open-decisions.md`).
 - R4. mmap must not be used. All file access goes through explicit
   read/write system calls on file descriptors.
 
@@ -111,9 +113,12 @@ implementation does not grow them by accident.
   (Splits do occur on insert.)
 - No snapshot isolation and no snapshot reads for `ScanRange` (R18).
 - No deadlock detection (R15).
-- No support for platforms other than x64 Linux, and no portability layer:
+- No support for platforms other than x64 Linux and AArch64 macOS,
+  and no general portability layer:
   the design uses the POSIX file-descriptor interface for file I/O
-  (decision D2) without abstraction, because the platform is fixed by R3.
+  (decision D2) without abstraction, because the platforms are fixed by R3;
+  the single platform-specific call is the durability barrier
+  (decision D16).
 - No encryption, no compression, no access control.
 
 ## 4. Terminology

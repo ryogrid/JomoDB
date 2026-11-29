@@ -62,7 +62,9 @@ void positioned_io() {
     ::unlink(path.c_str());
 }
 
-// Item 2: durability syncs (::fsync / ::fdatasync) succeed.
+// Item 2: durability syncs succeed — ::fsync plus the platform's
+// data barrier (::fdatasync on Linux; F_FULLFSYNC on macOS, which
+// has no fdatasync — decision D16).
 void file_sync() {
     const std::string path = scratch_path("sync");
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -70,7 +72,11 @@ void file_sync() {
     if (fd < 0) return;
     CHECK(::pwrite(fd, "jomodb", 6, 0) == 6);
     CHECK(::fsync(fd) == 0);
+#if defined(__APPLE__)
+    CHECK(::fcntl(fd, F_FULLFSYNC) == 0);
+#else
     CHECK(::fdatasync(fd) == 0);
+#endif
     ::close(fd);
     ::unlink(path.c_str());
 }

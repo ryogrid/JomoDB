@@ -45,7 +45,7 @@ class File {
     std::expected<void, ErrorState> write_at(std::uint64_t offset,
                           std::span<const std::byte> data) const;
     std::expected<void, ErrorState> sync() const;       // ::fsync
-    std::expected<void, ErrorState> sync_data() const;  // ::fdatasync
+    std::expected<void, ErrorState> sync_data() const;  // ::fdatasync (F_FULLFSYNC on macOS)
     std::expected<std::uint64_t, ErrorState> size() const;  // ::fstat
 
   private:

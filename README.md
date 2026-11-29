@@ -1,7 +1,7 @@
 # JomoDB
 
 A simple embedded on-disk key-value store written in C++23,
-for x86-64 Linux.
+for x86-64 Linux and AArch64 macOS.
 
 JomoDB stores key/value pairs in a single namespace on top of a
 concurrent B-link tree whose nodes are 4 KiB pages, managed by a
@@ -223,7 +223,7 @@ for the full specification.
 
 - A C++23-conforming compiler (GCC ≥ 13 or Clang ≥ 17)
 - CMake ≥ 3.20
-- x86-64 Linux
+- x86-64 Linux or AArch64 macOS
 
 ## Known limitations (by design)
 

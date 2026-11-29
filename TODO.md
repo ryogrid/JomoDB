@@ -78,6 +78,12 @@ changed.
 - [x] Rebuild gate and bound: the WAL must certify a non-empty valid prefix (`valid_log_end > 0`); an emptied WAL or corruption at offset 0 still returns `Error::Corrupt` — open never fabricates an empty database. The rebuilt database is exactly the committed state of the valid prefix; rebuilt pages carry the redo pass's record-end LSNs (≤ `valid_log_end`, already durable, so the WAL rule admits them and appends continue into the same never-truncated WAL); transaction IDs continue from the WAL scan's maximum
 - [x] Tests — `tests/rebuild_test.cpp` (CTest test `rebuild`): torn data page, torn meta page, torn internal (root) page of a multi-level tree, verified internal through the page layer before corruption, torn non-root page, stale `.rebuild` residue (ignored by a healthy open, discarded by a rebuilding one), torn page + torn WAL tail together, the refusal cases (emptied WAL, missing WAL with torn and with healthy DB), transaction-ID freshness after a rebuild (hand-appended tx 1,000,000; a post-rebuild rollback stays rolled back), and CHECKPOINT-after-rebuild (exactly one record, last in the WAL, payload == its own LSN). Fresh Release build 0 warnings, full ctest 20/20, ASan+UBSan pass 20/20 with no reports
 
+## Phase 8 — AArch64 macOS target (D16, post-plan addition)
+
+- [x] Durability barrier port: Darwin has no `::fdatasync` and its `::fsync` does not flush the drive's volatile write cache, so `File::sync` / `File::sync_data` route through `sync_fd` in `src/file.cpp` — `fcntl(F_FULLFSYNC)` on macOS with an `::fsync` fallback for filesystems without support (EINVAL / ENOTSUP); Linux unchanged. The Phase 0 smoke test's direct `::fdatasync` check is platform-shaped the same way. The rest of the POSIX surface was already portable, CRC-32C is table-based software (no ISA intrinsics), and the on-disk formats are fixed-width little-endian, so no other code change was needed
+- [x] Docs: decision D16 recorded; R3, the out-of-scope list, 02 section 1 and the README Requirements now name both platforms
+- [ ] macOS verification: full build + ctest on the M1 MacBook Air (owner's machine; the Linux side stays green — fresh build 0 warnings, ctest 20/20)
+
 ## Housekeeping
 
 - [x] Redo the design for C++23; retire the Rust skeleton (Cargo files, `src/lib.rs`, `src/bin/jomodb-cli.rs`, `tests/smoke.rs`)

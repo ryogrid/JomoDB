@@ -4,7 +4,7 @@ Points the requirements do not fix. Each entry gives the options, the
 trade-off, and the recommended default that the design documents have
 already assumed. Changing a decision means editing the listed sections.
 
-Five entries (D1, D2, D7, D14, D15) are recorded as **resolved**: the
+Six entries (D1, D2, D7, D14, D15, D16) are recorded as **resolved**: the
 question is closed by the standard library, by a stated platform
 route, by the owner's standard-library-only constraint, by the
 language itself, or by an owner directive. They are kept here, with
@@ -420,3 +420,33 @@ section 6, `03-b-link-tree.md` sections 1, 3, 5, 6, 8,
 `04-buffer-pool.md` section 2, `05-wal-and-recovery.md` section 4,
 `06-transactions-and-locking.md` sections 2 and 5,
 `09-implementation-plan.md` Phases 2–4. No further action.
+
+## D16. Second target platform: AArch64 macOS — RESOLVED (owner directive, 2026-11-29)
+
+R3 originally fixed the platform as x64 Linux only. At the owner's
+direction (2026-11-29) AArch64 macOS is a supported target alongside
+x64 Linux, with the same durability and format guarantees:
+
+- The POSIX surface the design uses (D2) is shared: positioned
+  `pread`/`pwrite`, `fsync`, directory sync after rename. The one
+  non-portable call is `::fdatasync`, which Darwin does not have
+  (the Phase 0 smoke test's direct `::fdatasync` check is
+  platform-shaped for the same reason).
+- Darwin's `::fsync` does not flush the drive's volatile write
+  cache, so on macOS both `File::sync` and `File::sync_data` use
+  `fcntl(F_FULLFSYNC)` — the barrier Darwin's fsync(2) documents
+  for data-integrity-critical applications — falling back to
+  `::fsync` on filesystems that do not support it (EINVAL /
+  ENOTSUP). The WAL rule of `05-wal-and-recovery.md` and the
+  shutdown certificate of `07-public-api.md` section 1 therefore
+  mean the same on both platforms (`src/file.cpp`, `sync_fd`).
+- No format port is needed: both targets are little-endian, and
+  every on-disk integer has a fixed width (02 section 1). CRC-32C
+  is a table-based software implementation with no ISA intrinsics
+  (`src/crc32c.hpp`), so a DB/WAL file pair is interchangeable
+  between the two platforms.
+
+Affects: `00-overview-and-requirements.md` R3 and section 1,
+`02-files-and-pages.md` section 1, README (Requirements),
+`src/file.cpp` / `src/file.hpp`. Verification is the full test
+suite on each platform (Phase 8 of TODO.md).

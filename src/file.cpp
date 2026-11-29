@@ -14,6 +14,37 @@ std::error_code errno_code() {
     return {errno, std::generic_category()};
 }
 
+// The durability barrier behind File::sync / File::sync_data: the
+// point at which written bytes reach stable storage (the WAL rule
+// of 05 and the shutdown certificate of 07 section 1 rest on it).
+// On Linux ::fsync / ::fdatasync provide it directly. macOS has
+// no ::fdatasync, and its ::fsync does not flush the drive's
+// volatile write cache, so on Darwin both entry points use
+// fcntl(F_FULLFSYNC) — the barrier Darwin's fsync(2) documents
+// for data-integrity-critical applications. A filesystem that
+// does not support F_FULLFSYNC (EINVAL / ENOTSUP) falls back to
+// ::fsync, the strongest barrier it offers; any other failure is
+// a real I/O error and is reported (decision D16).
+std::expected<void, ErrorState> sync_fd(int fd, bool data_only) {
+#if defined(__APPLE__)
+    (void)data_only;  // F_FULLFSYNC has no data-only variant.
+    if (::fcntl(fd, F_FULLFSYNC) == 0) return {};
+    if (errno != EINVAL && errno != ENOTSUP) {
+        return std::unexpected(ErrorState{Error::Io, errno_code()});
+    }
+    if (::fsync(fd) != 0) {
+        return std::unexpected(ErrorState{Error::Io, errno_code()});
+    }
+    return {};
+#else
+    const int rc = data_only ? ::fdatasync(fd) : ::fsync(fd);
+    if (rc != 0) {
+        return std::unexpected(ErrorState{Error::Io, errno_code()});
+    }
+    return {};
+#endif
+}
+
 }  // namespace
 
 std::expected<File, ErrorState> File::open(const std::string& path, int flags) {
@@ -82,15 +113,11 @@ std::expected<void, ErrorState> File::write_at(std::uint64_t offset,
 }
 
 std::expected<void, ErrorState> File::sync() const {
-    if (::fsync(fd_) != 0)
-        return std::unexpected(ErrorState{Error::Io, errno_code()});
-    return {};
+    return sync_fd(fd_, /*data_only=*/false);
 }
 
 std::expected<void, ErrorState> File::sync_data() const {
-    if (::fdatasync(fd_) != 0)
-        return std::unexpected(ErrorState{Error::Io, errno_code()});
-    return {};
+    return sync_fd(fd_, /*data_only=*/true);
 }
 
 std::expected<std::uint64_t, ErrorState> File::size() const {
