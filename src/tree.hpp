@@ -36,7 +36,7 @@ namespace jomodb {
 // bounds of decision D6), at most kMaxKeySize bytes, valid UTF-8.
 // Shared by the tree layer and the transaction layer, which must
 // reject the same arguments before taking any lock.
-Result<void> validate_key_arg(std::string_view key, bool allow_empty);
+std::expected<void, ErrorState> validate_key_arg(std::string_view key, bool allow_empty);
 
 class Tree {
   public:
@@ -44,7 +44,7 @@ class Tree {
 
     // The value stored for `key` (an owned copy), or
     // Error::NotFound.
-    Result<std::vector<std::byte>> get(std::string_view key);
+    std::expected<std::vector<std::byte>, ErrorState> get(std::string_view key);
 
     // The transaction layer's before-image read (05 section 3,
     // step 2): the key's current value (nullopt = the key does not
@@ -55,7 +55,7 @@ class Tree {
         std::optional<std::vector<std::byte>> value;
         std::size_t high_key_length = 0;
     };
-    Result<Lookup> lookup(std::string_view key);
+    std::expected<Lookup, ErrorState> lookup(std::string_view key);
 
     // Inserts or overwrites (03 section 5). Every page the
     // operation dirties is stamped with `stamp` as its page LSN
@@ -66,11 +66,11 @@ class Tree {
     // its length): flush_up_to is byte-prefix (05 section 4), so
     // only an end offset makes flush_up_to(page LSN) cover the
     // record itself. The transaction-less caller passes 0.
-    Result<void> put(std::string_view key,
+    std::expected<void, ErrorState> put(std::string_view key,
                      std::span<const std::byte> value, Lsn stamp = 0);
     // Removes `key`; Error::NotFound if it did not exist. No merge,
     // no redistribution (03 section 7). `stamp` is as in put().
-    Result<void> erase(std::string_view key, Lsn stamp = 0);
+    std::expected<void, ErrorState> erase(std::string_view key, Lsn stamp = 0);
 
     struct Entry {
         std::string key;
@@ -81,7 +81,7 @@ class Tree {
     // an empty `end` means "to the end of the tree" (decision D6).
     // If both bounds are non-empty and start >= end, the result is
     // an empty vector with success.
-    Result<std::vector<Entry>> scan_range(std::string_view start,
+    std::expected<std::vector<Entry>, ErrorState> scan_range(std::string_view start,
                                           std::string_view end);
 
     // The visitor form of the range scan: each entry in the range
@@ -95,7 +95,7 @@ class Tree {
     using ScanVisitor =
         std::function<bool(std::string_view key,
                            std::span<const std::byte> value)>;
-    Result<bool> scan_range_visit(std::string_view start,
+    std::expected<bool, ErrorState> scan_range_visit(std::string_view start,
                                   std::string_view end,
                                   const ScanVisitor& visit);
 
@@ -119,7 +119,7 @@ class Tree {
     // final page latched in `leaf_mode` (reached shared, then
     // re-fetched exclusively if leaf_mode asks for it, re-checking
     // the high key). Ancestors are always latched shared.
-    Result<PageGuard> locate(std::span<const std::byte> key, bool has_key,
+    std::expected<PageGuard, ErrorState> locate(std::span<const std::byte> key, bool has_key,
                              std::uint16_t stop_level, LatchMode leaf_mode);
 
     // Splits the write-latched leaf `leaf` so that it holds the
@@ -127,14 +127,14 @@ class Tree {
     // triggering cell, in key order), then posts the separator.
     // `leaf` is consumed (both split pages are unlatched before the
     // posting re-descent begins).
-    Result<void> split_leaf(PageGuard leaf,
+    std::expected<void, ErrorState> split_leaf(PageGuard leaf,
                             const std::vector<LeafData>& merged, Lsn stamp);
     // The multi-page form of split_leaf, used when no two-way
     // split position fits: `merged` is partitioned into the groups
     // delimited by `starts` (group g = merged[starts[g],
     // starts[g + 1])), one page per group, chained by right links,
     // with one separator posted per new page.
-    Result<void> split_leaf_chain(PageGuard leaf,
+    std::expected<void, ErrorState> split_leaf_chain(PageGuard leaf,
                                   const std::vector<LeafData>& merged,
                                   const std::vector<std::size_t>& starts,
                                   const std::vector<std::byte>& old_high,
@@ -142,7 +142,7 @@ class Tree {
     // Splits the write-latched internal node `node` at `level` so
     // that it holds the merged separator sequence `merged`, then
     // posts the separator that moves up.
-    Result<void> split_internal(PageGuard node,
+    std::expected<void, ErrorState> split_internal(PageGuard node,
                                 const std::vector<SepData>& merged,
                                 PageId leftmost_child, std::uint16_t level,
                                 Lsn stamp);
@@ -150,7 +150,7 @@ class Tree {
     // separator groups as in the partition function (group g =
     // merged[starts[g], starts[g + 1] - 1); the separator at
     // starts[g + 1] - 1 moves up between groups g and g + 1).
-    Result<void> split_internal_chain(PageGuard node,
+    std::expected<void, ErrorState> split_internal_chain(PageGuard node,
                                       const std::vector<SepData>& merged,
                                       PageId leftmost_child,
                                       std::uint16_t level,
@@ -161,14 +161,14 @@ class Tree {
     // `split_page` that split at `split_level` (03 section 5,
     // step 4): by root installation if that node is still the root,
     // otherwise by a coupled re-descent to its parent.
-    Result<void> post_separator(std::vector<std::byte> split_key,
+    std::expected<void, ErrorState> post_separator(std::vector<std::byte> split_key,
                                 PageId new_page, PageId split_page,
                                 std::uint16_t split_level, Lsn stamp);
     // Prepares a new root above `split_page` and installs it via
     // the root latch. Returns ok(true) if installed, ok(false) if
     // the root changed meanwhile (the prepared page is then
     // unreachable, exactly as 03 section 5 prescribes).
-    Result<bool> install_root(const std::vector<std::byte>& split_key,
+    std::expected<bool, ErrorState> install_root(const std::vector<std::byte>& split_key,
                               PageId new_page, PageId split_page,
                               std::uint16_t split_level, Lsn stamp);
 

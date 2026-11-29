@@ -1,5 +1,13 @@
 # Phase 0 Notes — C++22 toolchain and smoke check
 
+> **Correction (2026-11-29):** the project's language designation
+> is **C++23**, not C++22 — there is no published C++22 standard.
+> These notes are the Phase 0 record as written at the time and
+> keep the original wording below; the facts they record are
+> unaffected, because the build always selected the C++23 mode
+> (`CMAKE_CXX_STANDARD 23`, `-std=c++23` on GCC 13), exactly as
+> the "Language mode" paragraph below describes.
+
 This file records the C++22 Phase 0 (see
 `jomodb-design/09-implementation-plan.md`). It replaces the Rust-era
 (and earlier Mojo-era) Phase 0 notes, which are preserved in the git

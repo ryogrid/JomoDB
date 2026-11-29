@@ -60,6 +60,12 @@ struct Reader {
         pos += 2;
         return true;
     }
+    bool u64(std::uint64_t& out) {
+        if (pos + 8 > bytes.size()) return false;
+        out = load_u64(bytes, pos);
+        pos += 8;
+        return true;
+    }
     bool take(std::size_t n, std::vector<std::byte>& out) {
         if (pos + n > bytes.size()) return false;
         out.assign(bytes.begin() + static_cast<std::ptrdiff_t>(pos),
@@ -95,11 +101,15 @@ std::vector<std::byte> encode_log_record(const LogRecord& record) {
     std::vector<std::byte> out;
     out.reserve(kLogRecordMinSize + record.key.size() +
                 (record.before ? record.before->size() : 0) +
-                (record.after ? record.after->size() : 0));
+                (record.after ? record.after->size() : 0) +
+                (record.type == LogRecordType::kCheckpoint ? 8 : 0));
     put_u32(out, 0);  // length placeholder, patched below
     out.push_back(static_cast<std::byte>(record.type));
     put_u64(out, record.tx_id);
     put_u64(out, record.prev_lsn);
+    if (record.type == LogRecordType::kCheckpoint) {
+        put_u64(out, record.checkpoint_lsn);
+    }
     if (record.type == LogRecordType::kUpdate) {
         put_u16(out, static_cast<std::uint16_t>(record.key.size()));
         put_bytes(out, record.key);
@@ -125,22 +135,22 @@ std::vector<std::byte> encode_log_record(const LogRecord& record) {
     return out;
 }
 
-Result<DecodedRecord> decode_log_record(std::span<const std::byte> bytes) {
+std::expected<DecodedRecord, ErrorState> decode_log_record(std::span<const std::byte> bytes) {
     if (bytes.size() < kLogRecordMinSize) {
-        return Result<DecodedRecord>::error(Error::Corrupt);
+        return std::unexpected(ErrorState{Error::Corrupt});
     }
     const std::uint32_t total = load_u32(bytes, 0);
     if (total < kLogRecordMinSize || total > bytes.size()) {
-        return Result<DecodedRecord>::error(Error::Corrupt);
+        return std::unexpected(ErrorState{Error::Corrupt});
     }
     const std::span<const std::byte> whole = bytes.first(total);
     const std::uint32_t stored_crc = load_u32(whole, total - 4);
     if (crc32c(whole.first(total - 4)) != stored_crc) {
-        return Result<DecodedRecord>::error(Error::Corrupt);
+        return std::unexpected(ErrorState{Error::Corrupt});
     }
     const std::uint8_t type_byte = std::to_integer<std::uint8_t>(whole[4]);
-    if (type_byte < 1 || type_byte > 3) {
-        return Result<DecodedRecord>::error(Error::Corrupt);
+    if (type_byte < 1 || type_byte > 4) {
+        return std::unexpected(ErrorState{Error::Corrupt});
     }
     DecodedRecord decoded;
     decoded.total_length = total;
@@ -152,22 +162,31 @@ Result<DecodedRecord> decode_log_record(std::span<const std::byte> bytes) {
     Reader reader{whole.subspan(kLogRecordHeaderSize,
                                 total - kLogRecordHeaderSize - 4),
                   0};
+    if (record.type == LogRecordType::kCheckpoint) {
+        // The body is exactly the 8-byte recovery-point LSN; the
+        // done() check below rejects any other body length, which
+        // keeps the encoding canonical (an accepted record
+        // re-encodes byte-exactly).
+        if (!reader.u64(record.checkpoint_lsn)) {
+            return std::unexpected(ErrorState{Error::Corrupt});
+        }
+    }
     if (record.type == LogRecordType::kUpdate) {
         std::uint16_t key_length = 0;
         if (!reader.u16(key_length) || key_length == 0 ||
             key_length > kMaxKeySize) {
-            return Result<DecodedRecord>::error(Error::Corrupt);
+            return std::unexpected(ErrorState{Error::Corrupt});
         }
         if (!reader.take(key_length, record.key) ||
             !read_image(reader, record.before) ||
             !read_image(reader, record.after)) {
-            return Result<DecodedRecord>::error(Error::Corrupt);
+            return std::unexpected(ErrorState{Error::Corrupt});
         }
     }
     if (!reader.done()) {
-        return Result<DecodedRecord>::error(Error::Corrupt);
+        return std::unexpected(ErrorState{Error::Corrupt});
     }
-    return Result<DecodedRecord>::ok(std::move(decoded));
+    return decoded;
 }
 
 }  // namespace jomodb

@@ -1,11 +1,11 @@
 # 07. Public API
 
-The API is specified in C++22; all declarations are in namespace
+The API is specified in C++23; all declarations are in namespace
 `jomodb` (header `jomodb/jomodb.hpp`). The requirement-level operations
 of R18 map to member functions that keep the design's snake_case
 names: `OpenDB` -> `Db::open`, `Db.Begin` -> `Db::begin`, and the `Tx`
-operations likewise. Every fallible function returns `Result<T>`
-(section 3). Types: `std::string_view` for keys (UTF-8, R12 —
+operations likewise. Every fallible function returns
+`std::expected<T, ErrorState>` (section 3). Types: `std::string_view` for keys (UTF-8, R12 —
 validated at runtime, since `std::string_view` carries no UTF-8
 guarantee), `std::span<const std::byte>` for value inputs and
 `std::vector<std::byte>` for returned values. Thread safety is a
@@ -17,8 +17,9 @@ a `Tx` may not.
 ```cpp
 class Db {
   public:
-    static Result<Db> open(std::string_view filepath);
-    Result<void> close() const;
+    static std::expected<Db, ErrorState> open(std::string_view filepath);
+    std::expected<void, ErrorState> shutdown() const;
+    std::expected<void, ErrorState> close() const;
     // Db is a copyable handle (shared_ptr inside); all member
     // functions are const and thread-safe (section 4).
 };
@@ -38,18 +39,59 @@ class Db {
   every method on the `Db` and on its `Tx` objects returns
   `Error::DbClosed`. Calling `close` twice is harmless and returns
   success.
+- `Db::shutdown` (graceful shutdown; like `close`, an addition to
+  the required API): the strict form of the closing protocol, in
+  this order: (1) the `Db` enters the closing state — from this
+  moment `begin` returns `Error::DbClosed`, no new transaction can
+  start, and every `Tx` operation returns `Error::DbClosed`;
+  (2) every still-active transaction is aborted by the ordinary
+  procedure (Abort record, write-set undo, lock release — the
+  `Tx::rollback` path); (3) the implementation verifies that no
+  active transaction remains — a checked step, not an assumption;
+  (4) all dirty pages are written back (the WAL rule applies as
+  usual) and the DB file is synced; (5) a Checkpoint record
+  (`05-wal-and-recovery.md` section 2) is appended to the WAL and
+  the WAL is flushed, certifying the recovery point step 4
+  reached. After a successful `shutdown` the DB file alone holds
+  the full committed state, durable; the files are *not* closed —
+  `close` (or destruction of the last handle) still releases
+  them, and using the database again means a fresh `Db::open`
+  after that. The edge cases are part of the contract:
+  - Idempotency: once a `shutdown` has succeeded, later calls
+    return success without redoing the protocol — including after
+    a subsequent `close`. A *failed* `shutdown` returns the first
+    error it encountered, leaves the `Db` in the closing state,
+    and may be retried; a retry re-runs the remaining steps and
+    may append a further Checkpoint record.
+  - `shutdown` after `close` returns `Error::DbClosed` when no
+    successful `shutdown` preceded the `close`: the files are
+    already released, so the verified protocol — and its
+    Checkpoint record — can no longer be performed. `close` after
+    `shutdown` is the ordinary harmless release.
+  - A `Tx` handle that `shutdown` aborted is finished; calling
+    its methods returns `Error::DbClosed` (the closing state is
+    reported before the transaction's own phase), and destroying
+    the handle is safe, exactly as after `close`.
+  - On a poisoned `Db` (a latched WAL I/O error, section 2),
+    `shutdown` still performs every step it can — the aborts, the
+    verification, the flush attempt — and returns the error
+    rather than claiming success. No Checkpoint record is written
+    unless step 4 succeeded: a certificate for a flush that
+    failed would be false, while a missing certificate costs
+    nothing, because recovery ignores the record.
 - If the last `Db` handle is destroyed without `close`, the internal
   state's destructor attempts the same protocol on a best-effort
   basis and discards any error (a destructor cannot report one).
   Programs that care about the final flush being confirmed call
-  `close`.
+  `close` (or `shutdown`, when they also want the verified
+  protocol and its Checkpoint record).
 
 ## 2. Transactions
 
 ```cpp
 class Db {
   public:
-    Result<Tx> begin() const;
+    std::expected<Tx, ErrorState> begin() const;
 };
 
 class Tx {
@@ -58,14 +100,14 @@ class Tx {
     Tx(const Tx&) = delete;
     ~Tx();                                // rolls back if still active
 
-    Result<void> put(std::string_view key,
-                     std::span<const std::byte> val);
-    Result<std::vector<std::byte>> get(std::string_view key);
-    Result<void> delete_(std::string_view key);
-    Result<std::vector<Entry>> scan_range(std::string_view start,
-                                          std::string_view end);
-    Result<void> commit();
-    Result<void> rollback();
+    std::expected<void, ErrorState> put(std::string_view key,
+                                        std::span<const std::byte> val);
+    std::expected<std::vector<std::byte>, ErrorState> get(std::string_view key);
+    std::expected<void, ErrorState> delete_(std::string_view key);
+    std::expected<std::vector<Entry>, ErrorState> scan_range(
+        std::string_view start, std::string_view end);
+    std::expected<void, ErrorState> commit();
+    std::expected<void, ErrorState> rollback();
 };
 
 struct Entry {
@@ -139,7 +181,7 @@ Semantics per function:
 Calling any `Tx` method after the transaction has finished (committed,
 rolled back, or aborted) returns `Error::TxNotActive`.
 
-## 3. The error type and Result
+## 3. The error type and std::expected
 
 The C-style return codes of a language-neutral API become a single
 public enum class. Each enumerator corresponds to exactly one former
@@ -164,43 +206,33 @@ enum class Error {
 const char* to_string(Error e) noexcept;
 ```
 
-`std::expected` — the standard C++ type for this pattern — is a
-C++23 feature. GCC 13's C++2b mode (this project's build mode) does
-provide it, but the design restricts itself to the C++22-era feature
-set, so it instead specifies a minimal hand-written class template
-modelled on it (decision D11):
+Fallible functions return the standard value-or-error type,
+`std::expected<T, ErrorState>` (decision D11). Its error payload is
+`ErrorState`, pairing the taxonomy code with the OS error preserved
+alongside it — the pair `std::expected<T, Error>` would not carry by
+itself — and explicit checking keeps expected failures out of the
+exception channel entirely:
 
 ```cpp
-template <typename T>
-class Result {
-  public:
-    static Result ok(T value);
-    static Result error(Error e, std::error_code ec = {});
-
-    bool has_value() const noexcept;   // explicit operator bool, too
-    T& value() &;                      // precondition: has_value()
-    const T& value() const&;
-    T&& value() &&;
-    Error error() const noexcept;      // precondition: !has_value()
-    // The OS error behind Error::Io (empty for other codes):
-    std::error_code error_code() const noexcept;
-
-  private:
-    std::variant<T, ErrorState> state_;
+// The error payload of every std::expected<T, ErrorState> return.
+struct ErrorState {
+    Error error;
+    std::error_code os_error{};  // meaningful only when error == Error::Io
 };
-// Plus a Result<void> specialization with ok() and no value().
 ```
 
-`ErrorState` is the variant's error payload: a small struct
-`{ Error error; std::error_code os_error; }`, where `os_error` is
-meaningful only when `error == Error::Io`.
+So `.error()` on a failed result yields the whole `ErrorState`:
+`.error().error` is the taxonomy code and `.error().os_error` the
+preserved OS error. Success is returned by implicit conversion from
+the value (from `{}` for `std::expected<void, ErrorState>`), and
+failure as `std::unexpected(ErrorState{...})`.
 
 Calling `value()` on an error result (or `error()` on a value result)
-is a contract violation by the caller, checked by an assertion in
-debug builds. When the code is `Error::Io`, the failing operation's
-`errno` is preserved as a `std::error_code` inside the `Result`, so no
-diagnostic information is lost by collapsing OS errors into one
-enumerator. The enum is a plain `enum class`: it is a closed set
+is a contract violation by the caller; `std::expected` reports it by
+throwing `std::bad_expected_access`. When the code is `Error::Io`,
+the failing operation's `errno` is preserved as a `std::error_code`
+inside the `ErrorState`, so no diagnostic information is lost by
+collapsing OS errors into one enumerator. The enum is a plain `enum class`: it is a closed set
 fixed by the requirements' taxonomy, and callers switching over it
 should keep a `default` arm so that a future enumerator degrades
 gracefully. The shape of this mechanism is decision D11 in
@@ -231,9 +263,9 @@ The contract below is therefore **documented**, and is enforced only
 where the language allows (move-only `Tx`) — the rest is on the caller,
 exactly as with the standard library's own containers.
 
-- `Db` is thread-safe. Its member functions (`begin`, `close`) are
-  `const` and may be called from any thread at any time; all shared
-  state is behind the internal synchronization of
+- `Db` is thread-safe. Its member functions (`begin`, `shutdown`,
+  `close`) are `const` and may be called from any thread at any
+  time; all shared state is behind the internal synchronization of
   `01-architecture.md` section 3. Share one `Db` across threads by
   reference, or copy the handle (copies share the same internal
   state) if shared ownership is needed.
@@ -292,6 +324,6 @@ int main() {
 }
 ```
 
-(The example checks every `Result` and bails out with a bare status
-for brevity; real callers would inspect `error()` /
-`error_code()`.)
+(The example checks every result and bails out with a bare status
+for brevity; real callers would inspect `error().error` /
+`error().os_error`.)

@@ -58,7 +58,7 @@ void meta_round_trip() {
     PageImage flipped = image;
     flipped[100] = flipped[100] ^ std::byte{0xFF};
     CHECK(!decode_meta_page(flipped).has_value());
-    CHECK(decode_meta_page(flipped).error() == Error::Corrupt);
+    CHECK(decode_meta_page(flipped).error().error == Error::Corrupt);
     // So does a corrupted magic (the checksum catches it first).
     PageImage bad_magic = image;
     bad_magic[0] = std::byte{'X'};

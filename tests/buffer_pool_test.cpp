@@ -102,7 +102,7 @@ void clock_eviction_order() {
     // for page 2's write-back (LSN 222).
     std::vector<Lsn> hook_lsns;
     Lsn disk_lsn_at_hook_222 = 0;
-    auto recording_hook = [&](Lsn lsn) -> Result<void> {
+    auto recording_hook = [&](Lsn lsn) -> std::expected<void, ErrorState> {
         hook_lsns.push_back(lsn);
         if (lsn == 222) {
             PageImage image;
@@ -110,7 +110,7 @@ void clock_eviction_order() {
                 disk_lsn_at_hook_222 = TreePage(image).page_lsn();
             }
         }
-        return Result<void>::ok();
+        return {};
     };
     BufferPool pool(fx.disk, 3, recording_hook);
 
@@ -237,7 +237,7 @@ void buffer_full_when_all_pinned() {
     CHECK(g1.active() && g2.active());
     auto g3 = pool.fetch(3, LatchMode::kRead);
     CHECK(!g3.has_value());
-    CHECK(g3.error() == Error::BufferFull);
+    CHECK(g3.error().error == Error::BufferFull);
 
     // Releasing a pin makes room again.
     g1 = PageGuard{};
@@ -303,14 +303,14 @@ void concurrent_miss_same_page_claim() {
     bool hook_entered = false;
     bool hook_released = false;
     std::atomic<int> hook_calls{0};
-    auto blocking_hook = [&](Lsn) -> Result<void> {
+    auto blocking_hook = [&](Lsn) -> std::expected<void, ErrorState> {
         if (hook_calls.fetch_add(1) == 0) {
             std::unique_lock<std::mutex> lock(hook_mutex);
             hook_entered = true;
             hook_cv.notify_all();
             hook_cv.wait(lock, [&] { return hook_released; });
         }
-        return Result<void>::ok();
+        return {};
     };
     BufferPool pool(fx.disk, 2, blocking_hook);
     // Fill both frames with dirty pages.
@@ -404,9 +404,9 @@ void concurrent_per_page_counters() {
                         guard.mark_dirty();
                         break;
                     }
-                    if (g.error() != Error::BufferFull) {
+                    if (g.error().error != Error::BufferFull) {
                         bad_error.store(
-                            static_cast<int>(g.error()));
+                            static_cast<int>(g.error().error));
                         failed.store(true);
                         return;
                     }
@@ -450,7 +450,7 @@ void corrupt_page_rejected_on_load() {
     BufferPool pool(fx.disk, 2, nullptr);
     auto bad = pool.fetch(6, LatchMode::kRead);
     CHECK(!bad.has_value());
-    CHECK(bad.error() == Error::Corrupt);
+    CHECK(bad.error().error == Error::Corrupt);
     // The pool is still usable for good pages.
     auto good = pool.fetch(1, LatchMode::kRead);
     CHECK(good.has_value());

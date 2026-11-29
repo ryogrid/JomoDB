@@ -24,6 +24,7 @@ enum class LogRecordType : std::uint8_t {
     kUpdate = 1,
     kCommit = 2,
     kAbort = 3,
+    kCheckpoint = 4,
 };
 
 struct LogRecord {
@@ -38,12 +39,23 @@ struct LogRecord {
     std::vector<std::byte> key;
     std::optional<std::vector<std::byte>> before;
     std::optional<std::vector<std::byte>> after;
+
+    // Checkpoint records only: the recovery-point LSN — the log
+    // end up to which the DB file was made durable by the
+    // Db::shutdown that wrote the record (05 section 2). It equals
+    // the record's own LSN, because shutdown appends the record
+    // immediately after syncing the DB file, when the log end is
+    // exactly that watermark. The transaction ID and prev LSN of
+    // a Checkpoint record are 0: it belongs to no transaction.
+    Lsn checkpoint_lsn = 0;
 };
 
 // Fixed part: 4 (length) + 1 (type) + 8 (tx id) + 8 (prev LSN) +
 // 4 (CRC). Commit and Abort records are exactly this long.
 inline constexpr std::size_t kLogRecordHeaderSize = 21;
 inline constexpr std::size_t kLogRecordMinSize = kLogRecordHeaderSize + 4;
+// A Checkpoint record is the fixed part plus its 8-byte body.
+inline constexpr std::size_t kCheckpointRecordSize = kLogRecordMinSize + 8;
 
 // Serializes the record, filling in the length and CRC fields.
 std::vector<std::byte> encode_log_record(const LogRecord& record);
@@ -59,6 +71,6 @@ struct DecodedRecord {
 // short span, impossible length, CRC mismatch, unknown type, body
 // fields running past the record end — is Error::Corrupt, which the
 // recovery scanner treats as the torn tail (05 section 5).
-Result<DecodedRecord> decode_log_record(std::span<const std::byte> bytes);
+std::expected<DecodedRecord, ErrorState> decode_log_record(std::span<const std::byte> bytes);
 
 }  // namespace jomodb

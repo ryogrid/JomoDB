@@ -245,7 +245,7 @@ void check_seed(const std::string& helper, int seed) {
         // written): no transaction can have been acknowledged, so
         // there is nothing to verify.
         CHECK(!saw_any_line);
-        CHECK(db.error() == Error::Corrupt);
+        CHECK(db.error().error == Error::Corrupt);
         cleanup(base);
         return;
     }

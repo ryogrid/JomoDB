@@ -116,7 +116,7 @@ void exactly_one_file_is_corrupt() {
     ::unlink((base + ".wal").c_str());
     auto missing_wal = Db::open(base);
     CHECK(!missing_wal.has_value());
-    CHECK(missing_wal.error() == Error::Corrupt);
+    CHECK(missing_wal.error().error == Error::Corrupt);
 
     cleanup(base);
     {
@@ -127,7 +127,7 @@ void exactly_one_file_is_corrupt() {
     ::unlink(base.c_str());
     auto missing_db = Db::open(base);
     CHECK(!missing_db.has_value());
-    CHECK(missing_db.error() == Error::Corrupt);
+    CHECK(missing_db.error().error == Error::Corrupt);
     cleanup(base);
 }
 
@@ -144,7 +144,7 @@ void flipped_bytes_are_corrupt() {
     flip_byte(base, 100);
     auto bad_meta = Db::open(base);
     CHECK(!bad_meta.has_value());
-    CHECK(bad_meta.error() == Error::Corrupt);
+    CHECK(bad_meta.error().error == Error::Corrupt);
 
     cleanup(base);
     {
@@ -157,7 +157,7 @@ void flipped_bytes_are_corrupt() {
     flip_byte(base, 1 * kPageSize + 8);
     auto bad_root = Db::open(base);
     CHECK(!bad_root.has_value());
-    CHECK(bad_root.error() == Error::Corrupt);
+    CHECK(bad_root.error().error == Error::Corrupt);
     cleanup(base);
 }
 
@@ -167,7 +167,7 @@ void options_and_allocator() {
 
     auto bad_options = Db::open_with_options(base, Options{.frame_count = 0});
     CHECK(!bad_options.has_value());
-    CHECK(bad_options.error() == Error::InvalidArgument);
+    CHECK(bad_options.error().error == Error::InvalidArgument);
     CHECK(!exists(base));  // validation happens before any file is made
 
     {

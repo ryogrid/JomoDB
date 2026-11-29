@@ -5,13 +5,17 @@ are the specification; `jomodb-design/09-implementation-plan.md` is the
 phase plan this list follows.
 
 The project was originally designed for Mojo, redone for Rust, and
-then restarted in C++22 in November 2026 (design redone for C++22;
+then restarted in C++23 in November 2026 (design redone for C++23;
 the earlier attempts remain in the git history — Mojo Phase 0 at
-commit `a0232846`, the Rust design at commit `0ac1dbcd`).
+commit `a0232846`, the Rust design at commit `0ac1dbcd`). The
+language was initially recorded as "C++22"; that designation was
+wrong (there is no C++22 standard) and was corrected on
+2026-11-29 — the build setting, `CMAKE_CXX_STANDARD 23`, never
+changed.
 
-## Phase 0 — C++22 environment
+## Phase 0 — C++23 environment
 
-- [x] Set up the C++22 toolchain (GCC ≥ 13 or Clang ≥ 17) and CMake ≥ 3.20, and verify they run
+- [x] Set up the C++23 toolchain (GCC ≥ 13 or Clang ≥ 17) and CMake ≥ 3.20, and verify they run
 - [x] CMake project skeleton (library + `jomodb-cli` binary + smoke test under CTest)
 - [x] Smoke test: positioned I/O and durability via POSIX fds (`::pread` / `::pwrite` / `::fsync` / `::fdatasync`), `std::mutex` / `std::shared_mutex` / `std::condition_variable`, 8-thread counter via `std::thread`, hand-written CRC-32C (constexpr table) against the standard test vector
 - [x] Record the compiler and smoke results in `PHASE0-NOTES.md`
@@ -39,7 +43,7 @@ commit `a0232846`, the Rust design at commit `0ac1dbcd`).
 - [x] Log manager: record encode/decode, append buffer, LSN assignment (reserve + copy-in under a brief append mutex), `flush_up_to` behind the durable watermark, commit flush — no sync per append
 - [x] Wire buffer-pool write-back to the WAL rule (replace the Phase 1 hook)
 - [x] Lock manager: striped key lock table (`LOCK_STRIPES` = 64 stripes, one mutex each), key S/X locks, grant rule, release-all; `Tx` write sets
-- [x] Public API: `put/get/delete_/scan_range/commit/rollback` with `Result`-based errors and forced-abort plumbing
+- [x] Public API: `put/get/delete_/scan_range/commit/rollback` with `std::expected`-based errors and forced-abort plumbing
 - [x] Runtime rollback from the write set; Abort records
 - [x] Recovery (analysis / redo / undo) called from `Db::open`
 - [x] Tests: interleaved transactions on one thread; kill -9 crash harness vs committed-prefix model (hundreds of seeds); rollback correctness incl. multiple writes to the same key in one transaction
@@ -60,12 +64,14 @@ commit `a0232846`, the Rust design at commit `0ac1dbcd`).
 
 ## Phase 6 — Hardening and documentation
 
-- [ ] WAL scanner fuzzing (truncated/corrupted tails)
-- [ ] Sanitizer pass: `-fsanitize=address,undefined` over the test suites
-- [ ] Boundary tests: max key/value sizes, empty value, single-entry database, 3-level tree growth, scan edge cases
-- [ ] README: build/run instructions, API summary, known limitations
+- [x] WAL scanner fuzzing (truncated/corrupted tails) — `tests/wal_fuzz_test.cpp`: 400 seeded scanner rounds over `analyze_wal` (truncation, byte flips, zeroed spans, garbage tails; valid prefix and committed/loser sets checked against an independent walk, truncation also against the construction), 3,000 codec mutation rounds (accepted records re-encode byte-exactly), and 150 seeded `Db::open` recovery rounds plus 6 structured tail cases (recovered state equals the valid prefix's committed state; the database keeps working on the overwritten tail). No defects found.
+- [x] Sanitizer pass: `-fsanitize=address,undefined` over the test suites — full suite 19/19 under ASan+UBSan with `-fno-sanitize-recover=all` (2026-11-29, re-run after the shutdown addition), no reports
+- [x] Boundary tests: max key/value sizes, empty value, single-entry database, 3-level tree growth, scan edge cases — `tests/boundary_test.cpp` at the public API level with close/reopen persistence (1,024-byte key with the guaranteed 1,978-byte value incl. after splits; per-operation ceiling 4,025 / exact 3,002 limit for a max-size key and one-over rejections that leave the transaction active; empty value lifecycle; single-entry and empty databases; 6,000 entries through transactions verified by full scans across a reopen; scan edges)
+- [x] README: build/run instructions, API summary, known limitations
+- [x] Graceful shutdown API (added at the owner's request during Phase 6): `Db::shutdown()` — closing state first (no new transactions), abort of every active transaction, verified zero-active count, dirty-page flush + DB-file sync, and only then a CHECKPOINT record (new WAL record type 4; payload = recovery-point LSN = the record's own LSN) appended and flushed, so the certificate is true when it lands; recovery accepts the record and is unchanged by it (no truncation) — `tests/shutdown_test.cpp` (abort at shutdown, DB-file sufficiency after the WAL of a shut-down database is emptied, begin/Tx-after-shutdown `DbClosed`, the shutdown/close matrix, poisoned-Db shutdown reporting `Error::Io`, CHECKPOINT presence and payload verified through the codec and `analyze_wal`, post-checkpoint work surviving a frozen crash state); WAL fuzz scripts now interleave Checkpoint records; the REPL's quit/EOF path calls `shutdown()` before `close()` (transcripts unchanged, REPL suite green)
+- [x] `std::expected` migration (owner's direction, 2026-11-29): the hand-written `Result<T>` / `Result<void>` classes are removed; every fallible return across the public header, `src/`, `src/cli/`, `bench/`, and `tests/` is now `std::expected<T, ErrorState>` with the `ErrorState` payload (taxonomy code + preserved OS error) unchanged — decision D11 rewritten to record the adoption, and 00 R18 / 01 §5–§6 / 07 §3 / README updated to match. Fresh build 0 warnings, ctest 19/19
 
 ## Housekeeping
 
-- [x] Redo the design for C++22; retire the Rust skeleton (Cargo files, `src/lib.rs`, `src/bin/jomodb-cli.rs`, `tests/smoke.rs`)
+- [x] Redo the design for C++23; retire the Rust skeleton (Cargo files, `src/lib.rs`, `src/bin/jomodb-cli.rs`, `tests/smoke.rs`)
 - [x] Replace `.gitignore` with a C++ one

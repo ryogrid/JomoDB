@@ -180,7 +180,7 @@ class Repl {
         }
         auto result = db_.begin();
         if (!result) {
-            print_error(result.error());
+            print_error(result.error().error);
             return;
         }
         tx_.emplace(std::move(result).value());
@@ -198,7 +198,7 @@ class Repl {
         if (result) {
             std::cout << "ok\n";
         } else {
-            report_tx_error(result.error());
+            report_tx_error(result.error().error);
         }
     }
 
@@ -211,10 +211,10 @@ class Repl {
         auto result = tx_->get(key);
         if (result) {
             std::cout << text_of(result.value()) << '\n';
-        } else if (result.error() == Error::NotFound) {
+        } else if (result.error().error == Error::NotFound) {
             std::cout << "(not found)\n";
         } else {
-            report_tx_error(result.error());
+            report_tx_error(result.error().error);
         }
     }
 
@@ -227,10 +227,10 @@ class Repl {
         auto result = tx_->delete_(key);
         if (result) {
             std::cout << "ok\n";
-        } else if (result.error() == Error::NotFound) {
+        } else if (result.error().error == Error::NotFound) {
             std::cout << "(not found)\n";
         } else {
-            report_tx_error(result.error());
+            report_tx_error(result.error().error);
         }
     }
 
@@ -241,7 +241,7 @@ class Repl {
         const std::string_view end = take_token(rest);
         auto result = tx_->scan_range(start, end);
         if (!result) {
-            report_tx_error(result.error());
+            report_tx_error(result.error().error);
             return;
         }
         for (const Entry& entry : result.value()) {
@@ -262,7 +262,7 @@ class Repl {
         if (result) {
             std::cout << "ok\n";
         } else {
-            print_error(result.error());
+            print_error(result.error().error);
         }
     }
 
@@ -277,7 +277,7 @@ class Repl {
         if (result) {
             std::cout << "ok\n";
         } else {
-            print_error(result.error());
+            print_error(result.error().error);
         }
     }
 
@@ -289,12 +289,15 @@ class Repl {
     }
 
     // quit / EOF: explicitly roll back any active transaction, then
-    // close the Db (08 section 3).
+    // shut the Db down gracefully (which leaves a CHECKPOINT
+    // record in the WAL) and close it (08 section 3). Neither call
+    // prints anything, so session transcripts are unchanged.
     void shutdown() {
         if (tx_) {
             (void)tx_->rollback();
             tx_.reset();
         }
+        (void)db_.shutdown();
         (void)db_.close();
     }
 
@@ -316,8 +319,8 @@ int main(int argc, char** argv) {
     auto db = Db::open(path);
     if (!db) {
         std::fprintf(stderr, "jomodb-cli: cannot open '%s': [%s] %s\n",
-                     path.c_str(), to_string(db.error()),
-                     error_message(db.error()));
+                     path.c_str(), to_string(db.error().error),
+                     error_message(db.error().error));
         return 1;
     }
     std::cout << "JomoDB REPL — opened " << path

@@ -1,5 +1,5 @@
 // Phase 0 smoke tests, mirroring jomodb-design/09-implementation-plan.md
-// Phase 0 items 1-5: verify that C++22 + the platform interface provide
+// Phase 0 items 1-5: verify that C++23 + the platform interface provide
 // everything the design needs — positioned file I/O, durability sync,
 // synchronization primitives, threads, collections/bytes and CRC-32C —
 // with no third-party libraries. Kept for the life of the project.

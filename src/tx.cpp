@@ -32,8 +32,8 @@ namespace jomodb {
 namespace {
 
 template <typename T, typename U>
-Result<T> fail_like(const Result<U>& r) {
-    return Result<T>::error(r.error(), r.error_code());
+std::expected<T, ErrorState> fail_like(const std::expected<U, ErrorState>& r) {
+    return std::unexpected(r.error());
 }
 
 std::span<const std::byte> as_bytes(std::string_view s) {
@@ -63,7 +63,7 @@ void release_locks(TxState& state) {
 
 // Appends one record for this transaction, chaining prev_lsn, and
 // advances the chain head. Returns the record's LSN.
-Result<Lsn> append_record(TxState& state, LogRecord& record) {
+std::expected<Lsn, ErrorState> append_record(TxState& state, LogRecord& record) {
     record.tx_id = state.id;
     record.prev_lsn = state.last_lsn;
     const std::vector<std::byte> encoded = encode_log_record(record);
@@ -77,32 +77,36 @@ Result<Lsn> append_record(TxState& state, LogRecord& record) {
 
 // The checks every Tx method starts with (07 sections 1–2): a
 // closed Db answers DbClosed (close force-rolled-back every live
-// transaction, so this is also what a Tx of a closed Db sees); a
-// finished transaction answers TxNotActive; and once the log
-// manager's sticky I/O error has latched, the Db is poisoned and
-// every operation answers Error::Io — a transaction whose commit
-// flush failed was aborted without runtime rollback (its outcome
-// is decided by the WAL at the next recovery, 07 section 2), so
-// its applied values must never be observed in-process, and no
-// new work may build on a state recovery would not reproduce.
-Result<void> check_usable(const TxState& state) {
-    if (state.db->is_closed()) {
-        return Result<void>::error(Error::DbClosed);
+// transaction, so this is also what a Tx of a closed Db sees),
+// and so does a closing one — shutdown() sets the closing state
+// before its abort pass, so an operation that arrives while its
+// transaction is being aborted fails here instead of starting
+// work the abort is about to undo; a finished transaction
+// answers TxNotActive; and once the log manager's sticky I/O
+// error has latched, the Db is poisoned and every operation
+// answers Error::Io — a transaction whose commit flush failed
+// was aborted without runtime rollback (its outcome is decided
+// by the WAL at the next recovery, 07 section 2), so its applied
+// values must never be observed in-process, and no new work may
+// build on a state recovery would not reproduce.
+std::expected<void, ErrorState> check_usable(const TxState& state) {
+    if (state.db->is_closed() || state.db->is_closing()) {
+        return std::unexpected(ErrorState{Error::DbClosed});
     }
     if (state.phase != TxState::Phase::kActive) {
-        return Result<void>::error(Error::TxNotActive);
+        return std::unexpected(ErrorState{Error::TxNotActive});
     }
     if (const auto sticky = state.db->log.sticky_error()) {
-        return Result<void>::error(sticky->error, sticky->os_error);
+        return std::unexpected(*sticky);
     }
-    return Result<void>::ok();
+    return {};
 }
 
 }  // namespace
 
-Result<void> abort_transaction(TxState& state) {
+std::expected<void, ErrorState> abort_transaction(TxState& state) {
     DbInner& inner = *state.db;
-    Result<void> first_error = Result<void>::ok();
+    std::expected<void, ErrorState> first_error = {};
 
     // Step 2 of 06 section 3: the Abort record comes before the
     // undo — the undo stamps the pages it dirties with the Abort
@@ -135,7 +139,7 @@ Result<void> abort_transaction(TxState& state) {
     Tree tree(inner);
     for (auto it = state.write_set.rbegin(); it != state.write_set.rend();
          ++it) {
-        Result<void> applied = Result<void>::ok();
+        std::expected<void, ErrorState> applied = {};
         // Error::BufferFull is transient — other transactions hold
         // the frames the undo needs, and they release them as they
         // finish — so it is retried: an undo that gave up on it
@@ -160,11 +164,11 @@ Result<void> abort_transaction(TxState& state) {
                 // Erasing a key whose insert never landed (a
                 // partially applied operation) is the desired end
                 // state already.
-                if (!applied && applied.error() == Error::NotFound) {
-                    applied = Result<void>::ok();
+                if (!applied && applied.error().error == Error::NotFound) {
+                    applied = {};
                 }
             }
-            if (applied || applied.error() != Error::BufferFull) {
+            if (applied || applied.error().error != Error::BufferFull) {
                 break;
             }
             if (std::chrono::steady_clock::now() >= deadline) {
@@ -205,7 +209,7 @@ Tx::~Tx() {
     inner_->unregister_tx(state_.get());
 }
 
-Result<void> Tx::put(std::string_view key,
+std::expected<void, ErrorState> Tx::put(std::string_view key,
                      std::span<const std::byte> val) {
     TxState& state = *state_;
     if (auto usable = check_usable(state); !usable) return usable;
@@ -216,7 +220,7 @@ Result<void> Tx::put(std::string_view key,
         return valid;
     }
     if (val.size() > kAbsoluteMaxValueSize) {
-        return Result<void>::error(Error::ValueTooLarge);
+        return std::unexpected(ErrorState{Error::ValueTooLarge});
     }
     DbInner& inner = *state.db;
     Tree tree(inner);
@@ -225,7 +229,7 @@ Result<void> Tx::put(std::string_view key,
     if (!acquire_lock(state, key, LockMode::kExclusive)) {
         auto aborted = abort_transaction(state);
         (void)aborted;
-        return Result<void>::error(Error::TxAborted);
+        return std::unexpected(ErrorState{Error::TxAborted});
     }
     // Step 2: the before-image, read under the lock.
     auto lookup = tree.lookup(key);
@@ -244,7 +248,7 @@ Result<void> Tx::put(std::string_view key,
                               kLeafCellOverhead - key.size() -
                               lookup.value().high_key_length;
     if (val.size() > limit) {
-        return Result<void>::error(Error::ValueTooLarge);
+        return std::unexpected(ErrorState{Error::ValueTooLarge});
     }
     // Step 3: append the Update record and the write-set entry.
     LogRecord record;
@@ -271,10 +275,10 @@ Result<void> Tx::put(std::string_view key,
         (void)aborted;
         return applied;
     }
-    return Result<void>::ok();
+    return {};
 }
 
-Result<std::vector<std::byte>> Tx::get(std::string_view key) {
+std::expected<std::vector<std::byte>, ErrorState> Tx::get(std::string_view key) {
     TxState& state = *state_;
     if (auto usable = check_usable(state); !usable) {
         return fail_like<std::vector<std::byte>>(usable);
@@ -286,18 +290,18 @@ Result<std::vector<std::byte>> Tx::get(std::string_view key) {
     if (!acquire_lock(state, key, LockMode::kShared)) {
         auto aborted = abort_transaction(state);
         (void)aborted;
-        return Result<std::vector<std::byte>>::error(Error::TxAborted);
+        return std::unexpected(ErrorState{Error::TxAborted});
     }
     Tree tree(*state.db);
     auto value = tree.get(key);
-    if (!value && value.error() != Error::NotFound) {
+    if (!value && value.error().error != Error::NotFound) {
         auto aborted = abort_transaction(state);
         (void)aborted;
     }
     return value;
 }
 
-Result<void> Tx::delete_(std::string_view key) {
+std::expected<void, ErrorState> Tx::delete_(std::string_view key) {
     TxState& state = *state_;
     if (auto usable = check_usable(state); !usable) return usable;
     if (auto valid = validate_key_arg(key, /*allow_empty=*/false);
@@ -310,7 +314,7 @@ Result<void> Tx::delete_(std::string_view key) {
     if (!acquire_lock(state, key, LockMode::kExclusive)) {
         auto aborted = abort_transaction(state);
         (void)aborted;
-        return Result<void>::error(Error::TxAborted);
+        return std::unexpected(ErrorState{Error::TxAborted});
     }
     auto lookup = tree.lookup(key);
     if (!lookup) {
@@ -323,7 +327,7 @@ Result<void> Tx::delete_(std::string_view key) {
         // Deleting an absent key is not an error that aborts: the
         // transaction continues, and nothing is logged (07
         // section 2).
-        return Result<void>::error(Error::NotFound);
+        return std::unexpected(ErrorState{Error::NotFound});
     }
     LogRecord record;
     record.type = LogRecordType::kUpdate;
@@ -346,10 +350,10 @@ Result<void> Tx::delete_(std::string_view key) {
         (void)aborted;
         return applied;
     }
-    return Result<void>::ok();
+    return {};
 }
 
-Result<std::vector<Entry>> Tx::scan_range(std::string_view start,
+std::expected<std::vector<Entry>, ErrorState> Tx::scan_range(std::string_view start,
                                           std::string_view end) {
     TxState& state = *state_;
     if (auto usable = check_usable(state); !usable) {
@@ -364,7 +368,7 @@ Result<std::vector<Entry>> Tx::scan_range(std::string_view start,
         return fail_like<std::vector<Entry>>(valid);
     }
     if (!start.empty() && !end.empty() && start >= end) {
-        return Result<std::vector<Entry>>::ok({});
+        return {};
     }
     Tree tree(*state.db);
     // A shared lock on each key at the moment the scan copies it
@@ -396,12 +400,12 @@ Result<std::vector<Entry>> Tx::scan_range(std::string_view start,
     if (denied) {
         auto aborted = abort_transaction(state);
         (void)aborted;
-        return Result<std::vector<Entry>>::error(Error::TxAborted);
+        return std::unexpected(ErrorState{Error::TxAborted});
     }
-    return Result<std::vector<Entry>>::ok(std::move(out));
+    return out;
 }
 
-Result<void> Tx::commit() {
+std::expected<void, ErrorState> Tx::commit() {
     TxState& state = *state_;
     if (auto usable = check_usable(state); !usable) return usable;
     if (!state.write_set.empty()) {
@@ -432,10 +436,10 @@ Result<void> Tx::commit() {
     // (06 section 7).
     release_locks(state);
     state.phase = TxState::Phase::kCommitted;
-    return Result<void>::ok();
+    return {};
 }
 
-Result<void> Tx::rollback() {
+std::expected<void, ErrorState> Tx::rollback() {
     TxState& state = *state_;
     if (auto usable = check_usable(state); !usable) return usable;
     return abort_transaction(state);
@@ -445,20 +449,28 @@ Result<void> Tx::rollback() {
 // Db::begin
 // ------------------------------------------------------------------
 
-Result<Tx> Db::begin() const {
-    if (!inner_ || inner_->is_closed()) {
-        return Result<Tx>::error(Error::DbClosed);
+std::expected<Tx, ErrorState> Db::begin() const {
+    if (!inner_ || inner_->is_closed() || inner_->is_closing()) {
+        return std::unexpected(ErrorState{Error::DbClosed});
     }
     // A poisoned Db starts no new transactions (see check_usable).
     if (const auto sticky = inner_->log.sticky_error()) {
-        return Result<Tx>::error(sticky->error, sticky->os_error);
+        return std::unexpected(*sticky);
     }
     auto state = std::make_unique<TxState>();
     state->db = inner_.get();
     state->id = inner_->allocate_tx_id();
+    // Registration re-checks the closing state under the registry
+    // mutex: a shutdown() that began after the is_closed() check
+    // above has either snapshotted this state for its abort pass
+    // (impossible — it is not registered yet) or refuses the
+    // registration here, so no transaction can slip in behind the
+    // abort pass and survive it.
+    if (!inner_->try_register_tx(state.get())) {
+        return std::unexpected(ErrorState{Error::DbClosed});
+    }
     Tx tx(inner_, std::move(state));
-    inner_->register_tx(tx.state_.get());
-    return Result<Tx>::ok(std::move(tx));
+    return tx;
 }
 
 }  // namespace jomodb

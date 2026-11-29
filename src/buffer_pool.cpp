@@ -119,7 +119,7 @@ std::optional<std::size_t> BufferPool::pick_victim_locked() {
     return std::nullopt;
 }
 
-Result<void> BufferPool::write_back_frame(std::size_t frame) {
+std::expected<void, ErrorState> BufferPool::write_back_frame(std::size_t frame) {
     PageId page_id;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -158,7 +158,7 @@ Result<void> BufferPool::write_back_frame(std::size_t frame) {
         if (meta_[frame].page_id == page_id) meta_[frame].dirty = false;
     }
     read_lock.unlock();
-    return Result<void>::ok();
+    return {};
 }
 
 void BufferPool::unpin(std::size_t frame, bool mark_dirty) {
@@ -169,21 +169,21 @@ void BufferPool::unpin(std::size_t frame, bool mark_dirty) {
     meta.pin_count -= 1;
 }
 
-Result<PageGuard> BufferPool::fetch(PageId page_id, LatchMode mode) {
+std::expected<PageGuard, ErrorState> BufferPool::fetch(PageId page_id, LatchMode mode) {
     return get_frame(page_id, mode, /*create=*/false);
 }
 
-Result<PageGuard> BufferPool::new_page(PageId page_id, LatchMode mode) {
+std::expected<PageGuard, ErrorState> BufferPool::new_page(PageId page_id, LatchMode mode) {
     // The caller is about to overwrite the whole page; a read latch
     // would make that a data race by contract, so reject it here
     // instead of latching in the wrong mode.
     if (mode != LatchMode::kWrite) {
-        return Result<PageGuard>::error(Error::InvalidArgument);
+        return std::unexpected(ErrorState{Error::InvalidArgument});
     }
     return get_frame(page_id, mode, /*create=*/true);
 }
 
-Result<PageGuard> BufferPool::get_frame(PageId page_id, LatchMode mode,
+std::expected<PageGuard, ErrorState> BufferPool::get_frame(PageId page_id, LatchMode mode,
                                         bool create) {
     while (true) {
         std::size_t frame;
@@ -209,13 +209,13 @@ Result<PageGuard> BufferPool::get_frame(PageId page_id, LatchMode mode,
                 PageGuard guard(this, frame, page_id, mode);
                 try {
                     guard.acquire();
-                } catch (const std::system_error&) {
+                } catch (const std::system_error& e) {
                     // The pin above must not leak: detach the guard
                     // (its destructor then unpins nothing) and unpin
                     // here.
                     guard.pool_ = nullptr;
                     unpin(frame, /*mark_dirty=*/false);
-                    return Result<PageGuard>::error(Error::Io);
+                    return std::unexpected(ErrorState{Error::Io, e.code()});
                 }
                 if (create) {
                     // Defensive: new_page on an already-cached page
@@ -226,7 +226,7 @@ Result<PageGuard> BufferPool::get_frame(PageId page_id, LatchMode mode,
                     std::fill(bytes.begin(), bytes.end(), std::byte{0});
                     guard.mark_dirty();
                 }
-                return Result<PageGuard>::ok(std::move(guard));
+                return guard;
             }
 
             // Miss: choose a victim and reserve it. The victim's old
@@ -244,7 +244,7 @@ Result<PageGuard> BufferPool::get_frame(PageId page_id, LatchMode mode,
             // page now finds the claim and waits on the same flags.
             const auto victim = pick_victim_locked();
             if (!victim) {
-                return Result<PageGuard>::error(Error::BufferFull);
+                return std::unexpected(ErrorState{Error::BufferFull});
             }
             frame = *victim;
             FrameMeta& meta = meta_[frame];
@@ -263,8 +263,7 @@ Result<PageGuard> BufferPool::get_frame(PageId page_id, LatchMode mode,
                     meta_[frame].evicting = false;
                     meta_[frame].pin_count = 0;
                     load_cv_.notify_all();
-                    return Result<PageGuard>::error(written.error(),
-                                                    written.error_code());
+                    return std::unexpected(written.error());
                 }
             }
 
@@ -282,7 +281,7 @@ Result<PageGuard> BufferPool::get_frame(PageId page_id, LatchMode mode,
         }
 
         // Eviction/loading path (no pool mutex held): fill the frame.
-        Result<void> loaded = Result<void>::ok();
+        std::expected<void, ErrorState> loaded = {};
         if (create) {
             frames_[frame]->image.fill(std::byte{0});
         } else {
@@ -290,7 +289,7 @@ Result<PageGuard> BufferPool::get_frame(PageId page_id, LatchMode mode,
             if (!read) {
                 loaded = read;
             } else if (!TreePage::verify_checksum(frames_[frame]->image)) {
-                loaded = Result<void>::error(Error::Corrupt);
+                loaded = std::unexpected(ErrorState{Error::Corrupt});
             }
         }
         {
@@ -308,25 +307,24 @@ Result<PageGuard> BufferPool::get_frame(PageId page_id, LatchMode mode,
             load_cv_.notify_all();
         }
         if (!loaded) {
-            return Result<PageGuard>::error(loaded.error(),
-                                            loaded.error_code());
+            return std::unexpected(loaded.error());
         }
         PageGuard guard(this, frame, page_id, mode);
         try {
             guard.acquire();
-        } catch (const std::system_error&) {
+        } catch (const std::system_error& e) {
             // Same pin-leak guard as the hit path: the frame stays
             // mapped and loaded; only the pin is dropped.
             guard.pool_ = nullptr;
             unpin(frame, /*mark_dirty=*/false);
-            return Result<PageGuard>::error(Error::Io);
+            return std::unexpected(ErrorState{Error::Io, e.code()});
         }
-        return Result<PageGuard>::ok(std::move(guard));
+        return guard;
     }
 }
 
-Result<void> BufferPool::flush_all() {
-    Result<void> first_error = Result<void>::ok();
+std::expected<void, ErrorState> BufferPool::flush_all() {
+    std::expected<void, ErrorState> first_error = {};
     for (std::size_t frame = 0; frame < frames_.size(); ++frame) {
         bool pinned = false;
         {

@@ -50,7 +50,7 @@ void encode_meta_page(const MetaPage& meta, PageImage& out);
 
 // Verifies the checksum, magic, format version and page size; any
 // mismatch is Error::Corrupt.
-Result<MetaPage> decode_meta_page(const PageImage& image);
+std::expected<MetaPage, ErrorState> decode_meta_page(const PageImage& image);
 
 // ------------------------------------------------------------------
 // Tree page (pages >= 1), 02-files-and-pages.md section 3.
@@ -123,7 +123,7 @@ class TreePage {
     // not fit even after compaction — the tree treats that as the
     // split trigger (03 section 5), so it is not an error here.
     // NOTES (Phase 1 choice, design-silent): the bool result keeps
-    // "page full" out of the Result taxonomy at this layer.
+    // "page full" out of the error taxonomy at this layer.
     bool insert_leaf_cell(std::size_t pos,
                           std::span<const std::byte> key,
                           std::span<const std::byte> value);

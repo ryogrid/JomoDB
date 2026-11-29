@@ -60,7 +60,7 @@ void file_basics() {
     std::vector<std::byte> big(4096);
     auto short_read = f.read_at(0, big);
     CHECK(!short_read.has_value());
-    CHECK(short_read.error() == Error::Io);
+    CHECK(short_read.error().error == Error::Io);
 
     f.close();
     CHECK(!f.is_open());

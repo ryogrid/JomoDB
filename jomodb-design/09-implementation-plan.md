@@ -13,8 +13,8 @@ interface, so Phase 0 is environment setup plus a smoke check that the
 toolchain behaves as documented, not a research gate.
 
 Tasks:
-- Set up the build: CMake (>= 3.20) project in the C++22-era draft
-  mode (C++2b; `CMAKE_CXX_STANDARD 23` with extensions off — see the
+- Set up the build: CMake (>= 3.20) project in C++23
+  (`CMAKE_CXX_STANDARD 23` with extensions off — see the
   toolchain policy in `01-architecture.md` section 6) and a conforming
   compiler (GCC >= 13 or Clang >= 17); targets: the `jomodb` library,
   the `jomodb-cli` executable stub, and test executables registered
@@ -256,7 +256,7 @@ Size estimate: ~250 lines.
 | Risk | Impact | Mitigation |
 |---|---|---|
 | `std::shared_mutex` writer starvation under read-heavy latch traffic (the standard gives no fairness guarantee; the underlying rwlock may prefer readers) | latency outliers, theoretical latch convoying | latch holds are microseconds and the B-link protocol bounds readers per page; if the Phase 4 stress test shows pathological behaviour, revisit with a fairness-aware latch built on `std::mutex` + `std::condition_variable` inside the buffer pool only |
-| An exception (in practice `std::bad_alloc`) unwinding through an internal critical section leaves in-memory state half-updated | correctness | RAII lock guards always release the lock itself; policy in `01-architecture.md` section 3 keeps critical sections non-allocating (buffers grown outside the lock), and expected failures are returned as `Result` errors, never thrown |
+| An exception (in practice `std::bad_alloc`) unwinding through an internal critical section leaves in-memory state half-updated | correctness | RAII lock guards always release the lock itself; policy in `01-architecture.md` section 3 keeps critical sections non-allocating (buffers grown outside the lock), and expected failures are returned as `std::expected` errors, never thrown |
 | ThreadSanitizer builds run roughly an order of magnitude slower | Phase 4 evidence is gathered at reduced volume | TSan run uses reduced iteration counts but the full contention shapes; the 100-consecutive-run acceptance on the plain build carries the volume |
 | No-wait abort rates under hot-key contention make the stress test flaky | test noise | contention tests assert bounded completion with retries, not zero aborts; aborts are correct behaviour |
 | Unbounded WAL growth surprises users | operational | documented as a requirement consequence (R8/R9) in README and in `00-overview-and-requirements.md`; no silent fix attempted |

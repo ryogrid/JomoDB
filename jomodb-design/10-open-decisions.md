@@ -66,7 +66,7 @@ files.
 
 **Options.** (a) Keep `close()` as an addition (current design),
 shaped for C++: a `const` member function on the handle,
-`Result<void> close()`, idempotent, with destruction of the internal
+`std::expected<void, ErrorState> close()`, idempotent, with destruction of the internal
 state as a best-effort fallback that performs the same protocol and
 discards errors. (b) Omit it and rely on destruction alone —
 rejected: a destructor cannot return an error, so a failed final
@@ -209,28 +209,48 @@ Affects: `02-files-and-pages.md` section 1, `07-public-api.md`.
 
 ## D11. Error reporting shape (C++-specific)
 
-**Question.** How are failures reported, given that `std::expected` —
-the standard C++ type for value-or-error returns — is a C++23
-feature, and this design restricts itself to the C++22-era feature
-set? (GCC 13's C++2b build mode does provide `std::expected`; the
-feature ceiling is a deliberate design choice, not a hard limit.)
+**Question.** How are failures reported?
+
+**Decision (2026-11-29, Ryo's direction):** adopt the standard
+type — every fallible function returns
+`std::expected<T, ErrorState>`, where `ErrorState` is the design's
+error payload: the public `enum class Error` carrying the fixed
+taxonomy, plus the OS `std::error_code` preserved alongside for
+`Error::Io` (`07-public-api.md` section 3). The payload survives
+the adoption unchanged, so no diagnostic information is lost:
+`std::expected<T, Error>` alone would not carry the pair, but
+`std::expected<T, ErrorState>` does. Callers still check
+explicitly — the taxonomy is routine control flow (see option (d)
+below), and the no-exceptions discipline for expected failures
+stands.
+
+History, briefly: the decision was originally framed under a
+self-imposed "C++22-era feature ceiling" that treated
+`std::expected` as forgone, and a minimal hand-written `Result<T>`
+over `std::variant<T, ErrorState>` was implemented instead. When
+the language designation was corrected to C++23 on 2026-11-29, the
+hand-written type was first retained on its merits; Ryo then
+directed the migration to `std::expected` the same day, and this
+decision records that adoption. Both earlier positions are
+superseded.
 
 **Options.**
-- (a) A minimal hand-written `Result<T>` class template holding
-  `std::variant<T, ErrorState>`, modelled on `std::expected`'s interface
-  (`has_value`, `value`, `error`), with `Error` a public `enum class`
-  carrying the design's fixed taxonomy and the OS `std::error_code`
-  preserved alongside for `Error::Io` (current design,
-  `07-public-api.md` section 3). Callers check explicitly; the
-  interface will look familiar to anyone who knows `std::expected`,
-  and migrating to it later (if the language floor ever rises to
-  C++23) is mechanical.
-- (b) A plain status enum returned from every function, with results
+- (a) `std::expected<T, ErrorState>` (decided, see above). The
+  standard value-or-error type with the design's own payload; the
+  interface (`has_value`, `value`, `error`) is the one the
+  hand-written type modelled, so call sites read the same, with
+  `.error()` yielding the whole `ErrorState` (`.error().error` is
+  the taxonomy code, `.error().os_error` the preserved OS error).
+- (b) A minimal hand-written `Result<T>` class template over
+  `std::variant<T, ErrorState>` (the original implementation,
+  superseded). It worked, but it re-implements a standard type to
+  carry a payload the standard type carries equally well.
+- (c) A plain status enum returned from every function, with results
   delivered through out-parameters (the RocksDB `Status` style).
   Simple and C-like, but value-returning operations (`get`,
   `scan_range`, `begin`) all grow out-parameters, an ignored status is
   easy and silent, and composing calls is noticeably clumsier.
-- (c) Exceptions as the primary mechanism. Idiomatic in much C++
+- (d) Exceptions as the primary mechanism. Idiomatic in much C++
   code, but most of this taxonomy is routine control flow, not
   exceptional conditions: `NotFound` is an ordinary answer, and
   `TxAborted` is the *expected* outcome of contention under no-wait.
@@ -290,7 +310,7 @@ functions (current design), or as consuming operations?
   finished *without* the caller calling commit/rollback (a forced
   abort inside `put`), so runtime state checks exist regardless.
 - (b) Consuming member functions via `&&`-ref-qualification
-  (`Result<void> commit() &&`): the C++ analogue of a by-value
+  (`std::expected<void, ErrorState> commit() &&`): the C++ analogue of a by-value
   consuming method — use-after-finish on the success paths becomes a
   compile error. But the forced-abort path still leaves a
   live-but-dead `Tx` value in the caller's hands, so `TxNotActive`

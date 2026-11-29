@@ -8,7 +8,7 @@ specifies invariants and each operation.
 
 ## 1. From the in-memory reference to disk pages
 
-| Reference (Go, in-memory) | JomoDB (C++22, on-disk) |
+| Reference (Go, in-memory) | JomoDB (C++23, on-disk) |
 |---|---|
 | `Node` object | one 4 KiB page (layout in `02-files-and-pages.md`) |
 | `*Node` pointer | PageID (`std::uint64_t`); 0 = none |
@@ -65,12 +65,12 @@ follows the reference's `searchNode` loop, with pages fetched and latched
 through the buffer pool:
 
 ```cpp
-Result<PageGuard> locate_leaf(std::span<const std::byte> key, LatchMode leaf_mode) {
+std::expected<PageGuard, ErrorState> locate_leaf(std::span<const std::byte> key, LatchMode leaf_mode) {
     PageId page_id = read_root_page_id();   // root latch shared lock, copied, released
     PageGuard parent;                        // empty; coupling keeps one page back
     LatchMode mode = LatchMode::Read;        // ancestors are always latched shared
     for (;;) {
-        Result<PageGuard> fetched = buffer_pool.fetch(page_id, mode);  // pin + latch
+        std::expected<PageGuard, ErrorState> fetched = buffer_pool.fetch(page_id, mode);  // pin + latch
         if (!fetched) return fetched;       // propagate the error (BufferFull, ...)
         PageGuard page = std::move(fetched).value();
         parent = PageGuard{};               // child is latched: release the page we came from
@@ -81,7 +81,7 @@ Result<PageGuard> locate_leaf(std::span<const std::byte> key, LatchMode leaf_mod
         }
         if (page.is_leaf()) {
             if (mode == leaf_mode) {
-                return Result<PageGuard>::ok(std::move(page));
+                return std::move(page);
             }
             // A writer needs the leaf exclusively: release the shared
             // latch and re-fetch the same page in write mode, then loop

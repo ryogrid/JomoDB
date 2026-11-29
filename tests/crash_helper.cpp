@@ -43,9 +43,9 @@ void emit(const std::string& line) {
     std::fflush(stdout);
 }
 
-[[noreturn]] void die(const char* what, const Result<void>& r) {
+[[noreturn]] void die(const char* what, const std::expected<void, ErrorState>& r) {
     std::fprintf(stderr, "crash-helper: %s failed: %s\n", what,
-                 r.has_value() ? "<value>" : to_string(r.error()));
+                 r.has_value() ? "<value>" : to_string(r.error().error));
     ::_exit(3);
 }
 
@@ -86,14 +86,14 @@ void run_ops(Db& db, const std::vector<Op>& ops, bool commit_it,
         ::_exit(3);
     }
     for (const Op& op : ops) {
-        Result<void> applied =
+        std::expected<void, ErrorState> applied =
             op.is_delete
                 ? tx.value().delete_(op.key)
                 : tx.value().put(op.key, bytes_of(op.value));
         // Deleting a key that does not exist is NotFound, which is
         // a successful no-op for the model (the key stays absent).
         if (!applied && !(op.is_delete &&
-                          applied.error() == Error::NotFound)) {
+                          applied.error().error == Error::NotFound)) {
             die("op", applied);
         }
     }
@@ -113,7 +113,7 @@ int run_mode(const char* path, std::uint64_t seed, int tx_count,
     auto db = Db::open_with_options(path, Options{.frame_count = frames});
     if (!db) {
         std::fprintf(stderr, "crash-helper: open failed: %s\n",
-                     to_string(db.error()));
+                     to_string(db.error().error));
         return 3;
     }
     Rng rng{seed * 0x9E3779B97F4A7C15ull + 0x1234567ull};
@@ -147,7 +147,7 @@ int steal_mode(const char* path, std::size_t frames) {
     auto db = Db::open_with_options(path, Options{.frame_count = frames});
     if (!db) {
         std::fprintf(stderr, "crash-helper: open failed: %s\n",
-                     to_string(db.error()));
+                     to_string(db.error().error));
         return 3;
     }
     const std::string filler(400, 'f');

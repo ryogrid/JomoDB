@@ -26,7 +26,7 @@ All integers little-endian. Each record:
 | Offset | Size | Field | Notes |
 |---|---|---|---|
 | 0 | 4 | total length | length of the whole record including this field and the CRC; lets a scanner step record to record |
-| 4 | 1 | record type | 1 = Update, 2 = Commit, 3 = Abort |
+| 4 | 1 | record type | 1 = Update, 2 = Commit, 3 = Abort, 4 = Checkpoint |
 | 5 | 8 | transaction ID | |
 | 13 | 8 | prev LSN | LSN of this transaction's previous record; 0 = none (first record of the transaction). Chains a transaction's records for undo |
 | 21 | … | type-specific body | below |
@@ -48,6 +48,23 @@ Update record body (one key operation):
 A `Put` produces (before = old state of the key, after = new value). A
 `Delete` produces (before = old state, after = deleted). Commit and Abort
 records have empty bodies.
+
+Checkpoint records are written only by `Db::shutdown`
+(`07-public-api.md` section 1), never by a transaction: the transaction
+ID and prev LSN fields are 0. The body is a single field:
+
+| Size | Field | Notes |
+|---|---|---|
+| 8 | recovery-point LSN | the log end up to which the DB file was made durable by the shutdown — equal to the Checkpoint record's own LSN, because shutdown appends the record immediately after syncing the DB file, when the log end is exactly that watermark |
+
+The record is a certificate, and the ordering is the point: shutdown
+appends it only *after* its page flush and DB-file sync have completed
+(section 3), so when the record lands, its claim is already true. A
+crash anywhere before it lands leaves a durable DB file with no
+certificate — the safe direction, because recovery does not use the
+record (section 5) and replays the log in full either way. Written
+before the flush, the same crash could instead leave a durable but
+false certificate in the WAL.
 
 There is no Begin record: a transaction's first Update record implicitly
 begins it, and a transaction that performs no updates writes nothing to
@@ -112,6 +129,14 @@ treats the transaction as a loser (no Commit record) and undoes it from
 the Update records' before-images. Both paths converge to the same
 logical state.
 
+**Shutdown**: `Db::shutdown` (`07-public-api.md` section 1) appends
+nothing while it aborts the active transactions — each is closed by
+the ordinary Abort record of the rollback protocol above. Only after
+the last abort, the zero-active verification, the write-back of all
+dirty pages, and the DB-file sync does it append a single Checkpoint
+record (section 2) and flush the WAL up to and including that record.
+No other record is written at shutdown.
+
 ## 4. Log manager mechanics
 
 Two mutexes with disjoint roles, so that a sync never blocks an
@@ -142,7 +167,7 @@ The position state, every field guarded by the append mutex:
 Invariant: `flushed_lsn <= written_lsn <= next_lsn`.
 
 - Encoding a record (including its CRC) is done by the caller,
-  outside both mutexes. `Result<Lsn> append(record)`: reservation
+  outside both mutexes. `std::expected<Lsn, ErrorState> append(record)`: reservation
   and copy-in are **atomic** under the append mutex — the record's
   LSN is `next_lsn`, `next_lsn` advances by the record's length, and
   the pre-encoded bytes are copied into the buffer, all in the same
@@ -257,14 +282,15 @@ Invariant: `flushed_lsn <= written_lsn <= next_lsn`.
   may write the same bytes to the same offsets; the bytes are
   identical, so the duplication is harmless. Called (a) at commit,
   (b) by the buffer pool before writing back a dirty page (WAL
-  rule), (c) at `Db::close`. The WAL rule consequence, stated once
+  rule), (c) at `Db::shutdown` and `Db::close`. The WAL rule consequence, stated once
   here: a page write-back may treat an LSN
   as durable only via `flushed_lsn`, which never covers bytes not
   yet written to the file.
 - Flushing is never done per append: an append by itself performs no
-  sync, and flushing happens only at commit, under the WAL rule, and
-  at close. A commit's flush carries every record buffered up to its
-  Commit record — including other transactions' records — so
+  sync, and flushing happens only at commit, under the WAL rule, at
+  shutdown, and at close. A commit's flush carries every record
+  buffered up to its Commit record — including other transactions'
+  records — so
   concurrent committers are batched incidentally (group commit,
   decision D9): no explicit batching logic, no batching window, and
   no flusher thread. The sync is `::fsync` on the WAL file
@@ -294,6 +320,9 @@ transaction whose Commit record is torn away is a loser). Build:
 - `losers`: the remaining transaction IDs that have Update records.
   Undo's per-key facts are collected during the redo pass below,
   not here.
+- Checkpoint records are stepped over like any other record and
+  enter neither set: they belong to no transaction, and analysis
+  records nothing about them.
 
 Also record `valid_log_end` = offset just past the last valid record. New
 appends after recovery start at `valid_log_end` (the torn tail is simply
@@ -374,6 +403,13 @@ on an already-recovered database is harmless by idempotence.
   write-back after the corresponding log records.
 - It does not reclaim pages allocated by crashed transactions (they are
   unreachable garbage, `02-files-and-pages.md` section 6).
+- It does not use Checkpoint records. A checkpoint certifies a
+  recovery point (section 2), but recovery replays the whole log
+  regardless — no fast path, and above all no truncation: the
+  never-truncated log is what the torn-tail argument above rests
+  on. Redo and undo results are identical whether or not
+  Checkpoint records are present; the record is a marker for
+  readers of the log, not an input to recovery.
 
 ## 7. Known limitation — torn DB pages
 

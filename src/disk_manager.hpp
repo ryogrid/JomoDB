@@ -31,27 +31,27 @@ class DiskManager {
     DiskManager(const DiskManager&) = delete;
     DiskManager& operator=(const DiskManager&) = delete;
 
-    Result<void> read_page(PageId id,
+    std::expected<void, ErrorState> read_page(PageId id,
                            std::span<std::byte, kPageSize> out) const;
-    Result<void> write_page(PageId id,
+    std::expected<void, ErrorState> write_page(PageId id,
                             std::span<const std::byte, kPageSize> data);
-    Result<void> sync_db();
+    std::expected<void, ErrorState> sync_db();
 
     // Appends at the current end of the WAL and returns the offset
     // the bytes occupy — the LSN a Phase 3 record written here will
     // carry (LSN = byte offset, 02 section 1).
-    Result<std::uint64_t> wal_append(std::span<const std::byte> data);
+    std::expected<std::uint64_t, ErrorState> wal_append(std::span<const std::byte> data);
     // Positioned WAL write at an explicit offset (the log manager's
     // claim / flush / direct writes, 05 section 4). Advances the
     // tracked end if the write extends the file.
-    Result<void> wal_write_at(std::uint64_t offset,
+    std::expected<void, ErrorState> wal_write_at(std::uint64_t offset,
                               std::span<const std::byte> data);
     // Positioned WAL read (the recovery scanner, 05 section 5). A
     // read that runs past the end of the file is Error::Io, like
     // File::read_at's short read.
-    Result<void> wal_read_at(std::uint64_t offset,
+    std::expected<void, ErrorState> wal_read_at(std::uint64_t offset,
                              std::span<std::byte> out) const;
-    Result<void> wal_flush();  // ::fsync of the WAL file
+    std::expected<void, ErrorState> wal_flush();  // ::fsync of the WAL file
     std::uint64_t wal_size() const { return wal_end_.load(); }
 
     void close_files();

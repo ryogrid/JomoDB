@@ -1,9 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(jomodb CXX)
 
-# The project targets the C++22-era language mode. Neither GCC 13 nor
-# CMake has a literal "22" dialect: this selects the compiler's C++2b
-# mode (-std=c++23 on GCC 13), the draft standard of that era.
+# The project is C++23: this selects the C++23 mode
+# (-std=c++23 on GCC 13).
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -70,6 +69,20 @@ add_test(NAME stress COMMAND jomodb-concurrency-test stress)
 add_test(NAME contention COMMAND jomodb-concurrency-test contention)
 add_test(NAME storm COMMAND jomodb-concurrency-test storm)
 add_test(NAME log_concurrency COMMAND jomodb-concurrency-test logmt)
+
+# Phase 6 tests: WAL scanner fuzzing (hand-rolled truncation /
+# corruption loops over analyze_wal, the record codec, and
+# Db::open recovery), public-API boundary tests (size limits,
+# empty value, single-entry database, multi-level growth, scan
+# edges), and graceful-shutdown tests (Db::shutdown and the
+# CHECKPOINT record). All see src/ for the internal headers they
+# exercise.
+foreach(test_name wal_fuzz boundary shutdown)
+  add_executable(jomodb-${test_name}-test tests/${test_name}_test.cpp)
+  target_include_directories(jomodb-${test_name}-test PRIVATE src)
+  target_link_libraries(jomodb-${test_name}-test PRIVATE jomodb)
+  add_test(NAME ${test_name} COMMAND jomodb-${test_name}-test)
+endforeach()
 
 # End-to-end REPL test (Phase 5): a pure driver that forks and
 # execs the jomodb-cli binary (found as a sibling of the test

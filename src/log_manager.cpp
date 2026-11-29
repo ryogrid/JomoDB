@@ -57,11 +57,11 @@ void LogManager::drop_flushed_prefix_locked() {
     buffer_base_lsn_ += drop;
 }
 
-Result<Lsn> LogManager::append(std::span<const std::byte> record) {
+std::expected<Lsn, ErrorState> LogManager::append(std::span<const std::byte> record) {
     std::unique_lock<std::mutex> lock(append_mutex_);
     for (;;) {
         if (sticky_) {
-            return Result<Lsn>::error(sticky_->error, sticky_->os_error);
+            return std::unexpected(*sticky_);
         }
         if (record.size() <= capacity_ - buffer_.size()) {
             // Reserve + copy-in, atomically: the record's LSN is
@@ -70,7 +70,7 @@ Result<Lsn> LogManager::append(std::span<const std::byte> record) {
             const Lsn lsn = next_lsn_;
             buffer_.insert(buffer_.end(), record.begin(), record.end());
             next_lsn_ += record.size();
-            return Result<Lsn>::ok(lsn);
+            return lsn;
         }
         if (write_in_flight_) {
             // Claim discipline: at most one out-of-buffer write is
@@ -102,8 +102,7 @@ Result<Lsn> LogManager::append(std::span<const std::byte> record) {
                 // Waiters are woken so they observe it too.
                 set_sticky_locked(written);
                 cv_.notify_all();
-                return Result<Lsn>::error(written.error(),
-                                          written.error_code());
+                return std::unexpected(written.error());
             }
             // written_lsn_ is monotone: it is only ever advanced,
             // never assigned. A flush copy-write can already have
@@ -117,7 +116,7 @@ Result<Lsn> LogManager::append(std::span<const std::byte> record) {
             if (written_lsn_ < end) written_lsn_ = end;
             buffer_base_lsn_ = end;  // the empty buffer starts here
             cv_.notify_all();
-            return Result<Lsn>::ok(lsn);
+            return lsn;
         }
         // Spill: claim the whole current buffer. The swap advances
         // buffer_base_lsn_ past the claimed bytes while the mutex
@@ -137,8 +136,7 @@ Result<Lsn> LogManager::append(std::span<const std::byte> record) {
         if (!written) {
             set_sticky_locked(written);
             cv_.notify_all();
-            return Result<Lsn>::error(written.error(),
-                                      written.error_code());
+            return std::unexpected(written.error());
         }
         // Ranges are claimed in LSN order and only one is in
         // flight, so the written prefix advances past exactly this
@@ -159,19 +157,19 @@ Result<Lsn> LogManager::append(std::span<const std::byte> record) {
     }
 }
 
-Result<void> LogManager::flush_up_to(Lsn target) {
+std::expected<void, ErrorState> LogManager::flush_up_to(Lsn target) {
     // Flushers are serialized before any of them looks at the
     // position state; the flush mutex is held for the whole call,
     // including waits and the sync. Appends never take it.
     std::lock_guard<std::mutex> flush_lock(flush_mutex_);
     std::unique_lock<std::mutex> lock(append_mutex_);
     if (sticky_) {
-        return Result<void>::error(sticky_->error, sticky_->os_error);
+        return std::unexpected(*sticky_);
     }
-    if (flushed_lsn_ >= target) return Result<void>::ok();
+    if (flushed_lsn_ >= target) return {};
     // A flush never reaches for bytes that have not been appended.
     const std::uint64_t goal = std::min<std::uint64_t>(target, next_lsn_);
-    if (goal <= flushed_lsn_) return Result<void>::ok();
+    if (goal <= flushed_lsn_) return {};
 
     // Wait for an in-flight out-of-buffer write whose range
     // intersects (flushed_lsn_, goal): bytes not yet written to the
@@ -181,7 +179,7 @@ Result<void> LogManager::flush_up_to(Lsn target) {
            in_flight_begin_ < goal && in_flight_end_ > flushed_lsn_) {
         cv_.wait(lock);
         if (sticky_) {
-            return Result<void>::error(sticky_->error, sticky_->os_error);
+            return std::unexpected(*sticky_);
         }
     }
 
@@ -201,7 +199,7 @@ Result<void> LogManager::flush_up_to(Lsn target) {
             flushed_lsn_ = std::min(goal, written_lsn_);
         }
         drop_flushed_prefix_locked();
-        return Result<void>::ok();
+        return {};
     }
 
     // No out-of-buffer write is in flight over the unwritten span,
@@ -218,11 +216,11 @@ Result<void> LogManager::flush_up_to(Lsn target) {
         buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(copy_len));
     lock.unlock();
     auto written = disk_.wal_write_at(copy_base, bytes);
-    Result<void> synced = Result<void>::ok();
+    std::expected<void, ErrorState> synced = {};
     if (written) synced = disk_.wal_flush();
     lock.lock();
     if (!written || !synced) {
-        const Result<void>& failure = !written ? written : synced;
+        const std::expected<void, ErrorState>& failure = !written ? written : synced;
         set_sticky_locked(failure);
         cv_.notify_all();
         return failure;
@@ -241,7 +239,7 @@ Result<void> LogManager::flush_up_to(Lsn target) {
         flushed_lsn_ = std::min(goal, written_lsn_);
     }
     drop_flushed_prefix_locked();
-    return Result<void>::ok();
+    return {};
 }
 
 }  // namespace jomodb

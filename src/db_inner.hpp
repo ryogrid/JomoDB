@@ -5,7 +5,8 @@
 // and the lock manager; the page allocator lives here (02
 // section 6), the root latch guards the in-memory root PageId
 // (01 section 4), and a registry tracks live transactions so
-// close() can force-roll-back the ones still active (06 section 1).
+// close() can force-roll-back the ones still active and shutdown()
+// can abort and account for every one of them (06 section 1).
 
 #include <atomic>
 #include <memory>
@@ -28,9 +29,9 @@ struct DbInner {
     // Create path: both files are new. Open path: both files
     // exist; reads back the meta page, analyzes the WAL, and runs
     // recovery (05 section 5) before returning.
-    static Result<std::shared_ptr<DbInner>> create(const std::string& path,
+    static std::expected<std::shared_ptr<DbInner>, ErrorState> create(const std::string& path,
                                                    const Options& options);
-    static Result<std::shared_ptr<DbInner>> open_existing(
+    static std::expected<std::shared_ptr<DbInner>, ErrorState> open_existing(
         const std::string& path, const Options& options);
 
     // `log_start` is the log manager's starting offset (0 for a new
@@ -50,14 +51,36 @@ struct DbInner {
     // every still-active transaction, write back all dirty pages,
     // sync the DB file, flush and sync the WAL, close both files.
     // Idempotent.
-    Result<void> close();
+    std::expected<void, ErrorState> close();
+
+    // The graceful shutdown protocol of 07 section 1, the strict
+    // counterpart of close(): enter the closing state FIRST (so
+    // no new transaction can begin), abort every still-active
+    // transaction, verify that none remains active, write back
+    // all dirty pages and sync the DB file, and only then append
+    // a Checkpoint record to the WAL and flush the WAL — the
+    // record certifies a recovery point that is already true when
+    // it lands (05 section 2). The files are NOT closed; close()
+    // still releases them. A successful shutdown is idempotent; a
+    // failed one returns the first error encountered, leaves the
+    // Db closing, and may be retried. After a close() that no
+    // successful shutdown preceded, the protocol can no longer be
+    // performed and shutdown() returns Error::DbClosed.
+    std::expected<void, ErrorState> shutdown();
     bool is_closed() const { return closed_.load(); }
+    // The closing state (shutdown semantics, 07 section 1): set
+    // before the abort pass, it refuses new transactions at the
+    // transaction layer (Db::begin, Tx::check_usable) while the
+    // tree layer — which refuses raw operations only once
+    // closed_ is set — stays usable for the aborts' undo. closed_
+    // is set when the abort pass is done, exactly as in close().
+    bool is_closing() const { return closing_.load(); }
 
     // Page allocator (02 section 6): hands out meta.page_count as
     // the new PageId, increments it and rewrites the meta page (a
     // direct positioned write, not through the buffer pool). The
     // caller formats the page itself via BufferPool::new_page.
-    Result<PageId> allocate_page();
+    std::expected<PageId, ErrorState> allocate_page();
 
     // Transaction IDs come from this counter (06 section 1). The
     // meta page's next_tx_id is refreshed from it whenever the meta
@@ -67,9 +90,16 @@ struct DbInner {
 
     // Live-transaction registry (06 section 1): Db::begin
     // registers, ~Tx unregisters. close() force-rolls-back every
-    // registered transaction that is still active.
-    void register_tx(TxState* state);
+    // registered transaction that is still active; shutdown()
+    // aborts them and verifies through active_tx_count() that
+    // none remains active. Registration re-checks the closing /
+    // closed state under the registry mutex: once shutdown() (or
+    // close()) has set it, no registration can slip in behind the
+    // abort pass — a begin() that loses that race fails with
+    // Error::DbClosed instead.
+    bool try_register_tx(TxState* state);
     void unregister_tx(TxState* state);
+    std::size_t active_tx_count();
 
     // Root pointer (01 section 4): the in-memory copy is
     // authoritative while the DB is open and is guarded by the root
@@ -83,7 +113,7 @@ struct DbInner {
     // if the swap happened, ok(false) if the root had already
     // changed (the caller then posts its separator by re-descent
     // instead, and the prepared root page becomes unreachable).
-    Result<bool> swap_root_page_id(PageId expected, PageId new_root);
+    std::expected<bool, ErrorState> swap_root_page_id(PageId expected, PageId new_root);
     std::uint64_t page_count() const;
 
     DiskManager disk;
@@ -94,7 +124,7 @@ struct DbInner {
   private:
     // Precondition: allocator_mutex_ held (or the object is still
     // being constructed).
-    Result<void> write_meta_locked();
+    std::expected<void, ErrorState> write_meta_locked();
     // Snapshots the registry and aborts every still-active
     // transaction in it (the abort procedure of tx.cpp).
     void force_rollback_all();
@@ -106,7 +136,9 @@ struct DbInner {
     mutable std::mutex allocator_mutex_;
     std::mutex close_mutex_;
     std::atomic<bool> closed_{false};
-    bool close_attempted_ = false;  // under close_mutex_
+    std::atomic<bool> closing_{false};
+    bool close_attempted_ = false;     // under close_mutex_
+    bool shutdown_done_ = false;       // under close_mutex_
     std::atomic<std::uint64_t> next_tx_id_{1};
     mutable std::mutex registry_mutex_;
     std::unordered_set<TxState*> registry_;  // under registry_mutex_

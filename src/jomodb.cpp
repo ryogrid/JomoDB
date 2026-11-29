@@ -50,18 +50,18 @@ Db::Db(Db&& other) noexcept = default;
 Db& Db::operator=(Db&& other) noexcept = default;
 Db::~Db() = default;
 
-Result<Db> Db::open(std::string_view filepath) {
+std::expected<Db, ErrorState> Db::open(std::string_view filepath) {
     return open_with_options(filepath, Options{});
 }
 
-Result<Db> Db::open_with_options(std::string_view filepath,
+std::expected<Db, ErrorState> Db::open_with_options(std::string_view filepath,
                                  const Options& options) {
     const std::string path(filepath);
     const bool db_exists = std::filesystem::exists(path);
     const bool wal_exists = std::filesystem::exists(path + ".wal");
     // Exactly one of the two files exists: an inconsistent state
     // (02 section 1).
-    if (db_exists != wal_exists) return Result<Db>::error(Error::Corrupt);
+    if (db_exists != wal_exists) return std::unexpected(ErrorState{Error::Corrupt});
 
     // NOTE: when neither file exists this call creates the database.
     // Two processes racing to create the same database are outside
@@ -70,14 +70,19 @@ Result<Db> Db::open_with_options(std::string_view filepath,
     auto inner = db_exists ? DbInner::open_existing(path, options)
                            : DbInner::create(path, options);
     if (!inner) {
-        return Result<Db>::error(inner.error(), inner.error_code());
+        return std::unexpected(inner.error());
     }
-    return Result<Db>::ok(Db(std::move(inner).value()));
+    return Db(std::move(inner).value());
 }
 
-Result<void> Db::close() const {
-    if (!inner_) return Result<void>::error(Error::DbClosed);
+std::expected<void, ErrorState> Db::close() const {
+    if (!inner_) return std::unexpected(ErrorState{Error::DbClosed});
     return inner_->close();
+}
+
+std::expected<void, ErrorState> Db::shutdown() const {
+    if (!inner_) return std::unexpected(ErrorState{Error::DbClosed});
+    return inner_->shutdown();
 }
 
 }  // namespace jomodb

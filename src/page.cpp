@@ -89,25 +89,25 @@ void encode_meta_page(const MetaPage& meta, PageImage& out) {
     store_u32(img, kMetaChecksumOff, crc);
 }
 
-Result<MetaPage> decode_meta_page(const PageImage& image) {
+std::expected<MetaPage, ErrorState> decode_meta_page(const PageImage& image) {
     const std::span<const std::byte> img(image);
     constexpr std::size_t kMetaChecksumOff = 4084;
     const std::uint32_t stored = load_u32(img, kMetaChecksumOff);
     const std::uint32_t actual =
         crc32c(img.subspan(0, kMetaChecksumOff));
-    if (stored != actual) return Result<MetaPage>::error(Error::Corrupt);
+    if (stored != actual) return std::unexpected(ErrorState{Error::Corrupt});
     if (std::memcmp(img.data(), "JomoDB01", 8) != 0)
-        return Result<MetaPage>::error(Error::Corrupt);
+        return std::unexpected(ErrorState{Error::Corrupt});
     if (load_u32(img, 8) != 1)  // format version
-        return Result<MetaPage>::error(Error::Corrupt);
+        return std::unexpected(ErrorState{Error::Corrupt});
     if (load_u32(img, 12) != kPageSize)
-        return Result<MetaPage>::error(Error::Corrupt);
+        return std::unexpected(ErrorState{Error::Corrupt});
     MetaPage meta;
     meta.root_page_id = load_u64(img, 16);
     meta.page_count = load_u64(img, 24);
     meta.next_tx_id = load_u64(img, 32);
     meta.created_with_version = load_u64(img, 40);
-    return Result<MetaPage>::ok(meta);
+    return meta;
 }
 
 // ------------------------------------------------------------------

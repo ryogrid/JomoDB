@@ -1,6 +1,6 @@
 # JomoDB — Design Documents
 
-JomoDB is a simple embedded on-disk key-value store written in C++22. Its single
+JomoDB is a simple embedded on-disk key-value store written in C++23. Its single
 container is a concurrent B-link tree whose nodes are 4 KiB disk pages, managed
 by a Clock-replacement buffer pool, with write-ahead logging (WAL) for crash
 recovery and strict two-phase locking with no-wait conflict resolution
@@ -30,7 +30,7 @@ every point that the requirements leave open is collected in
 
 ## Fixed points from the requirements
 
-- Implementation language: C++22 (a C++22-conforming compiler: GCC >= 13 or
+- Implementation language: C++23 (a C++23-conforming compiler: GCC >= 13 or
   Clang >= 17), built with CMake (>= 3.20). Only the C++ standard library
   (including the STL) is used — no third-party libraries anywhere, in the
   library or in the client. The single exception is the platform C interface

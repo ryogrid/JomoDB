@@ -65,6 +65,6 @@ struct TxState {
 // itself is best-effort: the transaction is released regardless,
 // and recovery finishes any incomplete undo from the WAL —
 // 06 section 4).
-Result<void> abort_transaction(TxState& state);
+std::expected<void, ErrorState> abort_transaction(TxState& state);
 
 }  // namespace jomodb

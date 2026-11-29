@@ -60,15 +60,15 @@ class LogManager {
     // first. A record larger than the whole buffer is written
     // directly at its reserved offset once the buffer is empty.
     // Performs no sync, ever (flush points are commit, the WAL
-    // rule, and close).
-    Result<Lsn> append(std::span<const std::byte> record);
+    // rule, shutdown, and close).
+    std::expected<Lsn, ErrorState> append(std::span<const std::byte> record);
 
     // Makes the log durable up to min(target, next_lsn): waits for
     // an in-flight out-of-buffer write covering the target range
     // if necessary, writes any buffered bytes in between, syncs
     // the WAL file, and only then advances flushed_lsn — capped at
     // written_lsn, re-read after the sync.
-    Result<void> flush_up_to(Lsn target);
+    std::expected<void, ErrorState> flush_up_to(Lsn target);
 
     // The sticky I/O error, once a write or flush failure has
     // latched it; nullopt while the log is healthy. The
@@ -105,8 +105,8 @@ class LogManager {
 
   private:
     // Precondition: append_mutex_ held.
-    void set_sticky_locked(const Result<void>& failure) {
-        sticky_ = ErrorState{failure.error(), failure.error_code()};
+    void set_sticky_locked(const std::expected<void, ErrorState>& failure) {
+        sticky_ = failure.error();
     }
     // Drops the flushed prefix from the append buffer by offset
     // (05 section 4). Precondition: append_mutex_ held.

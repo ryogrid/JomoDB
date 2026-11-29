@@ -72,7 +72,7 @@ sections stay minimal by design.
 
 ## 3. Fetch protocol and the page guard
 
-`Result<PageGuard> fetch(PageId page_id, LatchMode latch_mode)` is
+`std::expected<PageGuard, ErrorState> fetch(PageId page_id, LatchMode latch_mode)` is
 the single entry point used by the tree. The returned guard is the
 RAII handle for the latched page:
 

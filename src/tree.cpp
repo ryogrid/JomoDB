@@ -86,18 +86,18 @@ bool valid_utf8(std::string_view s) {
 // A key parameter: non-empty, at most kMaxKeySize bytes, valid
 // UTF-8. (Scan bounds pass allow_empty for the open-bound
 // convention of decision D6.)
-Result<void> validate_key(std::string_view key, bool allow_empty) {
+std::expected<void, ErrorState> validate_key(std::string_view key, bool allow_empty) {
     if (key.empty()) {
-        if (allow_empty) return Result<void>::ok();
-        return Result<void>::error(Error::InvalidArgument);
+        if (allow_empty) return {};
+        return std::unexpected(ErrorState{Error::InvalidArgument});
     }
     if (key.size() > kMaxKeySize) {
-        return Result<void>::error(Error::KeyTooLarge);
+        return std::unexpected(ErrorState{Error::KeyTooLarge});
     }
     if (!valid_utf8(key)) {
-        return Result<void>::error(Error::InvalidArgument);
+        return std::unexpected(ErrorState{Error::InvalidArgument});
     }
-    return Result<void>::ok();
+    return {};
 }
 
 // ------------------------------------------------------------------
@@ -366,8 +366,8 @@ std::optional<std::vector<std::size_t>> partition_internal(
 }
 
 template <typename T, typename U>
-Result<T> fail_like(const Result<U>& r) {
-    return Result<T>::error(r.error(), r.error_code());
+std::expected<T, ErrorState> fail_like(const std::expected<U, ErrorState>& r) {
+    return std::unexpected(r.error());
 }
 
 // Stamps the page's LSN (never lowering it: a page keeps the
@@ -383,7 +383,7 @@ void stamp_dirty(PageGuard& guard, Lsn stamp) {
 
 }  // namespace
 
-Result<void> validate_key_arg(std::string_view key, bool allow_empty) {
+std::expected<void, ErrorState> validate_key_arg(std::string_view key, bool allow_empty) {
     return validate_key(key, allow_empty);
 }
 
@@ -391,7 +391,7 @@ Result<void> validate_key_arg(std::string_view key, bool allow_empty) {
 // Descent (03 section 3)
 // ------------------------------------------------------------------
 
-Result<PageGuard> Tree::locate(std::span<const std::byte> key, bool has_key,
+std::expected<PageGuard, ErrorState> Tree::locate(std::span<const std::byte> key, bool has_key,
                                std::uint16_t stop_level,
                                LatchMode leaf_mode) {
     PageId page_id = inner_.root_page_id();  // root latch: copy + release
@@ -408,7 +408,7 @@ Result<PageGuard> Tree::locate(std::span<const std::byte> key, bool has_key,
             // The tree is shorter than the level the caller asked
             // for: structural corruption (cannot occur through the
             // tree's own operations).
-            return Result<PageGuard>::error(Error::Corrupt);
+            return std::unexpected(ErrorState{Error::Corrupt});
         }
         if (has_key) {
             const auto high = view.high_key();
@@ -420,7 +420,7 @@ Result<PageGuard> Tree::locate(std::span<const std::byte> key, bool has_key,
         }
         if (view.level() == stop_level) {
             if (mode == leaf_mode) {
-                return Result<PageGuard>::ok(std::move(page));
+                return page;
             }
             // The target page was reached shared but the caller
             // needs it exclusively: release and re-fetch the same
@@ -439,11 +439,11 @@ Result<PageGuard> Tree::locate(std::span<const std::byte> key, bool has_key,
 // Search (03 section 4)
 // ------------------------------------------------------------------
 
-Result<std::vector<std::byte>> Tree::get(std::string_view key) {
+std::expected<std::vector<std::byte>, ErrorState> Tree::get(std::string_view key) {
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return fail_like<std::vector<std::byte>>(valid);
     if (inner_.is_closed()) {
-        return Result<std::vector<std::byte>>::error(Error::DbClosed);
+        return std::unexpected(ErrorState{Error::DbClosed});
     }
     const auto key_bytes = as_bytes(key);
     auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
@@ -456,16 +456,16 @@ Result<std::vector<std::byte>> Tree::get(std::string_view key) {
         compare_bytes(view.leaf_cell(pos).key, key_bytes) == 0) {
         const auto cell = view.leaf_cell(pos);
         // Copy the value out under the read latch, then unlatch.
-        return Result<std::vector<std::byte>>::ok(to_bytes(cell.value));
+        return to_bytes(cell.value);
     }
-    return Result<std::vector<std::byte>>::error(Error::NotFound);
+    return std::unexpected(ErrorState{Error::NotFound});
 }
 
-Result<Tree::Lookup> Tree::lookup(std::string_view key) {
+std::expected<Tree::Lookup, ErrorState> Tree::lookup(std::string_view key) {
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return fail_like<Lookup>(valid);
     if (inner_.is_closed()) {
-        return Result<Lookup>::error(Error::DbClosed);
+        return std::unexpected(ErrorState{Error::DbClosed});
     }
     const auto key_bytes = as_bytes(key);
     auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
@@ -480,21 +480,21 @@ Result<Tree::Lookup> Tree::lookup(std::string_view key) {
         compare_bytes(view.leaf_cell(pos).key, key_bytes) == 0) {
         out.value = to_bytes(view.leaf_cell(pos).value);
     }
-    return Result<Lookup>::ok(std::move(out));
+    return out;
 }
 
 // ------------------------------------------------------------------
 // Insert (03 section 5)
 // ------------------------------------------------------------------
 
-Result<void> Tree::put(std::string_view key,
+std::expected<void, ErrorState> Tree::put(std::string_view key,
                        std::span<const std::byte> value, Lsn stamp) {
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return valid;
     if (value.size() > kAbsoluteMaxValueSize) {
-        return Result<void>::error(Error::ValueTooLarge);
+        return std::unexpected(ErrorState{Error::ValueTooLarge});
     }
-    if (inner_.is_closed()) return Result<void>::error(Error::DbClosed);
+    if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
     const auto key_bytes = as_bytes(key);
 
     auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
@@ -509,7 +509,7 @@ Result<void> Tree::put(std::string_view key,
         kPageSize - kHeaderSize - kSlotSize - kLeafCellOverhead - key.size() -
         view.high_key_length();
     if (value.size() > limit) {
-        return Result<void>::error(Error::ValueTooLarge);
+        return std::unexpected(ErrorState{Error::ValueTooLarge});
     }
 
     const std::size_t pos = leaf_lower_bound(view, key_bytes);
@@ -532,9 +532,9 @@ Result<void> Tree::put(std::string_view key,
             view.erase_cell(pos);
             const bool inserted =
                 view.insert_leaf_cell(pos, key_bytes, value);
-            if (!inserted) return Result<void>::error(Error::Corrupt);
+            if (!inserted) return std::unexpected(ErrorState{Error::Corrupt});
             stamp_dirty(guard, stamp);
-            return Result<void>::ok();
+            return {};
         }
         auto merged = read_leaf_cells(view);
         merged[pos].value = to_bytes(value);
@@ -543,7 +543,7 @@ Result<void> Tree::put(std::string_view key,
 
     if (view.insert_leaf_cell(pos, key_bytes, value)) {
         stamp_dirty(guard, stamp);
-        return Result<void>::ok();
+        return {};
     }
     // Does not fit even after compaction: split with the merged
     // sequence (the new cell inserted in key order).
@@ -553,7 +553,7 @@ Result<void> Tree::put(std::string_view key,
     return split_leaf(std::move(guard), merged, stamp);
 }
 
-Result<void> Tree::split_leaf(PageGuard leaf,
+std::expected<void, ErrorState> Tree::split_leaf(PageGuard leaf,
                               const std::vector<LeafData>& merged,
                               Lsn stamp) {
     TreePage view(leaf.bytes());
@@ -566,7 +566,7 @@ Result<void> Tree::split_leaf(PageGuard leaf,
         // No two-way split position fits: partition the merged
         // sequence into a chain of pages instead.
         const auto starts = partition_leaf(merged, old_high.size());
-        if (!starts) return Result<void>::error(Error::ValueTooLarge);
+        if (!starts) return std::unexpected(ErrorState{Error::ValueTooLarge});
         return split_leaf_chain(std::move(leaf), merged, *starts, old_high,
                                 old_right, stamp);
     }
@@ -589,7 +589,7 @@ Result<void> Tree::split_leaf(PageGuard leaf,
         for (std::size_t i = p; i < merged.size(); ++i) {
             if (!sv.insert_leaf_cell(i - p, as_bytes(merged[i].key),
                                      as_bytes(merged[i].value))) {
-                return Result<void>::error(Error::Corrupt);
+                return std::unexpected(ErrorState{Error::Corrupt});
             }
         }
         stamp_dirty(sibling, stamp);
@@ -605,7 +605,7 @@ Result<void> Tree::split_leaf(PageGuard leaf,
         for (std::size_t i = 0; i < p; ++i) {
             if (!lv.insert_leaf_cell(i, as_bytes(merged[i].key),
                                      as_bytes(merged[i].value))) {
-                return Result<void>::error(Error::Corrupt);
+                return std::unexpected(ErrorState{Error::Corrupt});
             }
         }
         stamp_dirty(leaf, stamp);
@@ -623,14 +623,14 @@ Result<void> Tree::split_leaf(PageGuard leaf,
 // Separator posting and root installation (03 section 5, step 4)
 // ------------------------------------------------------------------
 
-Result<void> Tree::post_separator(std::vector<std::byte> split_key,
+std::expected<void, ErrorState> Tree::post_separator(std::vector<std::byte> split_key,
                                   PageId new_page, PageId split_page,
                                   std::uint16_t split_level, Lsn stamp) {
     if (inner_.root_page_id() == split_page) {
         auto installed =
             install_root(split_key, new_page, split_page, split_level, stamp);
         if (!installed) return fail_like<void>(installed);
-        if (installed.value()) return Result<void>::ok();
+        if (installed.value()) return {};
         // The root changed meanwhile: fall through and post by the
         // normal re-descent.
     }
@@ -652,7 +652,7 @@ Result<void> Tree::post_separator(std::vector<std::byte> split_key,
     // Separator slots start at 1 (slot 0 is the pseudo-cell).
     if (view.insert_internal_cell(idx + 1, as_bytes(split_key), new_page)) {
         stamp_dirty(guard, stamp);
-        return Result<void>::ok();
+        return {};
     }
     seps.insert(seps.begin() + static_cast<std::ptrdiff_t>(idx),
                 SepData{split_key, new_page});
@@ -660,7 +660,7 @@ Result<void> Tree::post_separator(std::vector<std::byte> split_key,
                           stamp);
 }
 
-Result<void> Tree::split_internal(PageGuard node,
+std::expected<void, ErrorState> Tree::split_internal(PageGuard node,
                                   const std::vector<SepData>& merged,
                                   PageId leftmost_child,
                                   std::uint16_t level, Lsn stamp) {
@@ -672,7 +672,7 @@ Result<void> Tree::split_internal(PageGuard node,
     const auto mid = choose_internal_split(merged, old_high.size());
     if (!mid) {
         const auto starts = partition_internal(merged, old_high.size());
-        if (!starts) return Result<void>::error(Error::Corrupt);
+        if (!starts) return std::unexpected(ErrorState{Error::Corrupt});
         return split_internal_chain(std::move(node), merged, leftmost_child,
                                     level, *starts, old_high, old_right,
                                     stamp);
@@ -695,12 +695,12 @@ Result<void> Tree::split_internal(PageGuard node,
         TreePage sv(sibling.bytes());
         sv.set_right_link(old_right);
         if (!sv.set_leftmost_child(merged[m].child)) {
-            return Result<void>::error(Error::Corrupt);
+            return std::unexpected(ErrorState{Error::Corrupt});
         }
         for (std::size_t i = m + 1; i < merged.size(); ++i) {
             if (!sv.insert_internal_cell(i - m, as_bytes(merged[i].key),
                                          merged[i].child)) {
-                return Result<void>::error(Error::Corrupt);
+                return std::unexpected(ErrorState{Error::Corrupt});
             }
         }
         stamp_dirty(sibling, stamp);
@@ -713,12 +713,12 @@ Result<void> Tree::split_internal(PageGuard node,
         TreePage nv(node.bytes());
         nv.set_right_link(sibling_id);
         if (!nv.set_leftmost_child(leftmost_child)) {
-            return Result<void>::error(Error::Corrupt);
+            return std::unexpected(ErrorState{Error::Corrupt});
         }
         for (std::size_t i = 0; i < m; ++i) {
             if (!nv.insert_internal_cell(i + 1, as_bytes(merged[i].key),
                                          merged[i].child)) {
-                return Result<void>::error(Error::Corrupt);
+                return std::unexpected(ErrorState{Error::Corrupt});
             }
         }
         stamp_dirty(node, stamp);
@@ -728,7 +728,7 @@ Result<void> Tree::split_internal(PageGuard node,
     return post_separator(up_key, sibling_id, node_id, level, stamp);
 }
 
-Result<void> Tree::split_leaf_chain(PageGuard leaf,
+std::expected<void, ErrorState> Tree::split_leaf_chain(PageGuard leaf,
                                     const std::vector<LeafData>& merged,
                                     const std::vector<std::size_t>& starts,
                                     const std::vector<std::byte>& old_high,
@@ -737,7 +737,7 @@ Result<void> Tree::split_leaf_chain(PageGuard leaf,
     const std::size_t groups = starts.size() - 1;
     // A chain partition has at least two groups by construction;
     // anything less would read past the merged sequence below.
-    if (groups < 2) return Result<void>::error(Error::Corrupt);
+    if (groups < 2) return std::unexpected(ErrorState{Error::Corrupt});
     // Allocate every sibling first (the allocator takes no pool
     // pins), so each page can be built with its right link known.
     std::vector<PageId> ids{leaf_id};
@@ -762,7 +762,7 @@ Result<void> Tree::split_leaf_chain(PageGuard leaf,
         for (std::size_t i = starts[g]; i < starts[g + 1]; ++i) {
             if (!sv.insert_leaf_cell(i - starts[g], as_bytes(merged[i].key),
                                      as_bytes(merged[i].value))) {
-                return Result<void>::error(Error::Corrupt);
+                return std::unexpected(ErrorState{Error::Corrupt});
             }
         }
         stamp_dirty(guard, stamp);
@@ -776,7 +776,7 @@ Result<void> Tree::split_leaf_chain(PageGuard leaf,
         for (std::size_t i = 0; i < starts[1]; ++i) {
             if (!lv.insert_leaf_cell(i, as_bytes(merged[i].key),
                                      as_bytes(merged[i].value))) {
-                return Result<void>::error(Error::Corrupt);
+                return std::unexpected(ErrorState{Error::Corrupt});
             }
         }
         stamp_dirty(leaf, stamp);
@@ -788,10 +788,10 @@ Result<void> Tree::split_leaf_chain(PageGuard leaf,
                                      /*split_level=*/0, stamp);
         if (!posted) return posted;
     }
-    return Result<void>::ok();
+    return {};
 }
 
-Result<void> Tree::split_internal_chain(
+std::expected<void, ErrorState> Tree::split_internal_chain(
     PageGuard node, const std::vector<SepData>& merged,
     PageId leftmost_child, std::uint16_t level,
     const std::vector<std::size_t>& starts,
@@ -800,7 +800,7 @@ Result<void> Tree::split_internal_chain(
     const std::size_t groups = starts.size() - 1;
     // A chain partition has at least two groups by construction;
     // anything less would read past the merged sequence below.
-    if (groups < 2) return Result<void>::error(Error::Corrupt);
+    if (groups < 2) return std::unexpected(ErrorState{Error::Corrupt});
     std::vector<PageId> ids{node_id};
     for (std::size_t g = 1; g < groups; ++g) {
         auto allocated = inner_.allocate_page();
@@ -823,14 +823,14 @@ Result<void> Tree::split_internal_chain(
         TreePage sv(guard.bytes());
         sv.set_right_link(last ? old_right : ids[g + 1]);
         if (!sv.set_leftmost_child(merged[starts[g] - 1].child)) {
-            return Result<void>::error(Error::Corrupt);
+            return std::unexpected(ErrorState{Error::Corrupt});
         }
         const std::size_t end = starts[g + 1] - 1;
         for (std::size_t i = starts[g]; i < end; ++i) {
             if (!sv.insert_internal_cell(i - starts[g] + 1,
                                          as_bytes(merged[i].key),
                                          merged[i].child)) {
-                return Result<void>::error(Error::Corrupt);
+                return std::unexpected(ErrorState{Error::Corrupt});
             }
         }
         stamp_dirty(guard, stamp);
@@ -842,13 +842,13 @@ Result<void> Tree::split_internal_chain(
         TreePage nv(node.bytes());
         nv.set_right_link(ids[1]);
         if (!nv.set_leftmost_child(leftmost_child)) {
-            return Result<void>::error(Error::Corrupt);
+            return std::unexpected(ErrorState{Error::Corrupt});
         }
         const std::size_t end = starts[1] - 1;
         for (std::size_t i = 0; i < end; ++i) {
             if (!nv.insert_internal_cell(i + 1, as_bytes(merged[i].key),
                                          merged[i].child)) {
-                return Result<void>::error(Error::Corrupt);
+                return std::unexpected(ErrorState{Error::Corrupt});
             }
         }
         stamp_dirty(node, stamp);
@@ -861,10 +861,10 @@ Result<void> Tree::split_internal_chain(
                                      node_id, level, stamp);
         if (!posted) return posted;
     }
-    return Result<void>::ok();
+    return {};
 }
 
-Result<bool> Tree::install_root(const std::vector<std::byte>& split_key,
+std::expected<bool, ErrorState> Tree::install_root(const std::vector<std::byte>& split_key,
                                 PageId new_page, PageId split_page,
                                 std::uint16_t split_level, Lsn stamp) {
     auto allocated = inner_.allocate_page();
@@ -880,24 +880,24 @@ Result<bool> Tree::install_root(const std::vector<std::byte>& split_key,
         TreePage view(guard.bytes());
         if (!view.set_leftmost_child(split_page) ||
             !view.insert_internal_cell(1, as_bytes(split_key), new_page)) {
-            return Result<bool>::error(Error::Corrupt);
+            return std::unexpected(ErrorState{Error::Corrupt});
         }
         stamp_dirty(guard, stamp);
     }
     guard = PageGuard{};  // the root latch is held only for the swap
     auto swapped = inner_.swap_root_page_id(split_page, root_id);
     if (!swapped) return fail_like<bool>(swapped);
-    return Result<bool>::ok(swapped.value());
+    return swapped.value();
 }
 
 // ------------------------------------------------------------------
 // Delete (03 section 7)
 // ------------------------------------------------------------------
 
-Result<void> Tree::erase(std::string_view key, Lsn stamp) {
+std::expected<void, ErrorState> Tree::erase(std::string_view key, Lsn stamp) {
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return valid;
-    if (inner_.is_closed()) return Result<void>::error(Error::DbClosed);
+    if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
     const auto key_bytes = as_bytes(key);
     auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
                        LatchMode::kWrite);
@@ -907,18 +907,18 @@ Result<void> Tree::erase(std::string_view key, Lsn stamp) {
     const std::size_t pos = leaf_lower_bound(view, key_bytes);
     if (pos >= view.cell_count() ||
         compare_bytes(view.leaf_cell(pos).key, key_bytes) != 0) {
-        return Result<void>::error(Error::NotFound);
+        return std::unexpected(ErrorState{Error::NotFound});
     }
     view.erase_cell(pos);  // the content becomes a hole; no merge
     stamp_dirty(guard, stamp);
-    return Result<void>::ok();
+    return {};
 }
 
 // ------------------------------------------------------------------
 // Range scan (03 section 8)
 // ------------------------------------------------------------------
 
-Result<bool> Tree::scan_range_visit(std::string_view start,
+std::expected<bool, ErrorState> Tree::scan_range_visit(std::string_view start,
                                     std::string_view end,
                                     const ScanVisitor& visit) {
     auto valid_start = validate_key(start, /*allow_empty=*/true);
@@ -926,10 +926,10 @@ Result<bool> Tree::scan_range_visit(std::string_view start,
     auto valid_end = validate_key(end, /*allow_empty=*/true);
     if (!valid_end) return fail_like<bool>(valid_end);
     if (inner_.is_closed()) {
-        return Result<bool>::error(Error::DbClosed);
+        return std::unexpected(ErrorState{Error::DbClosed});
     }
     if (!start.empty() && !end.empty() && start >= end) {
-        return Result<bool>::ok(true);
+        return true;
     }
     const bool has_start = !start.empty();
     const bool has_end = !end.empty();
@@ -972,7 +972,7 @@ Result<bool> Tree::scan_range_visit(std::string_view start,
                     cell.key.size());
                 const std::vector<std::byte> value = to_bytes(cell.value);
                 if (!visit(key, value)) {
-                    return Result<bool>::ok(false);  // stopped early
+                    return false;  // stopped early
                 }
                 last_key = to_bytes(cell.key);
                 have_last = true;
@@ -993,10 +993,10 @@ Result<bool> Tree::scan_range_visit(std::string_view start,
         if (!next) return fail_like<bool>(next);
         guard = std::move(next).value();
     }
-    return Result<bool>::ok(true);
+    return true;
 }
 
-Result<std::vector<Tree::Entry>> Tree::scan_range(std::string_view start,
+std::expected<std::vector<Tree::Entry>, ErrorState> Tree::scan_range(std::string_view start,
                                                   std::string_view end) {
     std::vector<Entry> out;
     auto done = scan_range_visit(
@@ -1006,7 +1006,7 @@ Result<std::vector<Tree::Entry>> Tree::scan_range(std::string_view start,
             return true;
         });
     if (!done) return fail_like<std::vector<Entry>>(done);
-    return Result<std::vector<Entry>>::ok(std::move(out));
+    return out;
 }
 
 }  // namespace jomodb

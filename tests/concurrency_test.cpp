@@ -397,16 +397,16 @@ struct Engine {
             }
             auto got = tx.get(key);
             if (!got) {
-                if (got.error() == Error::NotFound) {
+                if (got.error().error == Error::NotFound) {
                     read_counter[key] = 0;
                     read_live[key] = false;
                     my_reads.push_back(ReadRec{key, 0, 0});
                     return true;
                 }
-                if (got.error() != Error::TxAborted &&
-                    got.error() != Error::BufferFull) {
+                if (got.error().error != Error::TxAborted &&
+                    got.error().error != Error::BufferFull) {
                     fail(std::string("get error: ") +
-                         to_string(got.error()));
+                         to_string(got.error().error));
                 }
                 return std::nullopt;  // aborted; the caller retries
             }
@@ -457,12 +457,12 @@ struct Engine {
                 }
                 auto scanned = tx.scan_range(start, end);
                 if (!scanned) {
-                    if (scanned.error() == Error::TxAborted ||
-                        scanned.error() == Error::BufferFull) {
+                    if (scanned.error().error == Error::TxAborted ||
+                        scanned.error().error == Error::BufferFull) {
                         return false;
                     }
                     fail(std::string("scan_range error: ") +
-                         to_string(scanned.error()));
+                         to_string(scanned.error().error));
                     return false;
                 }
                 std::string prev;
@@ -502,24 +502,24 @@ struct Engine {
                 if (!read_live[key]) continue;  // absent/tombstone: skip
                 auto del = tx.delete_(key);
                 if (!del) {
-                    if (del.error() == Error::TxAborted ||
-                        del.error() == Error::BufferFull) {
+                    if (del.error().error == Error::TxAborted ||
+                        del.error().error == Error::BufferFull) {
                         return false;
                     }
                     fail(std::string("delete_ error: ") +
-                         to_string(del.error()));
+                         to_string(del.error().error));
                     return false;
                 }
                 const std::uint64_t next = read_counter[key] + 1;
                 auto tomb = tx.put(key, encode_value(next, writer,
                                                      /*deleted=*/true));
                 if (!tomb) {
-                    if (tomb.error() == Error::TxAborted ||
-                        tomb.error() == Error::BufferFull) {
+                    if (tomb.error().error == Error::TxAborted ||
+                        tomb.error().error == Error::BufferFull) {
                         return false;
                     }
                     fail(std::string("tombstone put error: ") +
-                         to_string(tomb.error()));
+                         to_string(tomb.error().error));
                     return false;
                 }
                 pending[key] = WriteRec{next, true, writer};
@@ -532,12 +532,12 @@ struct Engine {
                 const std::uint64_t next = read_counter[key] + 1;
                 auto put = tx.put(key, encode_value(next, writer));
                 if (!put) {
-                    if (put.error() == Error::TxAborted ||
-                        put.error() == Error::BufferFull) {
+                    if (put.error().error == Error::TxAborted ||
+                        put.error().error == Error::BufferFull) {
                         return false;
                     }
                     fail(std::string("put error: ") +
-                         to_string(put.error()));
+                         to_string(put.error().error));
                     return false;
                 }
                 pending[key] = WriteRec{next, false, writer};
@@ -548,12 +548,12 @@ struct Engine {
         }
         auto committed = tx.commit();
         if (!committed) {
-            if (committed.error() == Error::TxAborted ||
-                committed.error() == Error::BufferFull) {
+            if (committed.error().error == Error::TxAborted ||
+                committed.error().error == Error::BufferFull) {
                 return false;
             }
             fail(std::string("commit error: ") +
-                 to_string(committed.error()));
+                 to_string(committed.error().error));
             return false;
         }
         std::vector<std::pair<std::string, WriteRec>> ws;
@@ -725,10 +725,10 @@ void scenario_contention() {
                     Error err;
                     if (i % 2 == 0) {
                         auto got = tx.get("hot");
-                        err = got ? Error::Io : got.error();
+                        err = got ? Error::Io : got.error().error;
                     } else {
                         auto put = tx.put("hot", encode_value(1, 1));
-                        err = put ? Error::Io : put.error();
+                        err = put ? Error::Io : put.error().error;
                     }
                     const auto t1 = std::chrono::steady_clock::now();
                     if (err != Error::TxAborted) {
@@ -753,7 +753,7 @@ void scenario_contention() {
                     }
                     Tx tx2 = std::move(begun2).value();
                     auto cold_got = tx2.get(cold);
-                    if (cold_got && cold_got.error() != Error::NotFound) {
+                    if (cold_got && cold_got.error().error != Error::NotFound) {
                         fail("contention: cold-key get failed");
                         return;
                     }

@@ -3,7 +3,7 @@
 ## 1. Purpose
 
 JomoDB is an embedded, on-disk key-value store library for x64 Linux, written
-in C++22. It stores one namespace of unique UTF-8 string keys mapped to byte
+in C++23. It stores one namespace of unique UTF-8 string keys mapped to byte
 string values, supports concurrent transactions, and survives process crashes
 through write-ahead logging. It is deliberately small: one container data
 structure (a B-link tree), one buffer pool, one lock manager, one log.
@@ -15,7 +15,7 @@ without embellishment.
 
 ### 2.1 Platform and implementation constraints
 
-- R1. Implementation language is C++22.
+- R1. Implementation language is C++23.
 - R2. Only the C++ standard library (including the standard templates) may
   be used: no third-party libraries, in the library or in the client
   application. (ISO C++ provides no fsync and no portable file-descriptor
@@ -68,10 +68,8 @@ without embellishment.
 ### 2.5 Public API
 
 - R18. The library exposes the following API. Errors are reported through
-  a `Result<T>` return type (a minimal class template modelled on
-  `std::expected` — a C++23 feature this design forgoes, restricting
-  itself to the C++22-era feature set; see `07-public-api.md` and
-  decision D11). The `Db` handle is thread-safe to
+  a `std::expected<T, ErrorState>` return type (see
+  `07-public-api.md` and decision D11). The `Db` handle is thread-safe to
   share (a documented contract backed by internal synchronization); a
   `Tx` handle is not thread-safe and is move-only.
   - `Db::open(filepath)` — opens the database if it exists, initializes

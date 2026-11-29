@@ -30,15 +30,15 @@ int failures = 0;
         }                                                               \
     } while (0)
 
-// Checks that a Result holds exactly this error.
+// Checks that a result holds exactly this error.
 #define CHECK_ERR(result, err)                                          \
     do {                                                                \
         const auto& r_ = (result);                                      \
-        if (!(!r_.has_value() && r_.error() == (err))) {                \
+        if (!(!r_.has_value() && r_.error().error == (err))) {                \
             std::fprintf(stderr, "FAIL %s:%d: %s -> %s, want %s\n",     \
                          __FILE__, __LINE__, #result,                   \
                          r_.has_value() ? "<value>"                     \
-                                        : to_string(r_.error()),        \
+                                        : to_string(r_.error().error),        \
                          to_string(err));                               \
             ++failures;                                                 \
         }                                                               \
@@ -69,7 +69,7 @@ std::string string_of(const std::vector<std::byte>& v) {
 std::optional<std::string> get_opt(Tx& tx, const std::string& key) {
     auto value = tx.get(key);
     if (!value) {
-        CHECK(value.error() == Error::NotFound);
+        CHECK(value.error().error == Error::NotFound);
         return std::nullopt;
     }
     return string_of(value.value());

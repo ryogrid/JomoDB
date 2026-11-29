@@ -11,9 +11,9 @@
 namespace jomodb {
 namespace {
 
-// Positioned WAL read: (offset, out) -> Result<void>.
+// Positioned WAL read: (offset, out) -> std::expected<void, ErrorState>.
 using WalReadFn =
-    std::function<Result<void>(std::uint64_t, std::span<std::byte>)>;
+    std::function<std::expected<void, ErrorState>(std::uint64_t, std::span<std::byte>)>;
 
 // Reads and decodes the record starting at `offset`.
 //   ok(record) — a valid record.
@@ -21,29 +21,28 @@ using WalReadFn =
 //     record's bytes remain, the length field runs past the end
 //     of the file, or the record fails validation/CRC.
 //   error — an I/O failure while reading.
-Result<std::optional<DecodedRecord>> read_record_at(
+std::expected<std::optional<DecodedRecord>, ErrorState> read_record_at(
     const WalReadFn& read, std::uint64_t wal_size, std::uint64_t offset) {
-    using Out = Result<std::optional<DecodedRecord>>;
-    if (offset + kLogRecordMinSize > wal_size) return Out::ok(std::nullopt);
+    if (offset + kLogRecordMinSize > wal_size) return std::nullopt;
     std::array<std::byte, 4> length_bytes{};
     auto read_len = read(offset, length_bytes);
-    if (!read_len) return Out::error(read_len.error(), read_len.error_code());
+    if (!read_len) return std::unexpected(read_len.error());
     const std::uint32_t total =
         std::to_integer<std::uint32_t>(length_bytes[0]) |
         (std::to_integer<std::uint32_t>(length_bytes[1]) << 8) |
         (std::to_integer<std::uint32_t>(length_bytes[2]) << 16) |
         (std::to_integer<std::uint32_t>(length_bytes[3]) << 24);
     if (total < kLogRecordMinSize || offset + total > wal_size) {
-        return Out::ok(std::nullopt);
+        return std::nullopt;
     }
     std::vector<std::byte> bytes(total);
     auto read_body = read(offset, bytes);
     if (!read_body) {
-        return Out::error(read_body.error(), read_body.error_code());
+        return std::unexpected(read_body.error());
     }
     auto decoded = decode_log_record(bytes);
-    if (!decoded) return Out::ok(std::nullopt);  // CRC / structure
-    return Out::ok(std::move(decoded).value());
+    if (!decoded) return std::nullopt;  // CRC / structure
+    return std::move(decoded).value();
 }
 
 std::string_view key_view(const std::vector<std::byte>& key) {
@@ -55,22 +54,22 @@ std::string_view key_view(const std::vector<std::byte>& key) {
 // "key deleted / did not exist", i.e. erase. Erasing an absent key
 // is a no-op in effect — the desired end state already holds — so
 // Error::NotFound is tolerated; every other error propagates.
-Result<void> apply_image(Tree& tree, const LogRecord& record,
+std::expected<void, ErrorState> apply_image(Tree& tree, const LogRecord& record,
                          const std::optional<std::vector<std::byte>>& image,
                          Lsn stamp) {
     if (image) {
         return tree.put(key_view(record.key), *image, stamp);
     }
     auto erased = tree.erase(key_view(record.key), stamp);
-    if (!erased && erased.error() == Error::NotFound) {
-        return Result<void>::ok();
+    if (!erased && erased.error().error == Error::NotFound) {
+        return {};
     }
     return erased;
 }
 
 }  // namespace
 
-Result<WalAnalysis> analyze_wal(const File& wal, std::uint64_t wal_size) {
+std::expected<WalAnalysis, ErrorState> analyze_wal(const File& wal, std::uint64_t wal_size) {
     WalReadFn read = [&wal](std::uint64_t offset, std::span<std::byte> out) {
         return wal.read_at(offset, out);
     };
@@ -80,8 +79,7 @@ Result<WalAnalysis> analyze_wal(const File& wal, std::uint64_t wal_size) {
     for (;;) {
         auto record = read_record_at(read, wal_size, offset);
         if (!record) {
-            return Result<WalAnalysis>::error(record.error(),
-                                              record.error_code());
+            return std::unexpected(record.error());
         }
         if (!record.value()) break;  // torn tail: stop here
         const DecodedRecord& decoded = *record.value();
@@ -100,10 +98,10 @@ Result<WalAnalysis> analyze_wal(const File& wal, std::uint64_t wal_size) {
             analysis.losers.insert(tx);
         }
     }
-    return Result<WalAnalysis>::ok(std::move(analysis));
+    return analysis;
 }
 
-Result<void> run_recovery(DbInner& inner, const WalAnalysis& analysis) {
+std::expected<void, ErrorState> run_recovery(DbInner& inner, const WalAnalysis& analysis) {
     const std::uint64_t wal_size = analysis.valid_log_end;
     WalReadFn read = [&inner](std::uint64_t offset,
                               std::span<std::byte> out) {
@@ -128,13 +126,12 @@ Result<void> run_recovery(DbInner& inner, const WalAnalysis& analysis) {
     while (offset < wal_size) {
         auto record = read_record_at(read, wal_size, offset);
         if (!record) {
-            return Result<void>::error(record.error(),
-                                       record.error_code());
+            return std::unexpected(record.error());
         }
         if (!record.value()) {
             // Analysis validated this prefix; a record that no
             // longer decodes means the file changed under us.
-            return Result<void>::error(Error::Corrupt);
+            return std::unexpected(ErrorState{Error::Corrupt});
         }
         const DecodedRecord& decoded = *record.value();
         const LogRecord& rec = decoded.record;
@@ -178,7 +175,7 @@ Result<void> run_recovery(DbInner& inner, const WalAnalysis& analysis) {
         auto applied = apply_image(tree, apply, before, wal_size);
         if (!applied) return applied;
     }
-    return Result<void>::ok();
+    return {};
 }
 
 }  // namespace jomodb

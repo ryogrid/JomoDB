@@ -114,7 +114,7 @@ void check_get(Tree& tree, const Model& model, const std::string& key) {
     if (it == model.end()) {
         CHECK(!got.has_value());
         if (got) return;
-        CHECK(got.error() == Error::NotFound);
+        CHECK(got.error().error == Error::NotFound);
     } else {
         CHECK(got.has_value());
         if (got) CHECK(got.value() == it->second);
@@ -156,7 +156,7 @@ void single_leaf_crud_and_validation() {
     check_get(tree, model, "a");
     auto missing_erase = tree.erase("a");
     CHECK(!missing_erase.has_value());
-    CHECK(missing_erase.error() == Error::NotFound);
+    CHECK(missing_erase.error().error == Error::NotFound);
 
     CHECK(tree.put("a", bytes_of("1")).has_value());
     model["a"] = bytes_of("1");
@@ -174,30 +174,30 @@ void single_leaf_crud_and_validation() {
     check_get(tree, model, "a");
     auto again = tree.erase("a");
     CHECK(!again.has_value());
-    CHECK(again.error() == Error::NotFound);
+    CHECK(again.error().error == Error::NotFound);
 
     // Validation (07): empty key, oversized key, malformed UTF-8,
     // oversized value.
     auto empty_key = tree.put("", bytes_of("v"));
     CHECK(!empty_key.has_value());
-    CHECK(empty_key.error() == Error::InvalidArgument);
+    CHECK(empty_key.error().error == Error::InvalidArgument);
     auto empty_get = tree.get("");
     CHECK(!empty_get.has_value());
-    CHECK(empty_get.error() == Error::InvalidArgument);
+    CHECK(empty_get.error().error == Error::InvalidArgument);
     const std::string big_key(1025, 'k');
     auto too_big = tree.put(big_key, bytes_of("v"));
     CHECK(!too_big.has_value());
-    CHECK(too_big.error() == Error::KeyTooLarge);
+    CHECK(too_big.error().error == Error::KeyTooLarge);
     const std::string bad_utf8("\xff\xfe", 2);
     auto bad = tree.put(bad_utf8, bytes_of("v"));
     CHECK(!bad.has_value());
-    CHECK(bad.error() == Error::InvalidArgument);
+    CHECK(bad.error().error == Error::InvalidArgument);
     auto too_large_value = tree.put("ok", pattern_value(4026, 1));
     CHECK(!too_large_value.has_value());
-    CHECK(too_large_value.error() == Error::ValueTooLarge);
+    CHECK(too_large_value.error().error == Error::ValueTooLarge);
     auto bad_scan = tree.scan_range("", bad_utf8);
     CHECK(!bad_scan.has_value());
-    CHECK(bad_scan.error() == Error::InvalidArgument);
+    CHECK(bad_scan.error().error == Error::InvalidArgument);
 
     check_full(tree, model);
     check_tree(*f.inner, "crud");
@@ -346,7 +346,7 @@ void boundary_sizes() {
 
     auto too_big = tree.put("y", pattern_value(4026, 6));
     CHECK(!too_big.has_value());
-    CHECK(too_big.error() == Error::ValueTooLarge);
+    CHECK(too_big.error().error == Error::ValueTooLarge);
 
     // Force many splits around the boundary entries.
     char buf[16];
@@ -493,7 +493,7 @@ void split_value_too_large() {
     model["n"] = vn;
     auto r = tree.put("m", pattern_value(4025, 7));
     CHECK(!r.has_value());
-    CHECK(r.error() == Error::ValueTooLarge);
+    CHECK(r.error().error == Error::ValueTooLarge);
     check_tree(*f.inner, "toolarge");
     check_full(tree, model);  // tree and model unchanged
     f.dispose();
@@ -556,7 +556,7 @@ void random_model_test(std::uint64_t seed) {
             auto r = tree.erase(key);
             const bool existed = model.erase(key) > 0;
             CHECK(r.has_value() == existed);
-            if (!r) CHECK(r.error() == Error::NotFound);
+            if (!r) CHECK(r.error().error == Error::NotFound);
         } else {
             std::string start = (rng() % 4 == 0) ? "" : random_key(rng);
             std::string end = (rng() % 4 == 0) ? "" : random_key(rng);

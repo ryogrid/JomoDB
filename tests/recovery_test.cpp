@@ -69,7 +69,7 @@ std::optional<std::string> committed_get(Db& db, const std::string& key) {
     if (value) {
         out = string_of(value.value());
     } else {
-        CHECK(value.error() == Error::NotFound);
+        CHECK(value.error().error == Error::NotFound);
     }
     CHECK(tx.value().commit().has_value());
     return out;

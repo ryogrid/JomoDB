@@ -1,6 +1,6 @@
 # JomoDB
 
-A simple embedded on-disk key-value store written in C++22,
+A simple embedded on-disk key-value store written in C++23,
 for x86-64 Linux.
 
 JomoDB stores key/value pairs in a single namespace on top of a
@@ -9,15 +9,19 @@ Clock-eviction buffer pool. All access happens inside transactions
 (strict two-phase locking with no-wait conflict resolution), and a
 write-ahead log provides crash recovery. The database consists of
 exactly two files: the database file and its append-only WAL file
-(`<dbfile>.wal`, never truncated; no checkpoints).
+(`<dbfile>.wal`, never truncated).
 
 ## Status
 
-Implementation in progress, following the phase plan in
-[`jomodb-design/09-implementation-plan.md`](jomodb-design/09-implementation-plan.md);
-progress is tracked in [`TODO.md`](TODO.md).
+The implementation is complete: all six phases of the plan in
+[`jomodb-design/09-implementation-plan.md`](jomodb-design/09-implementation-plan.md)
+are implemented and tested; progress is tracked in
+[`TODO.md`](TODO.md).
 
-- The design was redone for C++22 in November 2026. Earlier starts
+- The design was redone for C++23 in November 2026. (The language
+  was initially recorded as "C++22"; that designation was wrong —
+  there is no C++22 standard — and has been corrected. The build
+  setting, `CMAKE_CXX_STANDARD 23`, never changed.) Earlier starts
   in Mojo and in Rust were retired before implementation (the Mojo
   standard library lacks threading primitives; both attempts remain
   in the git history).
@@ -39,7 +43,8 @@ progress is tracked in [`TODO.md`](TODO.md).
   recovery, and kill -9 crash-harness tests.
 - Phase 4 (concurrency hardening) is implemented: the shared
   structures were audited against the concurrency model (five
-  defects found and fixed; the audit is recorded in
+  defects found and fixed during the audit, plus a sixth, F6,
+  during the pre-commit review; the audit is recorded in
   `jomodb-design/01-architecture.md` section 3), and a
   multithreaded concurrency suite (serializability-checked stress,
   contention behaviour, buffer-pool fetch storms, concurrent
@@ -52,6 +57,108 @@ progress is tracked in [`TODO.md`](TODO.md).
   scripted end-to-end tests that drive it over a pipe — the
   documented example session, persistence across processes, and
   a kill -9 smoke test.
+- Phase 6 (hardening) is implemented: hand-rolled WAL fuzzing
+  (random truncation/corruption of the log tail against the
+  recovery scanner and `Db::open`, plus codec mutation fuzzing),
+  public-API boundary tests (size limits, empty value,
+  single-entry database, multi-level growth, scan edges), a
+  graceful shutdown API (`Db::shutdown`, with a CHECKPOINT record
+  written to the WAL), and a
+  full-suite pass under AddressSanitizer + UndefinedBehaviorSanitizer
+  complementing the Phase 4 ThreadSanitizer run. One acceptance
+  item remains open through no fault of the code: the
+  disjoint-key benchmark's near-linear scaling (decision D15)
+  cannot be demonstrated on the development VM, whose shared
+  ~1.5-CPU quota saturates first — see `bench/RESULTS.md` and
+  `TODO.md`.
+
+## Building and running
+
+```sh
+# Debug build — assertions on; the build the test suite runs against
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j
+ctest --test-dir build --output-on-failure   # the full suite
+./build/jomodb-cli /tmp/example.db           # the REPL client
+
+# Release build — the build to deploy, and the only build to benchmark
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
+cmake --build build-release -j
+./build-release/jomodb-bench                 # the throughput benchmark
+```
+
+The test suite (CTest, 19 tests) covers the page/WAL codecs,
+the buffer pool, the B-link tree against a model, transactions,
+recovery and a kill -9 crash harness, the concurrency suite,
+WAL fuzzing, API boundary tests, graceful shutdown, and the
+scripted REPL end-to-end test. The throughput benchmark is a
+standalone binary, not a CTest test: it runs the disjoint-write,
+disjoint-read, and shared-write workloads at 1, 2, 4, and 8
+threads and prints the median committed ops/sec of three runs
+per configuration. Always benchmark the Release build — a Debug
+build's numbers (unoptimized code, assertions checked on every
+operation) say nothing about throughput. Recorded runs are in
+[`bench/RESULTS.md`](bench/RESULTS.md).
+
+Sanitizer passes, as run for Phase 4 (ThreadSanitizer) and
+Phase 6 (AddressSanitizer + UndefinedBehaviorSanitizer):
+
+```sh
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all" \
+  -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+cmake --build build-asan -j && ctest --test-dir build-asan
+
+cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_CXX_FLAGS="-fsanitize=thread" \
+  -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+cmake --build build-tsan -j
+ctest --test-dir build-tsan -R "stress|contention|storm|log_concurrency"
+```
+
+(ThreadSanitizer needs ASLR disabled for its shadow mapping on
+some kernels — e.g. run the test binaries under `setarch -R`.)
+
+## API summary
+
+The public header is [`include/jomodb/jomodb.hpp`](include/jomodb/jomodb.hpp);
+the full contract is
+[`jomodb-design/07-public-api.md`](jomodb-design/07-public-api.md).
+
+- `Db::open(filepath)` / `Db::open_with_options(filepath, Options)`
+  — create the two files if neither exists, otherwise open and
+  run recovery. Exactly one file present is `Error::Corrupt`.
+  `Options` carries `frame_count` (buffer pool size).
+- `Db::begin()` — start a transaction. `Db` is a copyable
+  handle, safe to share across threads. `Db::shutdown()` is the
+  graceful stop: it refuses new transactions, aborts the active
+  ones, verifies none remain, flushes all dirty pages, syncs
+  the DB file, and appends a CHECKPOINT record to the WAL
+  certifying the recovery point (idempotent on success; the
+  files stay open). `Db::close()` flushes and closes
+  (idempotent).
+- `Tx::put(key, value)` / `Tx::get(key)` / `Tx::delete_(key)` /
+  `Tx::scan_range(start, end)` — the operations. `scan_range`
+  returns all entries with `start <= key < end` in ascending
+  order; an empty `end` is unbounded and an empty `start`
+  scans from the first key.
+- `Tx::commit()` — append the Commit record and flush the WAL
+  past it (the durability point), then release all locks.
+  `Tx::rollback()` — append an Abort record, undo the write
+  set, release all locks. Destroying a live `Tx` rolls it back.
+- Every fallible call returns `std::expected<T, ErrorState>`;
+  the `ErrorState` payload carries the `Error` taxonomy
+  (`NotFound`, `TxAborted`, `TxNotActive`, `DbClosed`,
+  `InvalidArgument`, `KeyTooLarge`, `ValueTooLarge`,
+  `BufferFull`, `Io`, `Corrupt`) plus the OS error preserved
+  behind `Io`. A no-wait lock conflict
+  aborts the calling transaction and reports `TxAborted`;
+  `NotFound` and the validation errors leave it active.
+- Limits: keys up to 1,024 bytes; values up to 1,978 bytes
+  guaranteed for any key (per-operation values up to 4,025
+  bytes may fit, depending on the key and the target leaf —
+  see `jomodb-design/02-files-and-pages.md` section 5). An
+  empty value is legal and distinct from a missing key.
 
 ## Design
 
@@ -66,7 +173,7 @@ Key design points:
   (1,978 bytes guaranteed for any key on any leaf).
 - Public API: `jomodb::Db::open`, `Db::begin`, `Tx::put`, `Tx::get`,
   `Tx::delete_`, `Tx::scan_range`, `Tx::commit`, `Tx::rollback` —
-  fallible calls return a `Result` type, and the database handle is
+  fallible calls return `std::expected<T, ErrorState>`, and the database handle is
   safe to share across threads.
 - Concurrency control: SS2PL-NoWait. A transaction that hits a lock
   conflict is rolled back immediately and reports an error.
@@ -103,7 +210,7 @@ for the full specification.
 
 ## Requirements
 
-- A C++22-conforming compiler (GCC ≥ 13 or Clang ≥ 17)
+- A C++23-conforming compiler (GCC ≥ 13 or Clang ≥ 17)
 - CMake ≥ 3.20
 - x86-64 Linux
 
@@ -115,6 +222,9 @@ for the full specification.
   fails with a corruption error.
 - `scan_range` may observe phantoms under concurrent writers (no
   snapshot is provided).
+- One `Db`, one process: the database files are not locked
+  against other processes, and opening the same database from
+  two processes is outside the design's scope.
 
 ## License
 

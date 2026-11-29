@@ -27,7 +27,7 @@ enum class LatchMode { kRead, kWrite };
 // The WAL-rule hook invoked before a dirty page is written back with
 // the page's LSN (04 section 5, step 1). Phase 1: DbInner injects a
 // no-op; Phase 3 wires it to the log manager's flush_up_to.
-using WalFlushHook = std::function<Result<void>(Lsn)>;
+using WalFlushHook = std::function<std::expected<void, ErrorState>(Lsn)>;
 
 class BufferPool;
 
@@ -78,15 +78,15 @@ class BufferPool {
     BufferPool& operator=(const BufferPool&) = delete;
 
     // The single entry point used by the tree (04 section 3).
-    Result<PageGuard> fetch(PageId page_id, LatchMode mode);
+    std::expected<PageGuard, ErrorState> fetch(PageId page_id, LatchMode mode);
     // Like fetch, but skips the disk read: the frame is zero-filled
     // and marked dirty; the caller is about to overwrite the page.
     // Write latch only — any other mode returns
     // Error::InvalidArgument.
-    Result<PageGuard> new_page(PageId page_id, LatchMode mode);
+    std::expected<PageGuard, ErrorState> new_page(PageId page_id, LatchMode mode);
     // Writes back every dirty frame (Db::close path, 04 section 5).
     // Attempts all frames; returns the first error encountered.
-    Result<void> flush_all();
+    std::expected<void, ErrorState> flush_all();
 
   private:
     friend class PageGuard;
@@ -108,13 +108,13 @@ class BufferPool {
         PageImage image{};
     };
 
-    Result<PageGuard> get_frame(PageId page_id, LatchMode mode, bool create);
+    std::expected<PageGuard, ErrorState> get_frame(PageId page_id, LatchMode mode, bool create);
     // Clock sweep (04 section 4). Precondition: mutex_ held.
     std::optional<std::size_t> pick_victim_locked();
     // Writes the frame's current page back: WAL hook, seal checksum,
     // positioned write, clear dirty. Precondition: the frame is
     // pinned by the caller and its meta still names the page.
-    Result<void> write_back_frame(std::size_t frame);
+    std::expected<void, ErrorState> write_back_frame(std::size_t frame);
     void unpin(std::size_t frame, bool mark_dirty);
     std::span<std::byte, kPageSize> frame_bytes(std::size_t frame) {
         return frames_[frame]->image;

@@ -19,8 +19,8 @@ namespace jomodb {
 class File {
   public:
     // `flags` are ::open flags (O_RDWR, O_CREAT, ...). Failures are
-    // Error::Io with errno preserved in the Result's error_code.
-    static Result<File> open(const std::string& path, int flags);
+    // Error::Io with errno preserved in the ErrorState's os_error.
+    static std::expected<File, ErrorState> open(const std::string& path, int flags);
 
     File() = default;
     File(File&& other) noexcept;
@@ -35,18 +35,18 @@ class File {
 
     // Positioned I/O: loops until the whole span is transferred.
     // A short read (EOF before the span is full) is Error::Io with an
-    // empty error_code — NOTES (Phase 1 choice, design-silent): the
+    // empty os_error — NOTES (Phase 1 choice, design-silent): the
     // callers that read pages have already established the file is
     // large enough, so a short read means the file shrank under us,
     // a storage-level failure rather than corruption of a page that
     // was actually read.
-    Result<void> read_at(std::uint64_t offset,
+    std::expected<void, ErrorState> read_at(std::uint64_t offset,
                          std::span<std::byte> out) const;
-    Result<void> write_at(std::uint64_t offset,
+    std::expected<void, ErrorState> write_at(std::uint64_t offset,
                           std::span<const std::byte> data) const;
-    Result<void> sync() const;       // ::fsync
-    Result<void> sync_data() const;  // ::fdatasync
-    Result<std::uint64_t> size() const;  // ::fstat
+    std::expected<void, ErrorState> sync() const;       // ::fsync
+    std::expected<void, ErrorState> sync_data() const;  // ::fdatasync
+    std::expected<std::uint64_t, ErrorState> size() const;  // ::fstat
 
   private:
     explicit File(int fd) : fd_(fd) {}

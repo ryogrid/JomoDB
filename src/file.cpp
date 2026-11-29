@@ -16,10 +16,10 @@ std::error_code errno_code() {
 
 }  // namespace
 
-Result<File> File::open(const std::string& path, int flags) {
+std::expected<File, ErrorState> File::open(const std::string& path, int flags) {
     const int fd = ::open(path.c_str(), flags, 0644);
-    if (fd < 0) return Result<File>::error(Error::Io, errno_code());
-    return Result<File>::ok(File(fd));
+    if (fd < 0) return std::unexpected(ErrorState{Error::Io, errno_code()});
+    return File(fd);
 }
 
 File::File(File&& other) noexcept : fd_(other.fd_) { other.fd_ = -1; }
@@ -42,7 +42,7 @@ void File::close() {
     }
 }
 
-Result<void> File::read_at(std::uint64_t offset,
+std::expected<void, ErrorState> File::read_at(std::uint64_t offset,
                            std::span<std::byte> out) const {
     std::size_t done = 0;
     while (done < out.size()) {
@@ -51,18 +51,18 @@ Result<void> File::read_at(std::uint64_t offset,
                     static_cast<off_t>(offset + done));
         if (n < 0) {
             if (errno == EINTR) continue;
-            return Result<void>::error(Error::Io, errno_code());
+            return std::unexpected(ErrorState{Error::Io, errno_code()});
         }
         if (n == 0) {
             // EOF before the span was filled: short read (see header).
-            return Result<void>::error(Error::Io);
+            return std::unexpected(ErrorState{Error::Io});
         }
         done += static_cast<std::size_t>(n);
     }
-    return Result<void>::ok();
+    return {};
 }
 
-Result<void> File::write_at(std::uint64_t offset,
+std::expected<void, ErrorState> File::write_at(std::uint64_t offset,
                             std::span<const std::byte> data) const {
     std::size_t done = 0;
     while (done < data.size()) {
@@ -71,33 +71,33 @@ Result<void> File::write_at(std::uint64_t offset,
                      static_cast<off_t>(offset + done));
         if (n < 0) {
             if (errno == EINTR) continue;
-            return Result<void>::error(Error::Io, errno_code());
+            return std::unexpected(ErrorState{Error::Io, errno_code()});
         }
         if (n == 0) {
-            return Result<void>::error(Error::Io);
+            return std::unexpected(ErrorState{Error::Io});
         }
         done += static_cast<std::size_t>(n);
     }
-    return Result<void>::ok();
+    return {};
 }
 
-Result<void> File::sync() const {
+std::expected<void, ErrorState> File::sync() const {
     if (::fsync(fd_) != 0)
-        return Result<void>::error(Error::Io, errno_code());
-    return Result<void>::ok();
+        return std::unexpected(ErrorState{Error::Io, errno_code()});
+    return {};
 }
 
-Result<void> File::sync_data() const {
+std::expected<void, ErrorState> File::sync_data() const {
     if (::fdatasync(fd_) != 0)
-        return Result<void>::error(Error::Io, errno_code());
-    return Result<void>::ok();
+        return std::unexpected(ErrorState{Error::Io, errno_code()});
+    return {};
 }
 
-Result<std::uint64_t> File::size() const {
+std::expected<std::uint64_t, ErrorState> File::size() const {
     struct stat st {};
     if (::fstat(fd_, &st) != 0)
-        return Result<std::uint64_t>::error(Error::Io, errno_code());
-    return Result<std::uint64_t>::ok(static_cast<std::uint64_t>(st.st_size));
+        return std::unexpected(ErrorState{Error::Io, errno_code()});
+    return static_cast<std::uint64_t>(st.st_size);
 }
 
 }  // namespace jomodb

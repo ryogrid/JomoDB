@@ -128,16 +128,16 @@ void record_decode_rejects() {
     // Truncated span.
     auto truncated = decode_log_record(
         std::span<const std::byte>(encoded.data(), encoded.size() - 1));
-    CHECK(!truncated && truncated.error() == Error::Corrupt);
+    CHECK(!truncated && truncated.error().error == Error::Corrupt);
     // Span shorter than a minimum record.
     auto tiny = decode_log_record(
         std::span<const std::byte>(encoded.data(), 10));
-    CHECK(!tiny && tiny.error() == Error::Corrupt);
+    CHECK(!tiny && tiny.error().error == Error::Corrupt);
     // Corrupted payload byte -> CRC mismatch.
     auto flipped = encoded;
     flipped[10] = flipped[10] ^ std::byte{0xFF};
     auto bad_crc = decode_log_record(flipped);
-    CHECK(!bad_crc && bad_crc.error() == Error::Corrupt);
+    CHECK(!bad_crc && bad_crc.error().error == Error::Corrupt);
     // Length field smaller than the minimum record.
     auto short_len = encoded;
     short_len[0] = std::byte{20};
@@ -145,7 +145,7 @@ void record_decode_rejects() {
     short_len[2] = std::byte{0};
     short_len[3] = std::byte{0};
     auto bad_len = decode_log_record(short_len);
-    CHECK(!bad_len && bad_len.error() == Error::Corrupt);
+    CHECK(!bad_len && bad_len.error().error == Error::Corrupt);
     // Unknown type byte, with a repaired CRC so only the type
     // check can reject it.
     auto bad_type = encoded;
@@ -161,7 +161,7 @@ void record_decode_rejects() {
     bad_type[bad_type.size() - 1] =
         static_cast<std::byte>((crc >> 24) & 0xFF);
     auto bad_type_result = decode_log_record(bad_type);
-    CHECK(!bad_type_result && bad_type_result.error() == Error::Corrupt);
+    CHECK(!bad_type_result && bad_type_result.error().error == Error::Corrupt);
 }
 
 // A DiskManager over two fresh scratch files.
@@ -358,14 +358,14 @@ void sticky_error_on_write_failure() {
     CHECK(log.append(record).has_value());
     // The flush must write -> fails -> sticky.
     auto flushed = log.flush_up_to(log.next_lsn());
-    CHECK(!flushed && flushed.error() == Error::Io);
-    CHECK(flushed.error_code() ==
+    CHECK(!flushed && flushed.error().error == Error::Io);
+    CHECK(flushed.error().os_error ==
           std::error_code(ENOSPC, std::generic_category()));
     // From now on everything fails fast with the same error.
     auto appended = log.append(record);
-    CHECK(!appended && appended.error() == Error::Io);
+    CHECK(!appended && appended.error().error == Error::Io);
     auto flushed2 = log.flush_up_to(0);
-    CHECK(!flushed2 && flushed2.error() == Error::Io);
+    CHECK(!flushed2 && flushed2.error().error == Error::Io);
     CHECK(log.flushed_lsn() == 0);
     cleanup(base);
 }

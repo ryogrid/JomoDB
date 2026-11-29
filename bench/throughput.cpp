@@ -115,7 +115,7 @@ bool rmw_once(Db& db, const std::string& key, std::uint64_t salt) {
     if (!begun) return false;
     Tx tx = std::move(begun).value();
     auto got = tx.get(key);
-    if (!got && got.error() != Error::NotFound) return false;
+    if (!got && got.error().error != Error::NotFound) return false;
     std::uint64_t n = salt;
     if (got) std::memcpy(&n, got.value().data(), 8);
     auto put = tx.put(key, make_value(n + 1));
@@ -128,7 +128,7 @@ bool read_once(Db& db, const std::string& key) {
     if (!begun) return false;
     Tx tx = std::move(begun).value();
     auto got = tx.get(key);
-    if (!got && got.error() != Error::NotFound) return false;
+    if (!got && got.error().error != Error::NotFound) return false;
     return tx.commit().has_value();
 }
 

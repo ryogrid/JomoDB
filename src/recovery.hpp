@@ -40,7 +40,7 @@ struct WalAnalysis {
 
 // Phase 1: one forward scan of the WAL from offset 0, verifying
 // each record's CRC. `wal_size` is the file's current size.
-Result<WalAnalysis> analyze_wal(const File& wal, std::uint64_t wal_size);
+std::expected<WalAnalysis, ErrorState> analyze_wal(const File& wal, std::uint64_t wal_size);
 
 // Phases 2–3 against a constructed DbInner whose log manager
 // starts at analysis.valid_log_end: redo replays committed
@@ -54,6 +54,6 @@ Result<WalAnalysis> analyze_wal(const File& wal, std::uint64_t wal_size);
 // see 05 section 5's order note.)
 // A page checksum failure during replay is Error::Corrupt
 // (05 section 7: torn DB pages are detected, not repaired).
-Result<void> run_recovery(DbInner& inner, const WalAnalysis& analysis);
+std::expected<void, ErrorState> run_recovery(DbInner& inner, const WalAnalysis& analysis);
 
 }  // namespace jomodb
