@@ -71,6 +71,15 @@ add_test(NAME contention COMMAND jomodb-concurrency-test contention)
 add_test(NAME storm COMMAND jomodb-concurrency-test storm)
 add_test(NAME log_concurrency COMMAND jomodb-concurrency-test logmt)
 
+# End-to-end REPL test (Phase 5): a pure driver that forks and
+# execs the jomodb-cli binary (found as a sibling of the test
+# binary) and checks scripted sessions over pipes byte-for-byte,
+# including persistence across processes and a kill -9 smoke test
+# (08-client-repl.md section 6). It uses no library API itself.
+add_executable(jomodb-repl-test tests/repl_test.cpp)
+add_test(NAME repl COMMAND jomodb-repl-test)
+set_tests_properties(repl PROPERTIES TIMEOUT 120)
+
 # Throughput benchmark (Phase 4, decision D15): a standalone
 # driver, deliberately not a CTest test. Results are recorded in
 # bench/RESULTS.md.

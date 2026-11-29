@@ -55,8 +55,8 @@ commit `a0232846`, the Rust design at commit `0ac1dbcd`).
 
 ## Phase 5 — REPL client and end-to-end tests
 
-- [ ] `jomodb-cli` per `jomodb-design/08-client-repl.md`
-- [ ] Scripted end-to-end test driving the REPL over a pipe (example session, persistence across processes, kill -9 smoke test)
+- [x] `jomodb-cli` per `jomodb-design/08-client-repl.md`
+- [x] Scripted end-to-end test driving the REPL over a pipe (example session, persistence across processes, kill -9 smoke test)
 
 ## Phase 6 — Hardening and documentation
 

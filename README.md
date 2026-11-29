@@ -47,6 +47,11 @@ progress is tracked in [`TODO.md`](TODO.md).
   consecutive stress runs and a ThreadSanitizer run with no data
   races. A throughput benchmark lives in `bench/` with results
   and a scaling analysis in `bench/RESULTS.md`.
+- Phase 5 (the REPL client) is implemented: `jomodb-cli` opens
+  or creates a database and runs a command session, covered by
+  scripted end-to-end tests that drive it over a pipe — the
+  documented example session, persistence across processes, and
+  a kill -9 smoke test.
 
 ## Design
 
@@ -69,6 +74,32 @@ Key design points:
   libraries. ISO C++ has no fsync, so file I/O goes through POSIX
   file descriptors (`::pread` / `::pwrite` / `::fsync`) behind the
   disk manager.
+
+## REPL client
+
+`jomodb-cli <dbfile>` opens (or creates) a database and starts a
+command session:
+
+```
+$ jomodb-cli /tmp/fruit.db
+JomoDB REPL — opened /tmp/fruit.db (created)
+jomodb> begin
+ok
+jomodb> put apple red
+ok
+jomodb> get apple
+red
+jomodb> commit
+ok
+jomodb> quit
+bye
+```
+
+Commands: `begin`, `put`, `get`, `del`, `scan`, `commit`,
+`rollback`, `help`, `quit`. All access happens inside an explicit
+transaction. See
+[`jomodb-design/08-client-repl.md`](jomodb-design/08-client-repl.md)
+for the full specification.
 
 ## Requirements
 
