@@ -13,7 +13,13 @@
 // Invariant: flushed_lsn <= written_lsn <= next_lsn. flushed_lsn is
 // the durable watermark: flush_up_to never raises it past
 // written_lsn, because bytes not yet written to the file cannot be
-// made durable. A failed out-of-buffer write or flush write/sync
+// made durable. All three counters are monotone — every update
+// advances with a max, never an assignment — which is load-bearing
+// for the invariant: a flush copy-write is outside the claim
+// discipline and can carry written_lsn past an in-flight claim's
+// end (it duplicates the claim's bytes from the buffer), so the
+// claim's completion must not be allowed to move written_lsn
+// backwards when it lands afterwards. A failed out-of-buffer write or flush write/sync
 // records a sticky I/O error; from then on appends and flushes fail
 // fast with it (a hole in the log can never become part of the
 // contiguous written prefix, so the database cannot safely
@@ -78,6 +84,24 @@ class LogManager {
     Lsn next_lsn() const;
     Lsn written_lsn() const;
     Lsn flushed_lsn() const;
+
+    // A consistent snapshot of the whole position state, taken
+    // under a single hold of the append mutex. The three accessors
+    // above lock separately, so a sequence of them can combine
+    // values from different instants; this one cannot. Used by
+    // tests that assert the watermark invariant under concurrency
+    // (and by Db::close-style diagnostics).
+    struct Watermarks {
+        Lsn flushed;
+        Lsn written;
+        Lsn next;
+        Lsn buffer_base;      // buffer_base_lsn_: buffer holds
+                              // [buffer_base, next)
+        bool write_in_flight;
+        Lsn in_flight_begin;  // meaningful only when
+        Lsn in_flight_end;    // write_in_flight is set
+    };
+    Watermarks watermarks() const;
 
   private:
     // Precondition: append_mutex_ held.

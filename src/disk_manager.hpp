@@ -9,6 +9,7 @@
 // the tracked end offset, which is exactly append semantics once
 // Phase 3 serializes callers.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -24,6 +25,11 @@ class DiskManager {
     // Takes ownership of both files. `wal_end` is the current WAL
     // size (0 for a fresh database, the file size when reopening).
     DiskManager(File db_file, File wal_file, std::uint64_t wal_end);
+    // Movable (the tracked end is atomic, so the move loads it);
+    // not copyable.
+    DiskManager(DiskManager&& other) noexcept;
+    DiskManager(const DiskManager&) = delete;
+    DiskManager& operator=(const DiskManager&) = delete;
 
     Result<void> read_page(PageId id,
                            std::span<std::byte, kPageSize> out) const;
@@ -46,14 +52,20 @@ class DiskManager {
     Result<void> wal_read_at(std::uint64_t offset,
                              std::span<std::byte> out) const;
     Result<void> wal_flush();  // ::fsync of the WAL file
-    std::uint64_t wal_size() const { return wal_end_; }
+    std::uint64_t wal_size() const { return wal_end_.load(); }
 
     void close_files();
 
   private:
     File db_file_;
     File wal_file_;
-    std::uint64_t wal_end_;
+    // The tracked WAL end. Atomic because the log manager's
+    // positioned writes run concurrently by design (an append's
+    // claim write can overlap a flush's write, 05 section 4), and
+    // each extends this value; the positioned writes themselves
+    // are thread-safe (::pwrite). wal_append's callers remain
+    // serialized, as they were in Phase 1.
+    std::atomic<std::uint64_t> wal_end_;
 };
 
 }  // namespace jomodb

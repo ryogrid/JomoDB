@@ -58,3 +58,21 @@ add_executable(jomodb-crash-test tests/crash_test.cpp)
 target_include_directories(jomodb-crash-test PRIVATE src)
 target_link_libraries(jomodb-crash-test PRIVATE jomodb)
 add_test(NAME crash COMMAND jomodb-crash-test)
+
+# Concurrency suite (Phase 4): one binary, scenarios selected by
+# argv — multithreaded stress with a version-counter
+# serializability check, contention behaviour, a buffer-pool fetch
+# storm, and the log manager under concurrent appenders/flushers.
+add_executable(jomodb-concurrency-test tests/concurrency_test.cpp)
+target_include_directories(jomodb-concurrency-test PRIVATE src)
+target_link_libraries(jomodb-concurrency-test PRIVATE jomodb)
+add_test(NAME stress COMMAND jomodb-concurrency-test stress)
+add_test(NAME contention COMMAND jomodb-concurrency-test contention)
+add_test(NAME storm COMMAND jomodb-concurrency-test storm)
+add_test(NAME log_concurrency COMMAND jomodb-concurrency-test logmt)
+
+# Throughput benchmark (Phase 4, decision D15): a standalone
+# driver, deliberately not a CTest test. Results are recorded in
+# bench/RESULTS.md.
+add_executable(jomodb-bench bench/throughput.cpp)
+target_link_libraries(jomodb-bench PRIVATE jomodb)

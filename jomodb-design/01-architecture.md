@@ -165,6 +165,110 @@ is no background flush thread, no flusher, no timer. (The Phase 4 stress
 harness can simply use `std::thread` — see
 `09-implementation-plan.md`.)
 
+**Phase 4 concurrency audit (implementation review).** Each shared
+structure was re-read against this section's rule — no internal mutex
+held across I/O or across latch/lock acquisition — with these
+verdicts. The pool mutex guards metadata only; the frame latch is
+acquired after the mutex is released, and the load wait is a
+condition variable on the pool mutex. Lock stripes are taken one at
+a time, briefly, with no I/O inside. The log append mutex covers
+reservation and copy-in only; the flush mutex is the sanctioned
+exception above. The transaction registry mutex uses a snapshot
+pattern (the forced-rollback pass copies the registry under the
+mutex and aborts transactions after releasing it). One documented
+exception beyond the flush mutex: the meta-page write in
+`02-files-and-pages.md` section 6 is performed under the allocator
+mutex (and, for a root swap, the root latch), exactly as that
+section prescribes — a single positioned 4 KiB write with no
+further acquisition inside, off the hot path, in the consistent
+order root latch -> allocator mutex.
+
+Five defects were found and fixed during the audit; each is covered
+by the Phase 4 concurrency suite (`tests/concurrency_test.cpp`)
+unless noted:
+
+- **F1, duplicate page load (buffer pool).** The miss path inserted
+  the new page into the page table only after the victim's
+  write-back, so two concurrent misses for the same page each
+  loaded a copy; the later remap orphaned the first frame while
+  its guard was still handed out, and writes through that guard
+  were silently lost. The page is now claimed in the page table at
+  victim-reservation time, so a concurrent fetch finds the claim
+  and waits on the frame's evicting/loading flags. (Exposed by the
+  fetch-storm scenario; also covered by pool-level tests in
+  `tests/buffer_pool_test.cpp`: a claim-window test that blocks
+  the victim write-back through the WAL hook while a second fetch
+  of the same page races it, and a concurrent per-page counter
+  test whose exact totals a duplicate load would lose.)
+- **F2, rollback defeated by a full pool (transactions).**
+  `abort_transaction` treated `Error::BufferFull` from a rollback
+  tree operation as final, leaving the aborted transaction's
+  writes visible in-process — no recovery pass ever cleans those
+  up, because recovery runs only at open. BufferFull is transient
+  (other transactions release their pins as they finish), so the
+  undo now retries it; other errors keep the best-effort semantics
+  of `06-transactions-and-locking.md` section 4.
+- **F3, dirty flag cleared after unlatching (buffer pool).**
+  Write-back cleared the frame's dirty flag after releasing the
+  frame's read latch; a modification landing in that window was
+  marked clean without reaching the disk. The flag is now cleared
+  under the pool mutex while the read latch is still held, so a
+  later writer's mark-dirty always lands after the clear. (No
+  cycle: no path holds the pool mutex while acquiring a latch.)
+- **F4, scan locked after copying (transactions).**
+  `Tx::scan_range` materialised the whole range and took the
+  shared key locks afterwards; under concurrency it could return
+  values that were never lock-protected. The tree now offers a
+  visiting scan, and the transaction takes each key's shared lock
+  at copy-out time, while the leaf is still read-latched — the
+  lock-under-latch case `06-transactions-and-locking.md` section 5
+  allows because no-wait requests are decided on the spot.
+- **F5, WAL end offset race (disk manager).** The legacy
+  `wal_end_` counter was read-modify-written without
+  synchronisation while the log manager deliberately issues
+  positioned WAL writes concurrently. It is now an atomic, and
+  `wal_write_at` — the path the log manager uses — advances it
+  with a compare-exchange max loop. The legacy `wal_append` still
+  updates it with a plain load/store, but it has no callers in
+  the library (only a disk-manager unit test exercises it), so
+  that update is unreachable from production paths.
+
+A sixth defect was found after the audit, by the concurrency
+suite's log-manager monitor, and fixed in the same round:
+
+- **F6, written watermark regression (log manager).** The
+  monitor sampling `flushed <= written <= next` caught
+  `flushed > written` in roughly one loaded run in forty; a
+  consistent snapshot taken at the violation showed the identical
+  triple, so the state was real, not a sampling artefact. Root
+  cause: a spill claim's completion assigned
+  `written_lsn_ = claim_end` unconditionally. A flush copy-write
+  is outside the claim discipline and duplicates the claim's
+  bytes from the buffer, so it can advance `written_lsn_` past
+  an in-flight claim's end — and `flushed_lsn_` with it, since
+  the flush wait predicate deliberately does not wait for an
+  in-flight range that is already flushed. When the claim then
+  completed, its assignment moved `written_lsn_` backwards,
+  below `flushed_lsn_`. The bytes themselves were durable (the
+  flush had synced them); the bookkeeping was wrong.
+  `written_lsn_` is now advanced with a max at every assignment
+  site, making all three watermarks monotone by construction.
+  Covered by `tests/log_test.cpp`'s
+  `watermark_claim_flush_overlap` regression test and by the
+  `log_concurrency` scenario, whose monitor now checks both
+  separate reads and consistent snapshots via the log manager's
+  `watermarks()` accessor.
+
+ThreadSanitizer over the concurrency suite reports no data races.
+It does report lock-order-inversion warnings among the eight frame
+latches; these are an artefact of frame reuse — TSan orders
+*latches*, but the design orders *pages* (parent before child,
+left before right, both pages unlatched before a separator is
+posted by re-descent), and eight frames serve hundreds of pages,
+so the frame-level acquisition graph cycles even though the
+page-level order is acyclic. The warnings are recorded here rather
+than suppressed.
+
 ## 4. The root pointer and the tree latch
 
 Following the reference implementation, a single tree-level read/write

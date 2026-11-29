@@ -3,11 +3,28 @@
 #include "jomodb/jomodb.hpp"
 
 #include <filesystem>
+#include <type_traits>
 #include <utility>
 
 #include "db_inner.hpp"
 
 namespace jomodb {
+
+// The handle properties the design promises, checked mechanically
+// (09 Phase 4): a refactor that breaks one fails the build. The
+// thread-safety contract itself (Db thread-safe, Tx not) is
+// documented, not compiler-enforced (07 section 4).
+static_assert(!std::is_copy_constructible_v<Tx> &&
+              !std::is_copy_assignable_v<Tx> &&
+              std::is_move_constructible_v<Tx>,
+              "Tx must be move-only");
+static_assert(std::is_copy_constructible_v<Db> &&
+              std::is_copy_assignable_v<Db>,
+              "Db must be a copyable handle");
+static_assert(!std::is_copy_constructible_v<PageGuard> &&
+              !std::is_copy_assignable_v<PageGuard> &&
+              std::is_move_constructible_v<PageGuard>,
+              "PageGuard must be move-only");
 
 const char* to_string(Error e) noexcept {
     switch (e) {

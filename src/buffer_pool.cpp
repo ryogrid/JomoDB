@@ -128,8 +128,7 @@ Result<void> BufferPool::write_back_frame(std::size_t frame) {
     // The frame is read-latched during the write (04 section 5):
     // the copy, the WAL hook, the checksum seal and the disk write
     // all happen under the read latch, so no writer can change the
-    // image mid-write. The latch is released only before the pool
-    // mutex is taken to clear the dirty flag.
+    // image mid-write.
     std::shared_lock<std::shared_mutex> read_lock(frames_[frame]->latch);
     PageImage copy = frames_[frame]->image;
     // WAL rule (04 section 5): flush the WAL up to the page's LSN
@@ -142,11 +141,23 @@ Result<void> BufferPool::write_back_frame(std::size_t frame) {
     TreePage(copy).seal_checksum();
     auto written = disk_.write_page(page_id, copy);
     if (!written) return written;
-    read_lock.unlock();
     {
+        // The dirty flag is cleared under the pool mutex while the
+        // read latch is still held (Phase 4 audit, finding F3):
+        // the next writer can only acquire the write latch after
+        // this latch is released, which is after the clear, so its
+        // mark-dirty (applied at unpin) always lands after the
+        // clear. Clearing after unlatching would race it — a
+        // modification in between would be marked clean without
+        // ever reaching the disk. Taking the pool mutex under the
+        // latch is safe here: no path holds the pool mutex while
+        // acquiring a latch (fetch pins under the mutex and
+        // latches only after releasing it), so the order
+        // latch -> pool mutex has no cycle.
         std::lock_guard<std::mutex> lock(mutex_);
         if (meta_[frame].page_id == page_id) meta_[frame].dirty = false;
     }
+    read_lock.unlock();
     return Result<void>::ok();
 }
 
@@ -222,7 +233,15 @@ Result<PageGuard> BufferPool::get_frame(PageId page_id, LatchMode mode,
             // page stays mapped while eviction is in progress, so a
             // concurrent fetch of that page waits on the evicting
             // flag instead of loading a second, stale copy (04
-            // section 3).
+            // section 3). The new page is claimed in the page table
+            // at the same moment, before the write-back: without
+            // the claim, a concurrent miss for the same page would
+            // take its own victim and load a second copy, and the
+            // later remap would orphan the first frame — whose
+            // guard is still handed out, so its caller's writes
+            // would go to a frame the table no longer names and be
+            // lost (Phase 4 audit, finding F1). A fetch of the new
+            // page now finds the claim and waits on the same flags.
             const auto victim = pick_victim_locked();
             if (!victim) {
                 return Result<PageGuard>::error(Error::BufferFull);
@@ -233,12 +252,14 @@ Result<PageGuard> BufferPool::get_frame(PageId page_id, LatchMode mode,
             const bool old_dirty = meta.dirty;
             meta.evicting = true;
             meta.pin_count = 1;
+            page_table_[page_id] = frame;  // the claim
             lock.unlock();
 
             if (old_page && old_dirty) {
                 auto written = write_back_frame(frame);
                 if (!written) {
                     std::lock_guard<std::mutex> cleanup_lock(mutex_);
+                    page_table_.erase(page_id);  // release the claim
                     meta_[frame].evicting = false;
                     meta_[frame].pin_count = 0;
                     load_cv_.notify_all();

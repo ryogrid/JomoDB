@@ -3,8 +3,13 @@
 // BufferFull, and checksum rejection on load (09 Phase 1 acceptance).
 // Plain main() + checks, standard library only.
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -279,6 +284,156 @@ void new_page_and_flush_all() {
     cleanup(fx.base);
 }
 
+// F1 regression, deterministic form (Phase 4 audit): two
+// concurrent misses for the same page must load ONE copy. The
+// WAL hook blocks the victim write-back of the first fetch's
+// eviction — the exact window in which the page used to be
+// missing from the page table — while a second fetch of the same
+// page is issued. With the claim in the page table (inserted at
+// victim-reservation time, before the write-back), the second
+// fetch waits for the load and then shares the frame; without
+// it, it loaded a second copy and one of the two increments
+// below was silently lost.
+void concurrent_miss_same_page_claim() {
+    Fixture fx = make_fixture("claim", {1, 2, 3});
+    // Blocking hook: the first write-back invocation waits until
+    // the test releases it; later invocations pass through.
+    std::mutex hook_mutex;
+    std::condition_variable hook_cv;
+    bool hook_entered = false;
+    bool hook_released = false;
+    std::atomic<int> hook_calls{0};
+    auto blocking_hook = [&](Lsn) -> Result<void> {
+        if (hook_calls.fetch_add(1) == 0) {
+            std::unique_lock<std::mutex> lock(hook_mutex);
+            hook_entered = true;
+            hook_cv.notify_all();
+            hook_cv.wait(lock, [&] { return hook_released; });
+        }
+        return Result<void>::ok();
+    };
+    BufferPool pool(fx.disk, 2, blocking_hook);
+    // Fill both frames with dirty pages.
+    {
+        auto g = pool.fetch(1, LatchMode::kWrite);
+        CHECK(g.has_value());
+        TreePage(g.value().bytes()).set_page_lsn(101);
+        g.value().mark_dirty();
+    }
+    {
+        auto g = pool.fetch(2, LatchMode::kWrite);
+        CHECK(g.has_value());
+        TreePage(g.value().bytes()).set_page_lsn(102);
+        g.value().mark_dirty();
+    }
+    // Each fetcher increments page 3's counter (its page LSN)
+    // under the write latch.
+    auto fetch_and_increment = [&](bool& ok) {
+        auto g = pool.fetch(3, LatchMode::kWrite);
+        if (!g) {
+            ok = false;
+            return;
+        }
+        ok = true;
+        auto& guard = g.value();
+        TreePage(guard.bytes())
+            .set_page_lsn(guard_page_lsn(guard) + 1);
+        guard.mark_dirty();
+    };
+    bool ok_a = false;
+    bool ok_b = false;
+    std::thread a([&] { fetch_and_increment(ok_a); });
+    {
+        std::unique_lock<std::mutex> lock(hook_mutex);
+        hook_cv.wait(lock, [&] { return hook_entered; });
+    }
+    // A is now inside the victim write-back, with page 3 claimed
+    // (fixed code) or not yet mapped (pre-fix code). Issue the
+    // racing fetch and give it time to reach the claim wait.
+    std::thread b([&] { fetch_and_increment(ok_b); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    {
+        std::lock_guard<std::mutex> lock(hook_mutex);
+        hook_released = true;
+    }
+    hook_cv.notify_all();
+    a.join();
+    b.join();
+    CHECK(ok_a && ok_b);
+    CHECK(hook_calls.load() >= 1);
+    CHECK(pool.flush_all().has_value());
+    // Page 3 started at LSN 30; both increments must have landed
+    // on the one loaded copy.
+    CHECK(disk_page_lsn(fx.disk, 3) == 32);
+    fx.disk.close_files();
+    cleanup(fx.base);
+}
+
+// F1 regression, counter form (Phase 4 audit): many threads
+// increment per-page counters (the page LSN) through the pool
+// with fewer frames than pages, so misses, claims and evictions
+// interleave constantly. A duplicate load loses increments: the
+// totals are exact, so any loss fails the test.
+void concurrent_per_page_counters() {
+    constexpr int kPages = 16;
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 500;
+    std::vector<PageId> pages;
+    for (int i = 1; i <= kPages; ++i) pages.push_back(i);
+    Fixture fx = make_fixture("counters", pages);
+    BufferPool pool(fx.disk, 4, nullptr);
+    std::atomic<long> ticket{0};
+    std::atomic<bool> failed{false};
+    std::atomic<int> bad_error{0};  // an Error value other than
+                                    // BufferFull, if one occurred
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < kPerThread; ++i) {
+                const PageId page = static_cast<PageId>(
+                    1 + (ticket.fetch_add(1) % kPages));
+                // BufferFull is transient (all frames pinned by
+                // other increments); retry for it. (Workers record
+                // failures in atomics; only the main thread CHECKs.)
+                for (long spin = 0;; ++spin) {
+                    auto g = pool.fetch(page, LatchMode::kWrite);
+                    if (g) {
+                        auto& guard = g.value();
+                        TreePage(guard.bytes())
+                            .set_page_lsn(guard_page_lsn(guard) + 1);
+                        guard.mark_dirty();
+                        break;
+                    }
+                    if (g.error() != Error::BufferFull) {
+                        bad_error.store(
+                            static_cast<int>(g.error()));
+                        failed.store(true);
+                        return;
+                    }
+                    if (spin > 1000000) {
+                        failed.store(true);
+                        return;
+                    }
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    CHECK(!failed.load());
+    CHECK(bad_error.load() == 0);
+    CHECK(pool.flush_all().has_value());
+    // Every page received exactly kThreads*kPerThread/kPages
+    // increments on top of its initial LSN (id * 10).
+    constexpr long kPerPage = kThreads * kPerThread / kPages;
+    for (int i = 1; i <= kPages; ++i) {
+        CHECK(disk_page_lsn(fx.disk, static_cast<PageId>(i)) ==
+              static_cast<Lsn>(i * 10 + kPerPage));
+    }
+    fx.disk.close_files();
+    cleanup(fx.base);
+}
+
 void corrupt_page_rejected_on_load() {
     Fixture fx = make_fixture("corrupt", {1, 6});
     // Flip a byte in page 6's on-disk copy.
@@ -309,6 +464,8 @@ int main() {
     clock_eviction_order();
     buffer_full_when_all_pinned();
     new_page_and_flush_all();
+    concurrent_miss_same_page_claim();
+    concurrent_per_page_counters();
     corrupt_page_rejected_on_load();
 
     if (failures != 0) {

@@ -46,12 +46,12 @@ commit `a0232846`, the Rust design at commit `0ac1dbcd`).
 
 ## Phase 4 — Concurrency hardening
 
-- [ ] Audit shared structures against the concurrency model (no internal lock held across I/O or latch/lock acquisition)
-- [ ] Multithreaded stress test (`std::thread`) with retries and a serializability check via per-key version counters
-- [ ] Contention behaviour test (no-wait aborts are prompt, wall-clock bounded)
-- [ ] Buffer-pool fetch storms under concurrency
-- [ ] Throughput benchmark: disjoint-key and shared-key workloads, committed ops/sec at 1/2/4/8 threads
-- [ ] Acceptance: stress suite passes 100 consecutive runs; invariant checker clean after each run; the stress suite also passes under `-fsanitize=thread`; disjoint-key benchmark scales near-linearly up to the core count (D15)
+- [x] Audit shared structures against the concurrency model (no internal lock held across I/O or latch/lock acquisition) — written up in `jomodb-design/01-architecture.md` section 3; five defects found and fixed (F1–F5)
+- [x] Multithreaded stress test (`std::thread`) with retries and a serializability check via per-key version counters
+- [x] Contention behaviour test (no-wait aborts are prompt, wall-clock bounded)
+- [x] Buffer-pool fetch storms under concurrency
+- [x] Throughput benchmark: disjoint-key and shared-key workloads, committed ops/sec at 1/2/4/8 threads — numbers in `bench/RESULTS.md`
+- [ ] Acceptance: stress suite passes 100 consecutive runs (done — 100/100, invariant checker clean after each run); the stress suite also passes under `-fsanitize=thread` (done — no data races; frame-latch lock-order warnings documented in the audit note, not suppressed); disjoint-key benchmark scales near-linearly up to the core count (D15) — **not demonstrable on this VM**: throughput plateaus from 2 threads because the VM's shared ~1.5-CPU quota is already saturated there (CPU/wall ≈ 1.5, per-op CPU constant, no-sync read control plateaus identically; see `bench/RESULTS.md`). Left unchecked pending a run on an unquota'd machine.
 
 ## Phase 5 — REPL client and end-to-end tests
 

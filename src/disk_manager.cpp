@@ -9,6 +9,11 @@ DiskManager::DiskManager(File db_file, File wal_file, std::uint64_t wal_end)
       wal_file_(std::move(wal_file)),
       wal_end_(wal_end) {}
 
+DiskManager::DiskManager(DiskManager&& other) noexcept
+    : db_file_(std::move(other.db_file_)),
+      wal_file_(std::move(other.wal_file_)),
+      wal_end_(other.wal_end_.load()) {}
+
 Result<void> DiskManager::read_page(PageId id,
                                     std::span<std::byte, kPageSize> out) const {
     return db_file_.read_at(id * kPageSize, out);
@@ -23,11 +28,11 @@ Result<void> DiskManager::sync_db() { return db_file_.sync(); }
 
 Result<std::uint64_t> DiskManager::wal_append(
     std::span<const std::byte> data) {
-    const std::uint64_t offset = wal_end_;
+    const std::uint64_t offset = wal_end_.load();
     auto written = wal_file_.write_at(offset, data);
     if (!written) return Result<std::uint64_t>::error(written.error(),
                                                       written.error_code());
-    wal_end_ += data.size();
+    wal_end_.store(offset + data.size());
     return Result<std::uint64_t>::ok(offset);
 }
 
@@ -35,7 +40,14 @@ Result<void> DiskManager::wal_write_at(std::uint64_t offset,
                                        std::span<const std::byte> data) {
     auto written = wal_file_.write_at(offset, data);
     if (!written) return written;
-    if (offset + data.size() > wal_end_) wal_end_ = offset + data.size();
+    // Advance the tracked end to cover this write, atomically:
+    // concurrent positioned writes (log manager claim vs flush)
+    // must not lose each other's extension.
+    const std::uint64_t end = offset + data.size();
+    std::uint64_t current = wal_end_.load();
+    while (current < end &&
+           !wal_end_.compare_exchange_weak(current, end)) {
+    }
     return Result<void>::ok();
 }
 

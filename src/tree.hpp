@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -82,6 +83,21 @@ class Tree {
     // an empty vector with success.
     Result<std::vector<Entry>> scan_range(std::string_view start,
                                           std::string_view end);
+
+    // The visitor form of the range scan: each entry in the range
+    // is handed to `visit` at the moment it is copied out of its
+    // leaf, while that leaf is still read-latched — the point at
+    // which the transaction layer takes the entry's key lock
+    // (06 sections 2.1 and 6). `visit` returns false to stop the
+    // scan early. The result is ok(true) if the scan reached the
+    // end of the range, ok(false) if the visitor stopped it; the
+    // bounds and error behaviour are scan_range's.
+    using ScanVisitor =
+        std::function<bool(std::string_view key,
+                           std::span<const std::byte> value)>;
+    Result<bool> scan_range_visit(std::string_view start,
+                                  std::string_view end,
+                                  const ScanVisitor& visit);
 
     // Cell sequences as owned data, used by the split machinery
     // (public only so the implementation's file-local helpers can

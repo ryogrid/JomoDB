@@ -36,8 +36,17 @@ progress is tracked in [`TODO.md`](TODO.md).
   rollback from the write set, and recovery in `Db::open`
   (analysis, redo, per-key undo) that ignores a torn WAL tail.
   Single-threaded semantics are complete and covered by unit,
-  recovery, and kill -9 crash-harness tests; concurrent use of one
-  `Db` from multiple threads is Phase 4.
+  recovery, and kill -9 crash-harness tests.
+- Phase 4 (concurrency hardening) is implemented: the shared
+  structures were audited against the concurrency model (five
+  defects found and fixed; the audit is recorded in
+  `jomodb-design/01-architecture.md` section 3), and a
+  multithreaded concurrency suite (serializability-checked stress,
+  contention behaviour, buffer-pool fetch storms, concurrent
+  log-manager appenders/flushers) passes, including 100
+  consecutive stress runs and a ThreadSanitizer run with no data
+  races. A throughput benchmark lives in `bench/` with results
+  and a scaling analysis in `bench/RESULTS.md`.
 
 ## Design
 

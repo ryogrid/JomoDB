@@ -19,6 +19,8 @@
 #include "jomodb/jomodb.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <utility>
 
 #include "db_inner.hpp"
@@ -134,15 +136,43 @@ Result<void> abort_transaction(TxState& state) {
     for (auto it = state.write_set.rbegin(); it != state.write_set.rend();
          ++it) {
         Result<void> applied = Result<void>::ok();
-        if (it->before) {
-            applied = tree.put(it->key, *it->before, abort_stamp);
-        } else {
-            applied = tree.erase(it->key, abort_stamp);
-            // Erasing a key whose insert never landed (a partially
-            // applied operation) is the desired end state already.
-            if (!applied && applied.error() == Error::NotFound) {
-                applied = Result<void>::ok();
+        // Error::BufferFull is transient — other transactions hold
+        // the frames the undo needs, and they release them as they
+        // finish — so it is retried: an undo that gave up on it
+        // would leave this transaction's writes visible to later
+        // transactions in this process, which no recovery pass
+        // would ever clean up (recovery only runs at open). Other
+        // errors are final: rollback is best-effort past them and
+        // recovery finishes the job (06 section 4). The retry is
+        // bounded by a generous wall-clock budget per undo step
+        // (10 s, sleeping with backoff from 100 µs up to 2 ms —
+        // a spin count would make the bound depend on machine
+        // speed); exhausting it degrades to the best-effort
+        // behaviour, reported through first_error.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        auto backoff = std::chrono::microseconds(100);
+        for (;;) {
+            if (it->before) {
+                applied = tree.put(it->key, *it->before, abort_stamp);
+            } else {
+                applied = tree.erase(it->key, abort_stamp);
+                // Erasing a key whose insert never landed (a
+                // partially applied operation) is the desired end
+                // state already.
+                if (!applied && applied.error() == Error::NotFound) {
+                    applied = Result<void>::ok();
+                }
             }
+            if (applied || applied.error() != Error::BufferFull) {
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                break;
+            }
+            std::this_thread::sleep_for(backoff);
+            backoff =
+                std::min(backoff * 2, std::chrono::microseconds(2000));
         }
         if (!applied && first_error) first_error = applied;
     }
@@ -337,25 +367,36 @@ Result<std::vector<Entry>> Tx::scan_range(std::string_view start,
         return Result<std::vector<Entry>>::ok({});
     }
     Tree tree(*state.db);
-    auto scanned = tree.scan_range(start, end);
+    // A shared lock on each key at the moment the scan copies it
+    // out of its leaf, in ascending order as the scan visits them
+    // (06 sections 2.1 and 6). The request is made while the scan
+    // holds only the current leaf's read latch, which is safe
+    // because the no-wait request is decided on the spot, never
+    // queued behind the latch (06 section 5). A denial stops the
+    // scan; the latch guards unwind first, then the abort path
+    // runs and the partial result is discarded.
+    std::vector<Entry> out;
+    bool denied = false;
+    auto scanned = tree.scan_range_visit(
+        start, end,
+        [&](std::string_view key, std::span<const std::byte> value) {
+            if (!acquire_lock(state, key, LockMode::kShared)) {
+                denied = true;
+                return false;
+            }
+            out.push_back(Entry{std::string(key), to_bytes(value)});
+            return true;
+        });
     if (!scanned) {
         auto error = fail_like<std::vector<Entry>>(scanned);
         auto aborted = abort_transaction(state);
         (void)aborted;
         return error;
     }
-    // A shared lock on each returned key, in ascending order as
-    // the scan visited them (06 section 6). A conflict discards
-    // the partial result and aborts the transaction.
-    std::vector<Entry> out;
-    out.reserve(scanned.value().size());
-    for (auto& entry : scanned.value()) {
-        if (!acquire_lock(state, entry.key, LockMode::kShared)) {
-            auto aborted = abort_transaction(state);
-            (void)aborted;
-            return Result<std::vector<Entry>>::error(Error::TxAborted);
-        }
-        out.push_back(Entry{entry.key, entry.value});
+    if (denied) {
+        auto aborted = abort_transaction(state);
+        (void)aborted;
+        return Result<std::vector<Entry>>::error(Error::TxAborted);
     }
     return Result<std::vector<Entry>>::ok(std::move(out));
 }

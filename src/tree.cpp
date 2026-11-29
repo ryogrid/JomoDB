@@ -918,17 +918,18 @@ Result<void> Tree::erase(std::string_view key, Lsn stamp) {
 // Range scan (03 section 8)
 // ------------------------------------------------------------------
 
-Result<std::vector<Tree::Entry>> Tree::scan_range(std::string_view start,
-                                                  std::string_view end) {
+Result<bool> Tree::scan_range_visit(std::string_view start,
+                                    std::string_view end,
+                                    const ScanVisitor& visit) {
     auto valid_start = validate_key(start, /*allow_empty=*/true);
-    if (!valid_start) return fail_like<std::vector<Entry>>(valid_start);
+    if (!valid_start) return fail_like<bool>(valid_start);
     auto valid_end = validate_key(end, /*allow_empty=*/true);
-    if (!valid_end) return fail_like<std::vector<Entry>>(valid_end);
+    if (!valid_end) return fail_like<bool>(valid_end);
     if (inner_.is_closed()) {
-        return Result<std::vector<Entry>>::error(Error::DbClosed);
+        return Result<bool>::error(Error::DbClosed);
     }
     if (!start.empty() && !end.empty() && start >= end) {
-        return Result<std::vector<Entry>>::ok({});
+        return Result<bool>::ok(true);
     }
     const bool has_start = !start.empty();
     const bool has_end = !end.empty();
@@ -937,10 +938,9 @@ Result<std::vector<Tree::Entry>> Tree::scan_range(std::string_view start,
 
     auto leaf = locate(start_bytes, has_start, /*stop_level=*/0,
                        LatchMode::kRead);
-    if (!leaf) return fail_like<std::vector<Entry>>(leaf);
+    if (!leaf) return fail_like<bool>(leaf);
     PageGuard guard = std::move(leaf).value();
 
-    std::vector<Entry> out;
     std::vector<std::byte> last_key;
     bool have_last = false;
     for (;;) {
@@ -963,14 +963,19 @@ Result<std::vector<Tree::Entry>> Tree::scan_range(std::string_view start,
                     hit_end = true;
                     break;
                 }
-                Entry entry;
-                entry.key.assign(
+                // Copy the entry out and hand it to the visitor
+                // while this leaf is still latched (06 section 6:
+                // the copy-out moment is when the transaction
+                // layer takes the entry's key lock).
+                const std::string key(
                     reinterpret_cast<const char*>(cell.key.data()),
                     cell.key.size());
-                entry.value = to_bytes(cell.value);
+                const std::vector<std::byte> value = to_bytes(cell.value);
+                if (!visit(key, value)) {
+                    return Result<bool>::ok(false);  // stopped early
+                }
                 last_key = to_bytes(cell.key);
                 have_last = true;
-                out.push_back(std::move(entry));
             }
         }
         if (hit_end) break;
@@ -985,9 +990,22 @@ Result<std::vector<Tree::Entry>> Tree::scan_range(std::string_view start,
         // `guard` is still held; the move-assignment then releases
         // the old leaf).
         auto next = inner_.pool.fetch(right, LatchMode::kRead);
-        if (!next) return fail_like<std::vector<Entry>>(next);
+        if (!next) return fail_like<bool>(next);
         guard = std::move(next).value();
     }
+    return Result<bool>::ok(true);
+}
+
+Result<std::vector<Tree::Entry>> Tree::scan_range(std::string_view start,
+                                                  std::string_view end) {
+    std::vector<Entry> out;
+    auto done = scan_range_visit(
+        start, end,
+        [&out](std::string_view key, std::span<const std::byte> value) {
+            out.push_back(Entry{std::string(key), to_bytes(value)});
+            return true;
+        });
+    if (!done) return fail_like<std::vector<Entry>>(done);
     return Result<std::vector<Entry>>::ok(std::move(out));
 }
 

@@ -3,9 +3,11 @@
 // + checks, in the style of the other suites.
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -368,6 +370,94 @@ void sticky_error_on_write_failure() {
     cleanup(base);
 }
 
+// Regression test for the watermark regression caught by the
+// Phase 4 log_concurrency monitor (flushed_lsn observed above
+// written_lsn in roughly 1 of 40 loaded runs). The interleaving:
+// a flush takes the copy branch and writes the buffered bytes
+// itself; an appender then claims the SAME bytes in a spill claim
+// (flush writes are outside the claim discipline) and its write
+// completes only after a second flush has already advanced
+// written_lsn — via its own copy of the range — past the claim's
+// end and raised flushed_lsn to match. The claim completion used
+// to assign written_lsn_ = claim_end unconditionally, moving it
+// backwards below flushed_lsn_. written_lsn_ is now advanced with
+// a max at every site. The exact interleaving needs a flush write
+// to overlap a claim write with the claim landing last, which has
+// no deterministic timing seam, so this test runs the racing
+// pattern for many rounds and asserts the invariant from
+// consistent snapshots throughout; the pre-fix code fails it
+// within a handful of rounds under load.
+void watermark_claim_flush_overlap() {
+    for (int round = 0; round < 100; ++round) {
+        auto scratch = make_disk("overlap");
+        LogManager log(scratch.disk, 0, /*buffer_capacity=*/512);
+        constexpr int kAppenders = 4;
+        constexpr int kRecords = 800;
+        std::atomic<bool> done{false};
+        std::atomic<bool> ok{true};
+        std::thread monitor([&] {
+            while (!done.load()) {
+                const auto wm = log.watermarks();
+                if (!(wm.flushed <= wm.written &&
+                      wm.written <= wm.next)) {
+                    std::fprintf(stderr,
+                                 "overlap round %d: flushed=%llu "
+                                 "written=%llu next=%llu\n",
+                                 round,
+                                 static_cast<unsigned long long>(
+                                     wm.flushed),
+                                 static_cast<unsigned long long>(
+                                     wm.written),
+                                 static_cast<unsigned long long>(
+                                     wm.next));
+                    ok.store(false);
+                    return;
+                }
+                std::this_thread::yield();
+            }
+        });
+        std::vector<std::thread> flushers;
+        for (int i = 0; i < 2; ++i) {
+            flushers.emplace_back([&] {
+                while (!done.load()) {
+                    if (!log.flush_up_to(log.next_lsn())) {
+                        ok.store(false);
+                        return;
+                    }
+                    std::this_thread::yield();
+                }
+            });
+        }
+        std::vector<std::thread> appenders;
+        for (int t = 0; t < kAppenders; ++t) {
+            appenders.emplace_back([&, t] {
+                for (int seq = 0; seq < kRecords; ++seq) {
+                    const std::size_t size =
+                        (t == 0 && seq % 50 == 49) ? 1500 : 64;
+                    std::vector<std::byte> rec(size, std::byte{0x5A});
+                    if (!log.append(rec)) {
+                        ok.store(false);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& th : appenders) th.join();
+        done.store(true);
+        for (auto& th : flushers) th.join();
+        monitor.join();
+        CHECK(ok.load());
+        CHECK(!log.sticky_error().has_value());
+        const Lsn total = log.next_lsn();
+        CHECK(log.flush_up_to(total).has_value());
+        const auto wm = log.watermarks();
+        CHECK(wm.flushed == total && wm.written == total &&
+              wm.next == total);
+        cleanup(scratch.base);
+        if (!ok.load()) break;  // one failing round is enough
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -377,6 +467,7 @@ int main() {
     watermark_invariant_under_spills();
     oversized_direct_write();
     sticky_error_on_write_failure();
+    watermark_claim_flush_overlap();
     if (failures == 0) {
         std::printf("log_test: all checks passed\n");
         return 0;

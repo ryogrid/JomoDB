@@ -36,6 +36,13 @@ Lsn LogManager::flushed_lsn() const {
     return flushed_lsn_;
 }
 
+LogManager::Watermarks LogManager::watermarks() const {
+    std::lock_guard<std::mutex> lock(append_mutex_);
+    return Watermarks{flushed_lsn_, written_lsn_, next_lsn_,
+                      buffer_base_lsn_, write_in_flight_,
+                      in_flight_begin_, in_flight_end_};
+}
+
 void LogManager::drop_flushed_prefix_locked() {
     if (flushed_lsn_ <= buffer_base_lsn_) return;  // nothing to drop
     // If a claim swapped the buffer during a flush's write, the base
@@ -98,7 +105,16 @@ Result<Lsn> LogManager::append(std::span<const std::byte> record) {
                 return Result<Lsn>::error(written.error(),
                                           written.error_code());
             }
-            written_lsn_ = end;
+            // written_lsn_ is monotone: it is only ever advanced,
+            // never assigned. A flush copy-write can already have
+            // carried it past this range's end while the write was
+            // in flight (the flush duplicates buffered bytes), so
+            // an unconditional assignment here could move it
+            // backwards, below flushed_lsn_. (For a direct write
+            // the range's bytes exist only in this write, so the
+            // guard is defensive — it keeps the monotonicity
+            // argument local to every assignment site.)
+            if (written_lsn_ < end) written_lsn_ = end;
             buffer_base_lsn_ = end;  // the empty buffer starts here
             cv_.notify_all();
             return Result<Lsn>::ok(lsn);
@@ -126,8 +142,18 @@ Result<Lsn> LogManager::append(std::span<const std::byte> record) {
         }
         // Ranges are claimed in LSN order and only one is in
         // flight, so the written prefix advances past exactly this
-        // range.
-        written_lsn_ = claim_end;
+        // range — but not necessarily FROM the value it had when
+        // the claim was taken: a flush copy-write is not part of
+        // the claim discipline and can already have written this
+        // range's bytes (copied from the buffer before the claim
+        // swapped it) and advanced written_lsn_ past claim_end
+        // while this write was in flight. The completion therefore
+        // advances written_lsn_ with a max, never an assignment:
+        // written_lsn_ is monotone, which is what makes
+        // flushed_lsn_ <= written_lsn_ hold at every instant (a
+        // late claim completion otherwise regressed it below
+        // flushed_lsn_ — caught by the log_concurrency monitor).
+        if (written_lsn_ < claim_end) written_lsn_ = claim_end;
         cv_.notify_all();
         // Retry the append from the top: the buffer is empty now.
     }
