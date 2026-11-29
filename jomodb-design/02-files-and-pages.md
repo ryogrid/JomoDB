@@ -203,7 +203,9 @@ From this, three numbers define the value size limit:
   `V <= 4026 - K - HK` for the leaf it lands in. The implementation checks
   the simpler sufficient condition below and returns
   `Error::ValueTooLarge` when it fails; it never splits a value across
-  pages (R13).
+  pages (R13). (Passing this limit does not by itself guarantee that a
+  split can place the cell — see the split-point note in
+  `03-b-link-tree.md` section 5.)
 - **Guaranteed capacity: 1,978 bytes.** With `MAX_KEY_SIZE = 1024`, the
   worst legal case is K = 1024 and HK = 1024, giving
   `V <= 4026 - 1024 - 1024 = 1978`. Therefore:

@@ -24,8 +24,12 @@ progress is tracked in [`TODO.md`](TODO.md).
 - Phase 1 (the storage layer) is implemented: page format with
   checksums and compaction, the disk manager, the Clock buffer pool,
   the page allocator and meta page, and `Db::open` / `Db::close`.
-  The B-link tree operations, WAL logging and transactions land in
-  later phases, so the library is not yet usable end-to-end.
+- Phase 2 (the B-link tree) is implemented as the internal,
+  transaction-less layer: descent with move-right and latch
+  coupling, insert with splits and separator posting by re-descent,
+  root installation, delete without merge, and range scans.
+  WAL logging and the transaction API land in Phase 3, so the
+  library is not yet usable end-to-end.
 
 ## Design
 

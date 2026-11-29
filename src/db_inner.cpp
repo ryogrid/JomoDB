@@ -37,7 +37,8 @@ DbInner::DbInner(DiskManager&& disk_manager, std::size_t frame_count,
            // replaces this with the log manager's flush_up_to.
            [](Lsn) { return Result<void>::ok(); }),
       path_(std::move(path)),
-      meta_(meta) {}
+      meta_(meta),
+      root_id_(meta.root_page_id) {}
 
 DbInner::~DbInner() {
     if (!closed_.load()) {
@@ -207,8 +208,28 @@ Result<PageId> DbInner::allocate_page() {
 }
 
 PageId DbInner::root_page_id() const {
-    std::lock_guard<std::mutex> lock(allocator_mutex_);
-    return meta_.root_page_id;
+    std::shared_lock<std::shared_mutex> lock(root_latch_);
+    return root_id_;
+}
+
+Result<bool> DbInner::swap_root_page_id(PageId expected, PageId new_root) {
+    std::unique_lock<std::shared_mutex> lock(root_latch_);
+    if (root_id_ != expected) return Result<bool>::ok(false);
+    {
+        // Persist the new root in the meta page (a direct positioned
+        // write, like the allocator's). Lock order is root latch ->
+        // allocator mutex; no path takes them in the reverse order.
+        std::lock_guard<std::mutex> alloc_lock(allocator_mutex_);
+        meta_.root_page_id = new_root;
+        auto written = write_meta_locked();
+        if (!written) {
+            meta_.root_page_id = expected;  // the swap did not happen
+            return Result<bool>::error(written.error(),
+                                       written.error_code());
+        }
+    }
+    root_id_ = new_root;
+    return Result<bool>::ok(true);
 }
 
 std::uint64_t DbInner::page_count() const {

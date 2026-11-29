@@ -20,7 +20,8 @@ add_library(jomodb
   src/page.cpp
   src/disk_manager.cpp
   src/buffer_pool.cpp
-  src/db_inner.cpp)
+  src/db_inner.cpp
+  src/tree.cpp)
 target_include_directories(jomodb PUBLIC include)
 
 add_executable(jomodb-cli src/cli/main.cpp)
@@ -33,7 +34,7 @@ add_test(NAME smoke COMMAND jomodb-smoke)
 
 # Phase 1 unit tests. They exercise internal components (page layer,
 # disk manager, buffer pool, DbInner), so they also see src/.
-foreach(test_name page disk buffer_pool db)
+foreach(test_name page disk buffer_pool db tree)
   add_executable(jomodb-${test_name}-test tests/${test_name}_test.cpp)
   target_include_directories(jomodb-${test_name}-test PRIVATE src)
   target_link_libraries(jomodb-${test_name}-test PRIVATE jomodb)

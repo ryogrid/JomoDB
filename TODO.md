@@ -27,12 +27,12 @@ commit `a0232846`, the Rust design at commit `0ac1dbcd`).
 
 ## Phase 2 — B-link tree (single-threaded)
 
-- [ ] Descent with move-right; leaf search; insert with in-place overwrite
-- [ ] Latch coupling on descent (child latched before parent released; ancestors shared for readers and writers, exclusive latch only on the target leaf via re-fetch); root latch for root-ID read/swap (D15)
-- [ ] Splits (leaf and internal); separator posting by re-descent; root installation with root re-check
-- [ ] Delete (no merge); range scan by right-link walk
-- [ ] Tree invariant checker (test-only)
-- [ ] Model-based random tests vs an in-memory sorted map (invariant checker run after each batch), incl. tiny buffer pool and boundary key/value sizes
+- [x] Descent with move-right; leaf search; insert with in-place overwrite
+- [x] Latch coupling on descent (child latched before parent released; ancestors shared for readers and writers, exclusive latch only on the target leaf via re-fetch); root latch for root-ID read/swap (D15)
+- [x] Splits (leaf and internal); separator posting by re-descent; root installation with root re-check
+- [x] Delete (no merge); range scan by right-link walk
+- [x] Tree invariant checker (test-only)
+- [x] Model-based random tests vs an in-memory sorted map (invariant checker run after each batch), incl. tiny buffer pool and boundary key/value sizes
 
 ## Phase 3 — WAL and transactions (single-threaded)
 

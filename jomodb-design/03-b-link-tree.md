@@ -207,6 +207,21 @@ reference's `Insert` / `insertIntoNode`:
      normal re-descent. This is exactly the reference implementation's
      root re-check under `t.mutex`.
 
+Split-point note: the split point is the count-nearest position at
+which both halves fit their byte budgets *including the high keys
+they will carry* — the count midpoint is not always such a position,
+because a half whose cells are small can still overflow once a long
+high key is charged to it. If no two-way position fits — possible
+only for values admitted under the per-operation limit of
+`02-files-and-pages.md` section 5, whose cells can be too large to
+separate once successor keys become high keys — the merged sequence
+is partitioned into a chain of three or more pages instead, one
+separator posted per new page (the same applies to internal nodes).
+If no partition fits either, the operation reports
+`Error::ValueTooLarge` even though the value satisfied the
+per-operation limit: that limit is sufficient for acceptance into a
+leaf, but it is not a guarantee that a split can place the cell.
+
 Delete-time note: there is no corresponding merge or redistribution
 procedure (section 7).
 

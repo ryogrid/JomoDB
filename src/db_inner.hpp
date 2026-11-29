@@ -2,12 +2,14 @@
 
 // DbInner: the shared internal state behind the Db handle (decision
 // D12). Holds the disk manager, the buffer pool, and the cached meta
-// page fields; the page allocator lives here (02 section 6). The
-// log manager, lock manager and root latch join in later phases.
+// page fields; the page allocator lives here (02 section 6), and the
+// root latch guards the in-memory root PageId (01 section 4). The
+// log manager and lock manager join in later phases.
 
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 
 #include "buffer_pool.hpp"
@@ -46,7 +48,19 @@ struct DbInner {
     // caller formats the page itself via BufferPool::new_page.
     Result<PageId> allocate_page();
 
+    // Root pointer (01 section 4): the in-memory copy is
+    // authoritative while the DB is open and is guarded by the root
+    // latch (a std::shared_mutex held only to copy or swap the ID —
+    // it never guards page bytes). root_page_id() copies the ID out
+    // under a shared lock.
     PageId root_page_id() const;
+    // Root installation (03 section 5): under the root latch's
+    // exclusive lock, if the current root is still `expected`, swap
+    // it to `new_root` and rewrite the meta page; returns ok(true)
+    // if the swap happened, ok(false) if the root had already
+    // changed (the caller then posts its separator by re-descent
+    // instead, and the prepared root page becomes unreachable).
+    Result<bool> swap_root_page_id(PageId expected, PageId new_root);
     std::uint64_t page_count() const;
 
     DiskManager disk;
@@ -59,6 +73,8 @@ struct DbInner {
 
     std::string path_;
     MetaPage meta_;
+    PageId root_id_;
+    mutable std::shared_mutex root_latch_;
     mutable std::mutex allocator_mutex_;
     std::mutex close_mutex_;
     std::atomic<bool> closed_{false};
