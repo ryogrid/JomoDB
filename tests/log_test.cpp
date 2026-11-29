@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include "crc32c.hpp"
@@ -340,14 +342,22 @@ void oversized_direct_write() {
     cleanup(scratch.base);
 }
 
-// A write failure (the WAL file is /dev/full, which refuses every
-// write with ENOSPC) sets the sticky error: the failing call and
-// every later append/flush fail fast with Error::Io.
+// A write failure sets the sticky error: the failing call and
+// every later append/flush fail fast with Error::Io. The failure
+// is injected with /dev/full on Linux (refuses every write with
+// ENOSPC); macOS has no /dev/full, so there the WAL is a real
+// file and the failure is injected with RLIMIT_FSIZE capped at
+// the file's current size (the tx/shutdown test technique), and
+// the write fails with EFBIG.
 void sticky_error_on_write_failure() {
     const std::string base = scratch_path("full");
     cleanup(base);
     auto db = File::open(base, O_RDWR | O_CREAT);
+#if defined(__APPLE__)
+    auto wal = File::open(base + ".wal", O_RDWR | O_CREAT);
+#else
     auto wal = File::open("/dev/full", O_RDWR);
+#endif
     CHECK(db.has_value() && wal.has_value());
     if (!db || !wal) return;
     DiskManager disk(std::move(db).value(), std::move(wal).value(), 0);
@@ -357,10 +367,23 @@ void sticky_error_on_write_failure() {
     // Buffered appends succeed: no write has happened yet.
     CHECK(log.append(record).has_value());
     // The flush must write -> fails -> sticky.
+#if defined(__APPLE__)
+    struct rlimit saved {};
+    CHECK(::getrlimit(RLIMIT_FSIZE, &saved) == 0);
+    const auto old_handler = std::signal(SIGXFSZ, SIG_IGN);
+    struct rlimit capped = saved;
+    capped.rlim_cur = 0;  // the WAL file is empty: any write fails
+    CHECK(::setrlimit(RLIMIT_FSIZE, &capped) == 0);
     auto flushed = log.flush_up_to(log.next_lsn());
+    CHECK(::setrlimit(RLIMIT_FSIZE, &saved) == 0);
+    std::signal(SIGXFSZ, old_handler);
+    const std::error_code expected_code(EFBIG, std::generic_category());
+#else
+    auto flushed = log.flush_up_to(log.next_lsn());
+    const std::error_code expected_code(ENOSPC, std::generic_category());
+#endif
     CHECK(!flushed && flushed.error().error == Error::Io);
-    CHECK(flushed.error().os_error ==
-          std::error_code(ENOSPC, std::generic_category()));
+    CHECK(flushed.error().os_error == expected_code);
     // From now on everything fails fast with the same error.
     auto appended = log.append(record);
     CHECK(!appended && appended.error().error == Error::Io);
