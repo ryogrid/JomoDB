@@ -82,7 +82,7 @@ changed.
 
 - [x] Durability barrier port: Darwin has no `::fdatasync` and its `::fsync` does not flush the drive's volatile write cache, so `File::sync` / `File::sync_data` route through `sync_fd` in `src/file.cpp` — `fcntl(F_FULLFSYNC)` on macOS with an `::fsync` fallback for filesystems without support (EINVAL / ENOTSUP); Linux unchanged. The Phase 0 smoke test's direct `::fdatasync` check is platform-shaped the same way. The rest of the POSIX surface was already portable, CRC-32C is table-based software (no ISA intrinsics), and the on-disk formats are fixed-width little-endian, so no other code change was needed
 - [x] Docs: decision D16 recorded; R3, the out-of-scope list, 02 section 1 and the README Requirements now name both platforms
-- [ ] macOS verification: full build + ctest on the M1 MacBook Air (owner's machine; the Linux side stays green — fresh build 0 warnings, ctest 20/20). First M1 run (2026-11-29): the build passes with the barrier fix; ctest failed only in `log` — `tests/log_test.cpp`'s sticky-error test injected its write failure via `/dev/full`, which macOS does not have. The test now injects via RLIMIT_FSIZE on Darwin (expecting EFBIG), `/dev/full` unchanged on Linux; re-verification pending
+- [x] macOS verification: full build + ctest on the M1 MacBook Air (owner's machine; the Linux side stays green — fresh build 0 warnings, ctest 20/20). First M1 run (2026-11-29): the build passes with the barrier fix; ctest failed only in `log` — `tests/log_test.cpp`'s sticky-error test injected its write failure via `/dev/full`, which macOS does not have. The test now injects via RLIMIT_FSIZE on Darwin (expecting EFBIG), `/dev/full` unchanged on Linux; second M1 run (2026-11-29): all 20 tests pass
 
 ## Housekeeping
 
