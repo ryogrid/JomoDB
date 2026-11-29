@@ -6,7 +6,7 @@ for x86-64 Linux and AArch64 macOS.
 JomoDB stores key/value pairs in a single namespace on top of a
 concurrent B-link tree whose nodes are 4 KiB pages, managed by a
 Clock-eviction buffer pool. All access happens inside transactions
-(strict two-phase locking with no-wait conflict resolution), and a
+(SS2PL No-Wait: Strong Strict 2Phase Locking with No-Wait conflict resolution), and a
 write-ahead log provides crash recovery. The database consists of
 exactly two files: the database file and its append-only WAL file
 (`<dbfile>.wal`, never truncated).
