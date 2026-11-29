@@ -21,7 +21,11 @@ progress is tracked in [`TODO.md`](TODO.md).
   in Mojo and in Rust were retired before implementation (the Mojo
   standard library lacks threading primitives; both attempts remain
   in the git history).
-- The library itself is not implemented yet.
+- Phase 1 (the storage layer) is implemented: page format with
+  checksums and compaction, the disk manager, the Clock buffer pool,
+  the page allocator and meta page, and `Db::open` / `Db::close`.
+  The B-link tree operations, WAL logging and transactions land in
+  later phases, so the library is not yet usable end-to-end.
 
 ## Design
 

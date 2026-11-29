@@ -14,7 +14,13 @@ endif()
 
 add_compile_options(-Wall -Wextra)
 
-add_library(jomodb src/jomodb.cpp)
+add_library(jomodb
+  src/jomodb.cpp
+  src/file.cpp
+  src/page.cpp
+  src/disk_manager.cpp
+  src/buffer_pool.cpp
+  src/db_inner.cpp)
 target_include_directories(jomodb PUBLIC include)
 
 add_executable(jomodb-cli src/cli/main.cpp)
@@ -24,3 +30,12 @@ enable_testing()
 add_executable(jomodb-smoke tests/smoke.cpp)
 target_link_libraries(jomodb-smoke PRIVATE jomodb)
 add_test(NAME smoke COMMAND jomodb-smoke)
+
+# Phase 1 unit tests. They exercise internal components (page layer,
+# disk manager, buffer pool, DbInner), so they also see src/.
+foreach(test_name page disk buffer_pool db)
+  add_executable(jomodb-${test_name}-test tests/${test_name}_test.cpp)
+  target_include_directories(jomodb-${test_name}-test PRIVATE src)
+  target_link_libraries(jomodb-${test_name}-test PRIVATE jomodb)
+  add_test(NAME ${test_name} COMMAND jomodb-${test_name}-test)
+endforeach()

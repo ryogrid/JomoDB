@@ -18,12 +18,12 @@ commit `a0232846`, the Rust design at commit `0ac1dbcd`).
 
 ## Phase 1 — Storage skeleton (single-threaded)
 
-- [ ] Constants and page layout encode/decode, incl. checksum and page compaction
-- [ ] Disk manager: DB file page read/write; WAL raw append + flush primitives
-- [ ] Buffer pool: page table, pin/unpin, fetch/new_page, Clock victim selection, dirty write-back (no-op WAL flush hook for now)
-- [ ] Page allocator and meta page
-- [ ] `Db::open` create path and plain open path (no recovery yet)
-- [ ] Unit tests: page round-trips, Clock order under scripted access, create/close/reopen identity, checksum catches a flipped byte
+- [x] Constants and page layout encode/decode, incl. checksum and page compaction
+- [x] Disk manager: DB file page read/write; WAL raw append + flush primitives
+- [x] Buffer pool: page table, pin/unpin, fetch/new_page, Clock victim selection, dirty write-back (no-op WAL flush hook for now)
+- [x] Page allocator and meta page
+- [x] `Db::open` create path and plain open path (no recovery yet)
+- [x] Unit tests: page round-trips, Clock order under scripted access, create/close/reopen identity, checksum catches a flipped byte
 
 ## Phase 2 — B-link tree (single-threaded)
 
