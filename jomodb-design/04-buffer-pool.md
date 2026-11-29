@@ -62,7 +62,13 @@ Clock hand and the `FrameMeta` vector by the buffer pool mutex
 hand movement, ref-bit updates) — never across disk I/O and never while
 acquiring a page latch (the latch is acquired after `pool_mutex` is
 released; the pin taken under `pool_mutex` guarantees the frame cannot
-be evicted or reused in between).
+be evicted or reused in between). Every operation performed under
+`pool_mutex` is an O(1) metadata update — a hash lookup or a handful of
+field writes; the single exception is the Clock sweep of section 4,
+which is in-memory only and bounded by the frame count. Keeping this
+mutex O(1), I/O-free, and latch-free is a throughput requirement
+(decision D15): it is the one lock every fetch takes, so its critical
+sections stay minimal by design.
 
 ## 3. Fetch protocol and the page guard
 

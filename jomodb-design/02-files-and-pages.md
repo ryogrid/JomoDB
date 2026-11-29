@@ -242,6 +242,10 @@ result with `Error::NotFound`.
   normal write-back path; the meta write itself is a direct positioned
   write by the disk manager (it is not cached in the buffer pool — the
   meta page is read once at open and kept in memory).
+- Allocation is off the hot path: it happens only when a split (or the
+  initial creation) needs a new page — never during a search, an in-place
+  update, or a delete — so this single brief mutex is acceptable as-is
+  and needs no striping or lock-free scheme (decision D15).
 - A crash between the meta write and the first write of the new page
   leaves a zero page in the file. Zero pages are unreachable (nothing
   references them yet — a split publishes a new page by linking it from an

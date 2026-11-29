@@ -79,6 +79,16 @@ Tasks:
   split (leaf and internal), separator posting by re-descent, root
   installation with the root re-check, delete (no merge), range scan by
   right-link walk — all per `03-b-link-tree.md`.
+- Latch coupling on descent, per `03-b-link-tree.md` sections 3 and 6
+  and decision D15: the child's latch is acquired before the parent's
+  is released; ancestors are latched shared by readers and writers
+  alike, and the exclusive latch is taken only on the target leaf (by
+  re-fetch after the shared descent, with the high-key re-check). The
+  root page ID is read and swapped only under the root latch
+  (`01-architecture.md` section 4), and separator posting re-latches
+  its target internal node exclusively, briefly, by re-descent. Phase 2
+  is single-threaded, but the protocol shape is implemented here so
+  Phase 4 only has to verify it under concurrency, not retrofit it.
 - Tree invariant checker (test-only code): walks the whole tree from
   the root verifying I1–I4, I6 (sorted cells, high-key ranges,
   right-link chains cover each level exactly, uniform leaf depth).
@@ -101,8 +111,14 @@ facade.
 Tasks:
 - WAL record encode/decode, append buffer, LSN assignment,
   `flush_up_to`, commit flush; wire the buffer pool's write-back to the
-  WAL rule (replace the Phase 1 no-op hook).
-- Lock manager (key locks, grant rule, release-all) and `Tx` objects
+  WAL rule (replace the Phase 1 no-op hook). Append and flush follow
+  the split-mutex mechanics of `05-wal-and-recovery.md` section 4:
+  encoding outside the locks, offset reservation and copy-in under the
+  brief append mutex, write+sync outside it behind the durable
+  watermark — never a sync per append.
+- Lock manager (striped key lock table — `LOCK_STRIPES` stripes with
+  one mutex each, per `06-transactions-and-locking.md` section 2.2 —
+  grant rule, release-all) and `Tx` objects
   with write sets; `put/get/delete_/scan_range/commit/rollback` per
   `06`/`07`, including forced-abort plumbing (a lock conflict in a
   single-threaded test is triggered by interleaving two `Tx` objects
@@ -132,9 +148,15 @@ Size estimate: ~1,300 lines + tests.
 Tasks:
 - Audit every shared structure against the concurrency model in
   `01-architecture.md` section 3: page table/Clock under `pool_mutex`,
-  lock table under its mutex, log appends serialized, allocator and
+  lock table stripes under their per-stripe mutexes, log appends under
+  the append/flush mutex split, allocator and
   root latch. Confirm no internal mutex is held across I/O or across a
-  latch/lock acquisition, and confirm the handle properties the design
+  latch/lock acquisition — the one exception being the log manager's
+  flush mutex, which is held across a flush's write+sync by design
+  (serializing flushers is its purpose); the append mutex, by
+  contrast, is never held across I/O and appends never take the flush
+  mutex (`05-wal-and-recovery.md` section 4). Confirm the handle
+  properties the design
   promises hold — the ones C++ *can* check mechanically are checked by
   `static_assert`s on type traits (`Tx` is move-only:
   `!std::is_copy_constructible_v<Tx>`; `Db` is a copyable handle;
@@ -165,10 +187,22 @@ Tasks:
 - Buffer pool under concurrency: fetch storms on a working set larger
   than the pool; assert no lost pins, no eviction of pinned pages, and
   eventual completion.
+- Throughput benchmark (decision D15): a multithreaded benchmark
+  harness (`std::thread`) running two workloads — a **disjoint-key**
+  workload, where each thread transacts on its own key range, and a
+  **shared-key** workload, where all threads transact over one common
+  key range — reporting committed ops/sec at 1, 2, 4, and 8 threads
+  for each. The benchmark runs on the plain build (not TSan).
 
 **Acceptance:** stress suite passes 100 consecutive runs; invariant
 checker clean after each run; and the stress suite runs clean under
-ThreadSanitizer (`-fsanitize=thread`).
+ThreadSanitizer (`-fsanitize=thread`). In the throughput benchmark,
+the disjoint-key workload's ops/sec scales near-linearly with thread
+count up to the machine's core count; a plateau is acceptable only if
+the benchmark report attributes it to the WAL commit sync or to
+memory bandwidth — lock-manager, latch, or pool-mutex contention
+showing up as the limiter is a failure of the D15 requirement, not a
+passing result.
 
 Size estimate: ~300 lines of fixes + tests.
 
@@ -215,7 +249,7 @@ Size estimate: ~250 lines.
 | B-link tree | model-based random testing vs a sorted map + invariant checker |
 | Transactions | deterministic interleavings of 2–3 Tx objects on one thread |
 | Recovery | kill -9 child-process harness vs committed-prefix model, many seeds |
-| Concurrency | multithreaded stress with retry + serializability check via version counters; ThreadSanitizer run of the stress suite; ASan/UBSan pass over the whole suite (Phase 6) |
+| Concurrency | multithreaded stress with retry + serializability check via version counters; ThreadSanitizer run of the stress suite; throughput scaling benchmark (disjoint-key vs shared-key, 1/2/4/8 threads); ASan/UBSan pass over the whole suite (Phase 6) |
 
 ## Risks
 

@@ -65,9 +65,11 @@ only; no component reaches around a layer.
   buffer pool, under the latch protocol of `03-b-link-tree.md`. Knows
   nothing about transactions except the LSN it must stamp on modified pages
   and the callbacks it uses to log changes before making them.
-- **Lock manager**: a hash table from key to lock state (holders and modes).
-  Grants shared/exclusive key locks under SS2PL-NoWait. See
-  `06-transactions-and-locking.md`.
+- **Lock manager**: a striped hash table from key to lock state (holders
+  and modes) — one lock per key (entry), with the table split into
+  independently locked stripes so disjoint keys do not contend on
+  lock-manager internals. Grants shared/exclusive key locks under
+  SS2PL-NoWait. See `06-transactions-and-locking.md`.
 - **Transaction manager**: owns `Tx` objects: their state
   (active / committed / aborted), their write sets (for undo), their lock
   lists (for release), and their prev-LSN chains (for WAL linkage).
@@ -85,7 +87,7 @@ only; no component reaches around a layer.
 | Cached pages, pins, dirty flags | buffer pool | page bytes behind one `std::shared_mutex` per frame; bookkeeping under the pool mutex |
 | Root page ID, page count, format version | meta page (page 0) | cached in `DbInner` after open; root ID updates are serialized by the tree latch (section 4) |
 | Next PageID to allocate | `DbInner` (guarded by a mutex) | allocation extends the DB file; the meta page is rewritten on allocation |
-| Lock table | lock manager | guarded by the lock manager mutex |
+| Lock table | lock manager | striped; each stripe guarded by its own mutex (`06-transactions-and-locking.md` section 2.2) |
 | Tx state, write set, held locks | the `Tx` object | a `Tx` is used by one thread at a time (documented contract, `07-public-api.md` section 4); `Tx` is move-only, so a transaction handle cannot be copied |
 | Next transaction ID | `DbInner` (`std::atomic<std::uint64_t>`) | monotonically increasing |
 
@@ -107,13 +109,33 @@ Keeping them separate is the central design rule of JomoDB.
    deadlock. See `06-transactions-and-locking.md`.
 3. **Internal mutexes** (`std::mutex`, held for single
    data-structure updates): guard the page table / Clock hand, the lock
-   table, the log append buffer, the page allocator, and (as a
+   table's stripes, the log append buffer, the page allocator, and (as a
    `std::shared_mutex`) the root pointer. These are held only for the
    duration of one in-memory structure update, never across I/O — with
-   one documented exception: the log manager holds its mutex across the
-   WAL write+sync of a flush, because appends must not interleave (see
+   one deliberate exception: the log manager's flush mutex, whose whole
+   purpose is to serialize flushers across their write+sync. The log
+   manager is the sharpest case and is split accordingly: its append
+   mutex covers only offset reservation and the copy into the append
+   buffer and is never held across I/O, and appends never take the
+   flush mutex, so a sync can never block an append; a flush's
+   write+sync runs outside the append mutex, serialized among flushers
+   by the flush mutex behind a durable watermark (see
    `05-wal-and-recovery.md` section 4). The buffer pool's page-loading
    wait uses a `std::condition_variable` paired with the pool mutex.
+
+**Throughput stance (decision D15).** The three mechanisms are kept
+off each other's paths so that concurrent transactions on disjoint
+keys scale with the number of cores: locks are per entry and the lock
+table is striped (`06-transactions-and-locking.md` section 2.2);
+latches are per page, and descent couples them briefly in tree order
+(`03-b-link-tree.md` sections 3 and 6); the pool mutex covers O(1)
+metadata only (`04-buffer-pool.md` section 2); WAL appends reserve
+and copy in under a brief mutex and syncs are batched at commit
+(`05-wal-and-recovery.md` section 4); the page allocator's mutex is
+taken only by splits and growth, off the hot path
+(`02-files-and-pages.md` section 6). Phase 4 of the implementation
+plan measures this with a scaling benchmark rather than asserting it
+(`09-implementation-plan.md`).
 
 Global lock-ordering rule: a thread may acquire resources in the order
 *internal mutex -> key lock -> page latch* is **not** the rule; the actual

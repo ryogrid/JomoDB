@@ -4,11 +4,11 @@ Points the requirements do not fix. Each entry gives the options, the
 trade-off, and the recommended default that the design documents have
 already assumed. Changing a decision means editing the listed sections.
 
-Four entries (D1, D2, D7, D14) are recorded as **resolved**: the
+Five entries (D1, D2, D7, D14, D15) are recorded as **resolved**: the
 question is closed by the standard library, by a stated platform
-route, by the owner's standard-library-only constraint, or by the
-language itself. They are kept here, with the reason, rather than
-silently dropped.
+route, by the owner's standard-library-only constraint, by the
+language itself, or by an owner directive. They are kept here, with
+the reason, rather than silently dropped.
 
 ## D1. Thread and synchronization primitives — RESOLVED (by C++ std)
 
@@ -179,9 +179,10 @@ Affects: `05-wal-and-recovery.md` section 7.
 **Question.** Should concurrent committers be explicitly batched into
 one fsync?
 
-**Options.** (a) No explicit batching (current design): committers
-serialize on the log mutex, and a flush often carries several
-transactions' records along incidentally. (b) A short batching window
+**Options.** (a) No explicit batching (current design): flushers
+serialize on the log manager's flush mutex behind the durable
+watermark, and a flush often carries several transactions' records
+along incidentally. (b) A short batching window
 or a dedicated flusher thread (which would also break the
 no-library-spawned-threads rule of `01-architecture.md` section 3).
 
@@ -320,3 +321,51 @@ legal C++. The REPL command remains `del`, as before.
 Affects: `00-overview-and-requirements.md` section 2.5,
 `07-public-api.md` section 2, `08-client-repl.md` section 3. No
 further action.
+
+## D15. Concurrency granularity for throughput — RESOLVED (owner directive, 2026-11-29)
+
+**Question.** Are the granularity choices of the concurrency design —
+lock granularity, the lock manager's internal structure, latch scope
+and descent protocol, WAL append serialization — fixed requirements,
+or implementation freedom?
+
+**Resolution.** Fixed by owner directive (2026-11-29): JomoDB's
+internals are to be designed and implemented with entry-level locks
+and fine-grained latches so that concurrent transactions achieve
+throughput. The design therefore specifies, and the implementation
+must preserve:
+
+- Locks are logical and entry-level: one lock per key, with no
+  page-level or table-level lock modes in the lock manager
+  (`06-transactions-and-locking.md` section 2.1).
+- The lock table is striped — `LOCK_STRIPES` stripes (default 64, a
+  tunable compile-time constant), each guarded by its own mutex — so
+  transactions locking disjoint keys do not contend on lock-manager
+  internals (`06-transactions-and-locking.md` section 2.2).
+- Latches are per page only; there is no tree-wide latch. Descent
+  uses latch coupling: shared latches on ancestors for readers and
+  writers alike, an exclusive latch only on the target leaf, and
+  exclusive ancestor latches only briefly during separator posting
+  and root installation. The root page ID is guarded by a dedicated
+  latch held only to read or swap the ID (`03-b-link-tree.md`
+  sections 3, 5, 6; `01-architecture.md` section 4).
+- The buffer pool mutex covers O(1) metadata only — never disk I/O,
+  never latch acquisition; the Clock sweep is the single
+  frame-count-bounded exception to the O(1) summary
+  (`04-buffer-pool.md` section 2).
+- WAL appends reserve their offset and copy in under a brief append
+  mutex; syncs happen at commit, under the WAL rule, and at close —
+  batched incidentally across concurrent committers, never per append
+  (`05-wal-and-recovery.md` section 4; see also D9).
+- The page allocator's single brief mutex is accepted as-is:
+  allocation is off the hot path (`02-files-and-pages.md` section 6).
+- The claim is measured, not asserted: Phase 4 of the implementation
+  plan includes a throughput benchmark whose disjoint-key workload
+  must scale near-linearly with thread count up to the core count
+  (`09-implementation-plan.md`, Phase 4).
+
+Affects: `01-architecture.md` sections 1–3, `02-files-and-pages.md`
+section 6, `03-b-link-tree.md` sections 1, 3, 5, 6, 8,
+`04-buffer-pool.md` section 2, `05-wal-and-recovery.md` section 4,
+`06-transactions-and-locking.md` sections 2 and 5,
+`09-implementation-plan.md` Phases 2–4. No further action.

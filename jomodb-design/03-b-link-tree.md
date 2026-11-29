@@ -17,7 +17,7 @@ specifies invariants and each operation.
 | `rightLink *Node` | `rightLink` PageID in the page header |
 | `highKey []byte` (nil = none) | high key bytes after the header; length 0 = none |
 | per-node `sync.RWMutex` | per-frame page latch in the buffer pool: a `std::shared_mutex` over the frame's page image, held through an RAII `PageGuard` |
-| tree `sync.RWMutex` on the root | a `std::shared_mutex` in `DbInner` guarding the root PageID (the root latch) |
+| tree `sync.RWMutex` on the root | a `std::shared_mutex` in `DbInner` guarding the root PageID (the root latch), held only to copy or swap the ID — it never guards page bytes |
 | node capacity = `order` entries | capacity = what fits in 4 KiB (variable, key-size dependent) |
 | keys/values are `[]byte` | keys are UTF-8 strings (compared bytewise), values are byte strings fitting one page |
 | insert splits on overflow, delete never merges | identical policy |
@@ -65,43 +65,73 @@ follows the reference's `searchNode` loop, with pages fetched and latched
 through the buffer pool:
 
 ```cpp
-Result<PageGuard> locate_leaf(std::span<const std::byte> key, LatchMode mode) {
+Result<PageGuard> locate_leaf(std::span<const std::byte> key, LatchMode leaf_mode) {
     PageId page_id = read_root_page_id();   // root latch shared lock, copied, released
+    PageGuard parent;                        // empty; coupling keeps one page back
+    LatchMode mode = LatchMode::Read;        // ancestors are always latched shared
     for (;;) {
         Result<PageGuard> fetched = buffer_pool.fetch(page_id, mode);  // pin + latch
         if (!fetched) return fetched;       // propagate the error (BufferFull, ...)
         PageGuard page = std::move(fetched).value();
+        parent = PageGuard{};               // child is latched: release the page we came from
         if (auto high = page.high_key(); high && key >= *high) {
             page_id = page.right_link();    // move right (B-link step)
-            continue;                       // guard destroyed: unlatch + unpin
+            parent = std::move(page);       // sibling latched before this page is released
+            continue;
         }
         if (page.is_leaf()) {
-            return Result<PageGuard>::ok(std::move(page));
+            if (mode == leaf_mode) {
+                return Result<PageGuard>::ok(std::move(page));
+            }
+            // A writer needs the leaf exclusively: release the shared
+            // latch and re-fetch the same page in write mode, then loop
+            // to re-check the high key — a split may have moved the
+            // key's range right while the page was unlatched.
+            mode = leaf_mode;
+            continue;                       // guard destroyed: unlatch + unpin
         }
         page_id = child_page_id(page, key);  // binary search: first separator > key
-    }                                        // guard destroyed each iteration
+        parent = std::move(page);
+    }
 }
 ```
 
 Notes:
 
-- Only one page is latched at a time during descent (no latch coupling).
-  This is safe in a B-link tree precisely because of the move-right step:
-  if a concurrent split moved the target range to a sibling, the high key
-  check detects it after latching the sibling candidate. This matches the
-  reference implementation, which also latches one node at a time.
+- Descent uses **latch coupling** (crabbing): the child page's latch is
+  acquired before the parent page's latch is released, so at most two
+  pages are latched during descent — a page and the page it led to. A
+  move-right step couples the same way: the right sibling is latched
+  while the current page is still held, then the current page is
+  released (left-to-right order, section 6).
+- Readers couple **shared** latches all the way down. Writers do too:
+  ancestors are latched shared for every operation, and the exclusive
+  latch is taken **only on the target leaf**. Because a
+  `std::shared_mutex` latch cannot be upgraded in place, the writer
+  first reaches the leaf under a shared latch, releases it, and
+  re-fetches the same page in write mode, re-running the high-key
+  check; if a split moved the key's range in between, the loop simply
+  moves right under the write latch. No ancestor is ever write-latched
+  during descent. The only exclusive ancestor latches in the design
+  are the brief ones taken by separator posting (section 5, step 4)
+  and root installation — both by re-descent, after the half-split is
+  already visible through the right link.
+- Coupling does not replace the move-right step, and the B-link safety
+  argument is unchanged: if a concurrent split moved the target range
+  to a sibling, the high-key check after latching detects it. (The
+  reference implementation latches one node at a time; coupling is a
+  deliberate strengthening here, decision D15 — it bounds the window
+  in which a descent can be redirected and keeps the latch order
+  identical to the descent order.)
 - `childPageID` binary-searches the separator cells for the first
   separator strictly greater than `key` and returns that separator's left
   child (slot 0 pseudo-cell for "before the first separator").
-- Internal pages are latched in read mode for pure searches and in write
-  mode during insert/delete descent only if the implementation chooses
-  the conservative variant; the specified protocol latches internal pages
-  in read mode during descent for all operations, because splits are
-  handled bottom-up after the leaf operation (section 5), as in the
-  reference — but where the reference's recursive `insertIntoNode`
-  posts the separator into the parent while unwinding, this design
-  posts it by re-descent from the root (section 5, step 4), so no
-  parent latch is held or re-acquired on the way up.
+- Splits are handled bottom-up after the leaf operation (section 5),
+  as in the reference — but where the reference's recursive
+  `insertIntoNode` posts the separator into the parent while
+  unwinding, this design posts it by re-descent from the root
+  (section 5, step 4), so no parent latch is held or re-acquired on
+  the way up.
 
 ## 4. Search (for Tx::get)
 
@@ -136,8 +166,8 @@ reference's `Insert` / `insertIntoNode`:
 3. **Split.** With the leaf still write-latched:
    - Allocate a new page `S` from the page allocator; fetch it into the
      buffer pool and write-latch it (two pages latched: leaf + sibling —
-     the only two-latch case besides root installation, always in
-     left-to-right order).
+     one of the two-latch cases of section 6, alongside descent
+     coupling and move-right, always in left-to-right order).
    - Form the merged sorted sequence of the leaf's cells plus the new
      cell; split it at the midpoint by count (as in the reference:
      `mid = len / 2`).
@@ -154,6 +184,12 @@ reference's `Insert` / `insertIntoNode`:
    internal node whose range contains `splitKey` at the split level + 1,
    using the standard descent with the move-right rule), write-latch it,
    insert the separator cell `(splitKey -> newPageID)` in sorted position.
+   The posting descent couples shared latches on the ancestors exactly
+   like a search (section 3); the exclusive latch is taken only on this
+   target internal node and held only for the separator insert (and, if
+   the node itself splits, for that split) — this brief re-latching is
+   the only time an ancestor is ever held exclusively outside root
+   installation.
    - If it fits: stamp, dirty, unlatch, done.
    - If not: split the internal node the same way (the separator at the
      midpoint moves up and is *not* copied into either half — as in the
@@ -178,26 +214,44 @@ procedure (section 7).
 
 - Latches are per frame, read/write (`std::shared_mutex`), and are
   acquired only through the buffer pool's fetch operation
-  (`04-buffer-pool.md`). A latch is held by an RAII guard object: every
+  (`04-buffer-pool.md`). There is no tree-wide latch: the only
+  tree-level synchronization is the root latch
+  (`01-architecture.md` section 4), which guards the root PageID value
+  only — never page bytes — and is held only long enough to copy or
+  swap the ID. A latch is held by an RAII guard object: every
   "unlatch" in the procedures above is a guard destruction, which also
   happens automatically on early error returns, so the release points
   of this protocol cannot be skipped by an early exit.
-- At most two pages are latched simultaneously: a node and its new
-  sibling during a split, and (briefly, in sequence, not nested) a node
-  and the root-installation path. When two are held, they are always a
-  left node and its right sibling, latched in that order.
-- No latch is ever held while acquiring a key lock, waiting for I/O on
-  another page, or calling into the log manager's flush. (Appending a WAL
-  record does not flush; the buffer copy under the log mutex is allowed
-  while holding a page latch — it is a short in-memory operation. The
-  WAL-rule flush happens at page write-back time, when no latch on that
-  page is held by the flushing thread in a conflicting mode; see
-  `04-buffer-pool.md` section 5.)
+- **Latch ordering rule:** top-down, then left-to-right. A page's latch
+  is acquired only while holding at most its parent's latch (descent)
+  or its left neighbour's latch (move-right, split) — never the
+  reverse. At most two pages are latched simultaneously: a parent and
+  its child during coupled descent, a node and its right sibling
+  during a move-right step or a split, and (briefly, in sequence, not
+  nested) the root-installation path.
+- No latch is ever held while **waiting** for anything that can block.
+  Key locks never wait (no-wait), so a lock request may be issued
+  while holding the current leaf's read latch during a scan
+  (`06-transactions-and-locking.md` section 5), but no latch is held
+  across I/O on another page, and a tree operation never calls the
+  log manager's `flush_up_to` directly while holding latches —
+  flushing is the buffer pool's and commit's business. (Appending a
+  WAL record does not flush; reserving the offset and copying the
+  record under the log append mutex is allowed while holding a page
+  latch — it is a short in-memory operation. The WAL-rule flush
+  happens inside the buffer pool's own write-back path, which the
+  pool runs on its own terms — the fetching thread may hold latches
+  for other pages, but never a latch on the page being written back
+  in a conflicting mode; see `04-buffer-pool.md` section 5. That
+  internal path is not a tree-layer call and is not what this bullet
+  restricts.) On a lock conflict, held latches are
+  released before the transaction's key locks — the abort release
+  order is specified in `06-transactions-and-locking.md` section 5.
 - Latch acquisition is blocking (a latch waits for the current holder).
-  Latch waits cannot deadlock: the wait graph follows the tree order
-  (parent released before child is latched on descent; left before right
-  for siblings) and is therefore acyclic. This is the standard B-link
-  argument and matches the reference's use of blocking `sync.RWMutex`.
+  Latch waits cannot deadlock: the wait graph follows the ordering
+  rule above (top-down, left before right) and is therefore acyclic.
+  This is the standard B-link argument and matches the reference's use
+  of blocking `sync.RWMutex`.
 
 ## 7. Delete (for Tx::delete_)
 
@@ -225,17 +279,23 @@ decision D6 in `10-open-decisions.md` for the end-bound convention).
    the current leaf's high key exists and `highKey < end` (or `end` is
    open) — move to `rightLink` and repeat from step 2. Stop at the
    rightmost leaf or as soon as a key `>= end` is seen.
-4. Release the latch between leaves (latch one leaf at a time, as in the
-   reference's `RangeScan`).
+4. Move between leaves by latch coupling (the next leaf is latched
+   before the current one is released, left-to-right as in section 6);
+   no latch is held while the caller processes returned entries, as in
+   the reference's `RangeScan`.
 
 Consistency: the scan is **not** a snapshot (R18 explicitly does not
-require one). Concurrent inserts may or may not appear; a key may be
-missed if a split moves it between the scan's current leaf and its right
-link while the scan is between latches — the move-right rule bounds this:
-the scan re-checks each newly latched leaf's high key against the last
-returned key and skips forward while `lastKey >= highKey`, so it never
-returns keys out of order and never returns the same key twice; it may
-skip a concurrently inserted key. The transaction's shared key locks
+require one). Concurrent inserts may or may not appear. Leaf-to-leaf
+movement uses latch coupling (step 4), so there is no "between
+latches" gap during the movement itself: the next leaf is latched
+before the current one is released, and the scan re-checks each newly
+latched leaf's high key against the last returned key and skips
+forward while `lastKey >= highKey`, so it never returns keys out of
+order and never returns the same key twice. What coupling cannot
+prevent is a key inserted into a leaf the scan has already passed:
+that key is simply never visited. That is a phantom, handled at the
+lock layer rather than here (section 6 of
+`06-transactions-and-locking.md`). The transaction's shared key locks
 (section 6 of `06-transactions-and-locking.md`) narrow this further for
 keys the scan has already read: those are locked shared until the
 transaction ends, so their values cannot change under the scanning

@@ -28,6 +28,7 @@ commit `a0232846`, the Rust design at commit `0ac1dbcd`).
 ## Phase 2 — B-link tree (single-threaded)
 
 - [ ] Descent with move-right; leaf search; insert with in-place overwrite
+- [ ] Latch coupling on descent (child latched before parent released; ancestors shared for readers and writers, exclusive latch only on the target leaf via re-fetch); root latch for root-ID read/swap (D15)
 - [ ] Splits (leaf and internal); separator posting by re-descent; root installation with root re-check
 - [ ] Delete (no merge); range scan by right-link walk
 - [ ] Tree invariant checker (test-only)
@@ -35,9 +36,9 @@ commit `a0232846`, the Rust design at commit `0ac1dbcd`).
 
 ## Phase 3 — WAL and transactions (single-threaded)
 
-- [ ] Log manager: record encode/decode, append buffer, LSN assignment, `flush_up_to`, commit flush
+- [ ] Log manager: record encode/decode, append buffer, LSN assignment (reserve + copy-in under a brief append mutex), `flush_up_to` behind the durable watermark, commit flush — no sync per append
 - [ ] Wire buffer-pool write-back to the WAL rule (replace the Phase 1 hook)
-- [ ] Lock manager (key S/X locks, grant rule, release-all) and `Tx` write sets
+- [ ] Lock manager: striped key lock table (`LOCK_STRIPES` = 64 stripes, one mutex each), key S/X locks, grant rule, release-all; `Tx` write sets
 - [ ] Public API: `put/get/delete_/scan_range/commit/rollback` with `Result`-based errors and forced-abort plumbing
 - [ ] Runtime rollback from the write set; Abort records
 - [ ] Recovery (analysis / redo / undo) called from `Db::open`
@@ -49,7 +50,8 @@ commit `a0232846`, the Rust design at commit `0ac1dbcd`).
 - [ ] Multithreaded stress test (`std::thread`) with retries and a serializability check via per-key version counters
 - [ ] Contention behaviour test (no-wait aborts are prompt, wall-clock bounded)
 - [ ] Buffer-pool fetch storms under concurrency
-- [ ] Acceptance: stress suite passes 100 consecutive runs; invariant checker clean after each run; the stress suite also passes under `-fsanitize=thread`
+- [ ] Throughput benchmark: disjoint-key and shared-key workloads, committed ops/sec at 1/2/4/8 threads
+- [ ] Acceptance: stress suite passes 100 consecutive runs; invariant checker clean after each run; the stress suite also passes under `-fsanitize=thread`; disjoint-key benchmark scales near-linearly up to the core count (D15)
 
 ## Phase 5 — REPL client and end-to-end tests
 

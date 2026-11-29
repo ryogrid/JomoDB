@@ -100,34 +100,163 @@ logical state.
 
 ## 4. Log manager mechanics
 
-- Appends are serialized by the log mutex (a `std::mutex` guarding
-  the log state). The mutex protects an in-memory append buffer (a
-  `std::vector<std::byte>`, default 256 KiB) and the `next_lsn`
-  counter (the offset the next record will occupy = flushed size +
-  buffered size).
-- `Result<Lsn> append(record)`: under the mutex, if the
-  record does not fit the buffer's free space, first write the buffer
-  out (without sync) to make room — a record larger than the whole
-  buffer (possible: an update record is at most ~ 21 + 1024 + 3 + 4025
-  + 3 + 4025 ≈ 9 KiB, so in practice records always fit) is written
-  directly. Copy the record in, return its LSN.
-- `flush_up_to(lsn)`: write out buffered bytes until the file size >=
-  the end offset of `lsn`, then sync the WAL file with `::fsync`
+Two mutexes with disjoint roles, so that a sync never blocks an
+append (decision D15):
+
+- The **append mutex** guards the in-memory append buffer (a
+  `std::vector<std::byte>`, default 256 KiB) and all of the position
+  state below. It is held only for in-memory work — reserving a
+  record's offset and copying its pre-encoded bytes in — and never
+  across a file write or a sync.
+- The **flush mutex** serializes flushers. It may be held across a
+  write+sync, but appends never take it, so appends never wait for a
+  sync to finish.
+
+The position state, every field guarded by the append mutex:
+
+- `buffer_base_lsn` — the file offset that byte 0 of the append
+  buffer corresponds to. The buffer holds exactly the appended bytes
+  in [`buffer_base_lsn`, `next_lsn`).
+- `next_lsn` — the offset the next record will occupy. It is an
+  independent counter, advanced only by appends under the append
+  mutex; it is not derived from flushed and buffered sizes.
+- `written_lsn` — the end of the contiguous prefix of the log known
+  to have been written to the file.
+- `flushed_lsn` — the durable watermark: the end of the prefix known
+  to be durable (written and synced).
+
+Invariant: `flushed_lsn <= written_lsn <= next_lsn`.
+
+- Encoding a record (including its CRC) is done by the caller,
+  outside both mutexes. `Result<Lsn> append(record)`: reservation
+  and copy-in are **atomic** under the append mutex — the record's
+  LSN is `next_lsn`, `next_lsn` advances by the record's length, and
+  the pre-encoded bytes are copied into the buffer, all in the same
+  critical section — so a reservation can never be reordered against
+  its copy-in. Return the LSN.
+  If the record does not fit the buffer's free space, the appender
+  does not carry a reservation into the spill path. It first claims
+  the whole current buffer: under the append mutex it swaps the
+  buffer for an empty one, advancing `buffer_base_lsn` past the
+  claimed bytes; it then writes the claimed bytes to the WAL file
+  (without sync) **outside** the mutex, and only then reserves and
+  copies in, retrying the append from the top.
+- **Claim discipline.** At most one out-of-buffer write is in flight
+  at a time: either a claim write (the swapped-out buffer bytes) or
+  a direct write of an oversized record at its reserved offset. The
+  in-flight write's LSN range is tracked under the append mutex,
+  with a condition variable; an appender that needs to spill while
+  one is in flight waits on the condition variable for it to
+  complete. When an out-of-buffer write completes, `written_lsn`
+  advances past exactly its range, under the append mutex, and the
+  condition variable is signalled (on failure, see **Write
+  failure** below); because ranges are claimed in
+  LSN order and only one is in flight, `written_lsn` remains the end
+  of a contiguous written prefix. A record larger than the whole
+  buffer — an update record is at most ~ 21 + 1024 + 3 + 4025 + 3 +
+  4025 ≈ 9 KiB, so in practice records always fit — is written
+  directly, under two preconditions. (i) Its range may be reserved
+  only when the buffer is empty: the appender first goes through
+  the normal spill path — claim the current buffer and write its
+  bytes out — so that at reservation time `written_lsn` equals the
+  offset the record will occupy, and the direct write starts
+  exactly at the end of the written prefix, like a claim write.
+  The range is then reserved under the append mutex (`next_lsn`
+  advances past it), marked as the in-flight write, and the record
+  is written directly at its reserved offset outside the mutex.
+  (ii) On completion, `buffer_base_lsn` advances past the direct
+  range together with `written_lsn`: the buffer is empty and now
+  starts after the direct record, so "the buffer holds exactly the
+  bytes in [`buffer_base_lsn`, `next_lsn`)" stays true, with the
+  two offsets equal until the next append.
+- **Write failure.** An out-of-buffer write can fail — a short
+  write, or an error return from the positioned write. The writer
+  then clears the in-flight marker and signals the condition
+  variable *before* returning the error to its caller, and
+  `written_lsn` does not advance: the failed range stays an
+  unwritten hole at the end of the written prefix. At the same
+  moment the log manager records a sticky I/O error. From then on
+  appends and flushes fail fast with that error — `append` checks
+  it under the append mutex before reserving anything, and
+  `flush_up_to` checks it before waiting and after every wakeup —
+  because once the log has a hole, no later byte can become part
+  of the contiguous written prefix, and the database cannot safely
+  continue. Waiters woken by the failure signal (an appender
+  waiting to spill, a flusher waiting on the in-flight range)
+  observe the sticky error and fail with it rather than waiting
+  again. There is no retry: the error is sticky for the life of
+  the log manager.
+- `flush_up_to(lsn)`: take the flush mutex first — flushers are
+  serialized before any of them looks at the position state — and
+  then work under the append mutex. If the sticky I/O error (see
+  **Write failure**) is set, fail with it; if `flushed_lsn`
+  already covers `lsn`, return — a second flusher whose target was
+  covered by the first re-checks the watermark here, once it holds
+  the flush mutex, and returns without syncing again. The
+  effective target is `T = min(lsn, next_lsn)`: a flush never
+  reaches for bytes that have not been appended. While
+  `written_lsn < T` and an out-of-buffer write is in flight whose
+  range intersects `(flushed_lsn, T)`, wait on the condition
+  variable, re-checking after every wakeup; the wait releases the
+  append mutex, but the flush mutex stays held for the whole wait,
+  so no second flusher can interleave (flushers — commit and
+  buffer-pool write-back — may wait; appends never wait on a
+  sync). A waiter woken by a failed out-of-buffer write finds the
+  sticky error set and fails with it instead of waiting again.
+  This wait is what enforces the invariant of this section: a
+  flush may never sync or raise `flushed_lsn` beyond
+  `written_lsn`, because bytes not yet written to the file cannot
+  be made durable. Once the wait ends with `written_lsn < T`, no
+  out-of-buffer write is in flight, and then `buffer_base_lsn ==
+  written_lsn`: the buffer can start above `written_lsn` only
+  while the gap between them is exactly an in-flight out-of-buffer
+  range, and a flush never copies across such a gap — it waits for
+  the gap's write to complete instead. So copy out only the bytes
+  actually in the buffer, [`buffer_base_lsn`, `min(T,
+  buffer_base_lsn + buffered size)`) — with `T <= next_lsn` that
+  is [`buffer_base_lsn`, `T`) — into a private buffer, release the
+  append mutex, write the copy at offset `buffer_base_lsn` (a
+  positioned write) and sync the WAL file with `::fsync`
   (`::fdatasync` would suffice for the data but `::fsync` is the
-  conservative choice and the cost difference is irrelevant at this
-  design's scale). Called (a) at commit, (b) by the buffer pool before
-  writing back a dirty page (WAL rule), (c) at `Db::close`. Concurrent
-  flushers serialize on the log mutex; a flusher whose target is
-  already durable returns immediately. Holding the log mutex across
-  write+sync is deliberate: appends must not interleave with a flush,
-  and flushes are the only long critical sections in the system. Group
-  commit (batching concurrent committers into one sync) falls out
-  naturally when committers queue on the mutex, though no explicit
-  batching logic is implemented. The sync is `::fsync` on the WAL
-  file descriptor — the one place the design steps outside ISO C++
-  into the platform C interface (decision D2 in
-  `10-open-decisions.md`); everything else in the log manager is
-  standard C++.
+  conservative choice and the cost difference is irrelevant at
+  this design's scale). If `written_lsn` already covers `T` there
+  is nothing to copy or write, but the sync still runs: written is
+  not durable until synced. If the write or the sync fails, record
+  the sticky I/O error the same way as for an out-of-buffer
+  failure and return it. Otherwise re-acquire the append mutex and
+  re-read the position state — it may have moved while the mutex
+  was released, so the watermark step never reuses the values
+  observed before the write — and only then advance the
+  watermarks. Advance `written_lsn` to cover the range just
+  written, if any, but only if that range is contiguous with the
+  re-read `written_lsn`; it is, by construction, because the range
+  starts at `buffer_base_lsn`, which equalled `written_lsn` when
+  the copy was taken (everything below the buffer was already
+  written), and `written_lsn` never moves backwards — if a claim
+  completed during the write and already carried `written_lsn`
+  past the range, the advance is a no-op. Then raise `flushed_lsn`
+  to at most `min(T, written_lsn)` — never to the requested end
+  unconditionally — and drop the flushed prefix from the append
+  buffer **by offset** — `flushed_lsn - buffer_base_lsn` bytes. If a claim swapped the buffer during the
+  write (`buffer_base_lsn` changed), the drop is a no-op: the claim
+  path already accounted for those bytes. A claim write and a flush
+  may write the same bytes to the same offsets; the bytes are
+  identical, so the duplication is harmless. Called (a) at commit,
+  (b) by the buffer pool before writing back a dirty page (WAL
+  rule), (c) at `Db::close`. The WAL rule consequence, stated once
+  here: a page write-back may treat an LSN
+  as durable only via `flushed_lsn`, which never covers bytes not
+  yet written to the file.
+- Flushing is never done per append: an append by itself performs no
+  sync, and flushing happens only at commit, under the WAL rule, and
+  at close. A commit's flush carries every record buffered up to its
+  Commit record — including other transactions' records — so
+  concurrent committers are batched incidentally (group commit,
+  decision D9): no explicit batching logic, no batching window, and
+  no flusher thread. The sync is `::fsync` on the WAL file
+  descriptor — the one place the design steps outside ISO C++ into
+  the platform C interface (decision D2 in `10-open-decisions.md`);
+  everything else in the log manager is standard C++.
 
 ## 5. Recovery procedure
 
@@ -140,8 +269,11 @@ authority on what committed.
 Walk record to record using the length field; verify each record's CRC.
 Stop at the first record that is incomplete (length runs past the file
 size) or whose CRC fails: that is the torn tail of the log from the
-crash — everything from there on is ignored (appends are serialized and
-flushed in order, so a torn record can only be at the very end, and any
+crash — everything from there on is ignored (under section 4's
+discipline the file's written content is always a valid prefix up to
+`written_lsn` — out-of-buffer writes complete in claim order and a
+flush never overtakes `written_lsn` — so a torn or missing record can
+still only appear at the very end of the durable prefix, and any
 transaction whose Commit record is torn away is a loser). Build:
 
 - `committed`: set of transaction IDs with a Commit record.

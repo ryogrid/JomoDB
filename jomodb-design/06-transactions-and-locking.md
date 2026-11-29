@@ -50,24 +50,54 @@ key-level granularity keep the lock table simple:
 - Existence checks inside `Put`/`Delete` are covered by the exclusive
   lock on that key; no separate lock is taken for "the gap".
 
-### 2.2 Lock table
+The granularity is the **entry**: one key is one lockable entry, and
+the lock manager has no page-level or table-level lock modes at all —
+a lock request names a key, never a page and never the whole
+namespace. This is a throughput requirement (decision D15), not just
+simplicity: transactions touching disjoint keys must not be serialized
+by locking, and section 2.2 keeps the lock manager's own internals
+from serializing them either.
 
-A hash map from key bytes to a lock entry:
+### 2.2 Lock table (striped)
+
+The lock table is **striped**, so the lock manager is not itself a
+global bottleneck (decision D15). It is an array of `LOCK_STRIPES`
+stripes — a tunable compile-time constant, default 64 — where each
+stripe is an independent hash map from key bytes to a lock entry,
+guarded by its own `std::mutex`:
 
 ```cpp
+inline constexpr std::size_t LOCK_STRIPES = 64;  // tunable
+
 struct LockEntry {
     std::vector<std::pair<TxId, LockMode>> holders;  // LockMode::{Shared, Exclusive}
     // no wait queue exists — no-wait means nobody ever queues,
     // so no condition variable is needed in the lock manager
 };
+
+struct LockStripe {
+    std::mutex mutex;
+    std::unordered_map<std::string, LockEntry> entries;  // key byte string -> entry
+};
+std::array<LockStripe, LOCK_STRIPES> stripes;
 ```
 
-An entry with no holders is removed from the map. The whole table is a
-`std::unordered_map<std::string, LockEntry>` (the key string is the
-key's byte string) guarded by a `std::mutex`; grant checks and
-releases are single critical sections. Lock counts are tiny per
-transaction (one per key touched), so holder lists are small vectors
-scanned linearly.
+A key's stripe is `hash(key) % LOCK_STRIPES`, where `hash` is a hash
+of the key's bytes (a small FNV-1a over the byte string in the
+implementation; `std::hash<std::string>` over the same bytes is
+equally acceptable). Every grant check, acquisition, and release
+touches exactly one stripe and is a single critical section on that
+stripe's mutex. Two transactions locking keys in different stripes
+never contend on lock-manager internals at all; transactions locking
+disjoint keys in the same stripe contend only for the duration of one
+hash-map update. An entry with no holders is removed from its
+stripe's map. Lock counts are tiny per transaction (one per key
+touched), so holder lists are small vectors scanned linearly.
+Release-all (section 2.4) iterates the transaction's lock list and
+takes one stripe mutex at a time — it never holds two stripe mutexes
+at once, so striping needs no stripe-ordering rule and adds no
+deadlock surface (under no-wait, lock requests never wait in any
+case).
 
 ### 2.3 Grant rule (no-wait)
 
@@ -84,8 +114,8 @@ waits cannot deadlock (R15).
 
 - Locks are acquired on first access to a key and **never released
   before the transaction's terminal transition** (strict 2PL). Release
-  happens in one step at commit/rollback, under the lock manager mutex,
-  iterating the transaction's lock list.
+  happens in one step at commit/rollback, iterating the transaction's
+  lock list and taking each key's stripe mutex in turn (section 2.2).
 - Because locks are held to the end, no other transaction can read or
   write a key this transaction has written (its X lock blocks both),
   and this transaction never reads another's uncommitted data (their X
@@ -100,8 +130,9 @@ conflict, `Error::BufferFull`, I/O error — the library, before
 returning the error to the caller:
 
 1. Marks the transaction aborted (no further operations will run).
-2. Appends an Abort record (section 5 of `05-wal-and-recovery.md` for
-   the flush discipline). This comes before the undo: the record's
+2. Appends an Abort record (the **Rollback** passage of
+   `05-wal-and-recovery.md` section 3 for the flush discipline).
+   This comes before the undo: the record's
    LSN is the one the rollback stamps on the pages it dirties.
 3. Rolls back its write set (section 4).
 4. Releases all its locks.
@@ -150,14 +181,28 @@ Order inside `tx.put(key, val)`:
    guarantees no concurrent writer; concurrent readers holding S locks
    from before are excluded by the X grant, so the value read is the
    latest committed-or-own value).
-4. WAL append (log mutex only).
+4. WAL append (log append mutex only).
 5. Tree modification under latches; stamp page LSN; unpin dirty.
 
-No thread ever holds a page latch while requesting a key lock, and key
-locks never wait, so the lock/latch composition has no deadlock cycle:
-latch waits form a DAG by tree order (`03-b-link-tree.md` section 6),
-key "waits" do not exist, and internal mutexes are held only for
-in-memory updates.
+The composition rule is about *waiting*, not about touching: no
+thread ever holds a page latch while **waiting** for a key lock, and
+key locks never wait (no-wait), so no such wait can exist. Point
+operations request their key lock before the tree operation takes any
+latch (the order above). A scan is the one exception in shape, not in
+substance: it requests each key's shared lock while holding only the
+current leaf's read latch (section 6), which is safe precisely
+because the request is decided immediately — granted or denied on the
+spot, never queued behind the latch.
+
+When a lock request is denied while a latch is held (the scan case),
+the abort path releases the two mechanisms in a fixed order: the
+operation unwinds first, destroying its latch guards, so **latches
+are released first**; rollback then runs under latches only (section
+4); **key locks are released last**, at the terminal transition
+(section 3, step 4). The lock/latch composition therefore has no
+deadlock cycle: latch waits form a DAG by tree order
+(`03-b-link-tree.md` section 6), key "waits" do not exist, and
+internal mutexes are held only for in-memory updates.
 
 ## 6. ScanRange locking and phantoms
 
