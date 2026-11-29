@@ -19,10 +19,8 @@ are implemented and tested, and the post-plan Phase 7 (the
 torn-page rebuild, decision D8(b)) is implemented as well;
 progress is tracked in [`TODO.md`](TODO.md).
 
-- The design was redone for C++23 in November 2026. (The language
-  was initially recorded as "C++22"; that designation was wrong —
-  there is no C++22 standard — and has been corrected. The build
-  setting, `CMAKE_CXX_STANDARD 23`, never changed.) Earlier starts
+- Implementation language is C++23 (The build
+  setting, `CMAKE_CXX_STANDARD 23`). Earlier starts
   in Mojo and in Rust were retired before implementation (the Mojo
   standard library lacks threading primitives; both attempts remain
   in the git history).
