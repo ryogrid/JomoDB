@@ -1,7 +1,7 @@
 # JomoDB
 
-A simple embedded on-disk key-value store written in
-[Rust](https://www.rust-lang.org/), for x86-64 Linux.
+A simple embedded on-disk key-value store written in C++22,
+for x86-64 Linux.
 
 JomoDB stores key/value pairs in a single namespace on top of a
 concurrent B-link tree whose nodes are 4 KiB pages, managed by a
@@ -17,10 +17,10 @@ Implementation in progress, following the phase plan in
 [`jomodb-design/09-implementation-plan.md`](jomodb-design/09-implementation-plan.md);
 progress is tracked in [`TODO.md`](TODO.md).
 
-- The design was redone for Rust in November 2026. An earlier start
-  in Mojo was retired after its Phase 0 (the Mojo standard library
-  has no thread-spawning API, no read-write lock and no condition
-  variable); that attempt remains in the git history.
+- The design was redone for C++22 in November 2026. Earlier starts
+  in Mojo and in Rust were retired before implementation (the Mojo
+  standard library lacks threading primitives; both attempts remain
+  in the git history).
 - The library itself is not implemented yet.
 
 ## Design
@@ -34,18 +34,21 @@ Key design points:
 
 - Keys are UTF-8 strings up to 1,024 bytes; values up to 4,025 bytes
   (1,978 bytes guaranteed for any key on any leaf).
-- Public API: `Db::open`, `Db::begin`, `Tx::put`, `Tx::get`,
-  `Tx::delete`, `Tx::scan_range`, `Tx::commit`, `Tx::rollback` —
-  fallible calls return `Result`, and the database handle is safe to
-  share across threads.
+- Public API: `jomodb::Db::open`, `Db::begin`, `Tx::put`, `Tx::get`,
+  `Tx::delete_`, `Tx::scan_range`, `Tx::commit`, `Tx::rollback` —
+  fallible calls return a `Result` type, and the database handle is
+  safe to share across threads.
 - Concurrency control: SS2PL-NoWait. A transaction that hits a lock
   conflict is rolled back immediately and reports an error.
-- Rust standard library only for the library; no external crates,
-  no `unsafe` code, no `mmap`.
+- C++ standard library (including the STL) only; no third-party
+  libraries. ISO C++ has no fsync, so file I/O goes through POSIX
+  file descriptors (`::pread` / `::pwrite` / `::fsync`) behind the
+  disk manager.
 
 ## Requirements
 
-- Recent stable Rust (edition 2021)
+- A C++22-conforming compiler (GCC ≥ 13 or Clang ≥ 17)
+- CMake ≥ 3.20
 - x86-64 Linux
 
 ## Known limitations (by design)

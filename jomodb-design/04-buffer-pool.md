@@ -16,34 +16,48 @@ manager directly.
 
 ## 2. Frame and page table
 
-The pool's frames are split in two, because in safe Rust the two
-halves have different synchronization (ownership design:
-`01-architecture.md` section 7):
+The pool's frames are split in two, because the two halves have
+different synchronization (ownership design: `01-architecture.md`
+section 7): the bookkeeping is only ever touched under the pool mutex,
+while the latches must be acquirable *after* that mutex is released.
 
-```rust
+```cpp
 // Bookkeeping: one entry per frame, inside the pool mutex state.
 struct FrameMeta {
-    page_id: Option<PageId>,   // which page is cached; None when the frame is empty
-    pin_count: u32,            // number of current users; a pinned page cannot be evicted
-    dirty: bool,               // page bytes differ from the DB file
-    ref_bit: bool,             // Clock reference bit: set on every fetch
-    loading: bool,             // a disk load into this frame is in progress
-    evicting: bool,            // this frame's old page is being written back for reuse
-}
+    std::optional<PageId> page_id;  // which page is cached; nullopt when empty
+    std::uint32_t pin_count = 0;    // number of current users; a pinned page cannot be evicted
+    bool dirty = false;             // page bytes differ from the DB file
+    bool ref_bit = false;           // Clock reference bit: set on every fetch
+    bool loading = false;           // a disk load into this frame is in progress
+    bool evicting = false;          // this frame's old page is being written back for reuse
+};
 
-// Page images: outside the mutex, one latch per frame, indexed by frame id.
-images: Vec<RwLock<Box<[u8; PAGE_SIZE]>>>,
+// Frames: heap-allocated, owned by the pool, indexed by frame id.
+struct Frame {
+    std::shared_mutex latch;                        // the page latch
+    std::array<std::byte, PAGE_SIZE> image;         // the 4 KiB page bytes
+};
+std::vector<std::unique_ptr<Frame>> frames;  // one per frame id
+std::vector<FrameMeta> meta;                 // parallel to frames, under pool_mutex
 ```
 
-The page latch is a plain `std::sync::RwLock` over the page image — the
-standard library provides exactly the read/write latch the design
-needs, so there is no custom latch implementation. (In a design
-against a standard library without an RW lock this frame would need a
-hand-built latch over atomics; that machinery does not exist here.)
+Frames are heap-allocated behind `std::unique_ptr` because
+`std::shared_mutex` is neither copyable nor movable: a
+`std::vector<Frame>` could not grow without moving its elements. The
+`unique_ptr` layer keeps every `Frame` — and therefore every latch and
+page image — at a stable address for the life of the pool.
 
-The page table is a hash map `PageId -> frame index`, guarded together
-with the Clock hand and the `FrameMeta` vector by the buffer pool
-mutex (`pool_mutex: Mutex<...>`).
+The page latch is a plain `std::shared_mutex` over the page image —
+the standard library provides exactly the read/write latch the design
+needs, so there is no custom latch implementation. (In a design
+against a standard library without a shared mutex this frame would
+need a hand-built latch over atomics; that machinery does not exist
+here.)
+
+The page table is a hash map (`std::unordered_map<PageId,
+std::size_t>`) from PageID to frame index, guarded together with the
+Clock hand and the `FrameMeta` vector by the buffer pool mutex
+(`pool_mutex`, a `std::mutex`).
 `pool_mutex` is held only for in-memory bookkeeping (lookup, pin/unpin,
 hand movement, ref-bit updates) — never across disk I/O and never while
 acquiring a page latch (the latch is acquired after `pool_mutex` is
@@ -52,26 +66,35 @@ be evicted or reused in between).
 
 ## 3. Fetch protocol and the page guard
 
-`fetch(page_id, latch_mode) -> Result<PageGuard<'_>, Error>` is the
-single entry point used by the tree. The returned guard is the RAII
-handle for the latched page:
+`Result<PageGuard> fetch(PageId page_id, LatchMode latch_mode)` is
+the single entry point used by the tree. The returned guard is the
+RAII handle for the latched page:
 
-```rust
-pub struct PageGuard<'pool> { /* pool ref, frame index, RwLock guard */ }
+```cpp
+class PageGuard {
+  public:
+    PageGuard(PageGuard&&) noexcept;             // move-only
+    PageGuard(const PageGuard&) = delete;
+    ~PageGuard();                                 // unlatch, then unpin
 
-impl PageGuard<'_> {
-    fn mark_dirty(&mut self);          // write guards only
-    // Deref to [u8; PAGE_SIZE] (DerefMut for write guards):
-    // the tree reads/writes page bytes through the guard.
-}
-impl Drop for PageGuard<'_> { /* unlatch, then unpin */ }
+    void mark_dirty();                            // write guards only
+    // Page byte access through the guard:
+    std::span<std::byte, PAGE_SIZE> bytes();              // write guard
+    std::span<const std::byte, PAGE_SIZE> bytes() const;  // read guard
+  private:
+    BufferPool* pool_;          // non-owning
+    std::size_t frame_;
+    // Exactly one of these holds the frame's latch:
+    std::shared_lock<std::shared_mutex> read_lock_;
+    std::unique_lock<std::shared_mutex> write_lock_;
+};
 ```
 
-There is no separate unfetch call: dropping the guard releases the
+There is no separate unfetch call: destroying the guard releases the
 latch and then decrements the pin count, on every exit path including
-error returns via `?`. A caller that modified the page calls
-`mark_dirty()` before dropping the guard; the dirty flag itself is set
-under `pool_mutex` at drop time if it was requested.
+early error returns. A caller that modified the page calls
+`mark_dirty()` before destroying the guard; the dirty flag itself is
+set under `pool_mutex` at destruction time if it was requested.
 
 Fetch steps:
 
@@ -80,8 +103,8 @@ Fetch steps:
      release `pool_mutex`, acquire the frame latch in `latch_mode`,
      return the guard.
    - Miss: choose a victim frame (section 4). If none is available (all
-     frames pinned), release `pool_mutex` and return
-     `Err(Error::BufferFull)`. Mark the victim `evicting = true` and
+     frames pinned), release `pool_mutex` and return an error result
+     (`Error::BufferFull`). Mark the victim `evicting = true` and
      reserve it with `pin_count = 1`, then release `pool_mutex`. The
      victim's old page **stays mapped** in the page table while
      eviction is in progress: a concurrent fetch of that old page sees
@@ -99,9 +122,9 @@ Fetch steps:
 3. Acquire the frame latch in `latch_mode` and return the guard.
 
 Concurrent fetches of the same page: the `loading` and `evicting`
-flags make the second fetcher wait on the pool's `std::sync::Condvar`
-(paired with `pool_mutex`) until the load or eviction completes, then
-proceed as a hit. (This wait is on an in-memory condition, bounded by
+flags make the second fetcher wait on the pool's
+`std::condition_variable` (paired with `pool_mutex`) until the load or
+eviction completes, then proceed as a hit. (This wait is on an in-memory condition, bounded by
 one page read or write, and is not a lock-manager wait — it does not
 interact with SS2PL-NoWait.)
 
@@ -148,7 +171,7 @@ thread and no checkpoint (R9).
 Write-back of a page with page LSN `L` must obey the WAL rule:
 
 1. `log_manager.flush_up_to(L)` — ensure the WAL file contains and has
-   synced (`File::sync_all`) all records up to LSN `L`.
+   synced (`::fsync`) all records up to LSN `L`.
 2. Write the 4 KiB page to the DB file at `page_id * 4096`.
 3. Clear the frame's dirty flag (under `pool_mutex`, after
    re-acquiring it).
@@ -167,7 +190,7 @@ eventually, and any page lost by an OS crash is reconstructed by WAL
 redo at the next open, because the WAL record for every change on that
 page was synced before the change could be acknowledged and the WAL
 rule guarantees the log was flushed before the page was ever written.
-A final `File::sync_all` of the DB file is issued at `Db::close`. (If
+A final `::fsync` of the DB file is issued at `Db::close`. (If
 the OS loses a *torn* page — a partially written 4 KiB block — the
 checksum detects it but the logical WAL cannot rebuild the page's exact
 prior content; see the limitation in `05-wal-and-recovery.md`

@@ -3,7 +3,7 @@
 ## 1. Purpose
 
 JomoDB is an embedded, on-disk key-value store library for x64 Linux, written
-in Rust. It stores one namespace of unique UTF-8 string keys mapped to byte
+in C++22. It stores one namespace of unique UTF-8 string keys mapped to byte
 string values, supports concurrent transactions, and survives process crashes
 through write-ahead logging. It is deliberately small: one container data
 structure (a B-link tree), one buffer pool, one lock manager, one log.
@@ -15,14 +15,16 @@ without embellishment.
 
 ### 2.1 Platform and implementation constraints
 
-- R1. Implementation language is Rust (recent stable, edition 2021).
-- R2. Only the Rust standard library may be used by the library: no external
-  crates, and the library forbids unsafe code
-  (`#![forbid(unsafe_code)]`). (The REPL client application is exempt and
-  may use crates. Tests use std only.)
+- R1. Implementation language is C++22.
+- R2. Only the C++ standard library (including the standard templates) may
+  be used: no third-party libraries, in the library or in the client
+  application. (ISO C++ provides no fsync and no portable file-descriptor
+  access, so file I/O uses the POSIX file-descriptor interface of the
+  fixed target platform; this is recorded as decision D2 in
+  `10-open-decisions.md`, not treated as a third-party library.)
 - R3. Target platform is x64 Linux only.
 - R4. mmap must not be used. All file access goes through explicit
-  read/write system calls on file handles.
+  read/write system calls on file descriptors.
 
 ### 2.2 Storage
 
@@ -66,16 +68,20 @@ without embellishment.
 ### 2.5 Public API
 
 - R18. The library exposes the following API. Errors are reported through
-  a `Result<T, Error>` return type with a public error enum (see
-  `07-public-api.md`). The `Db` handle is thread-safe to share
-  (`Send + Sync`); a `Tx` handle is `Send` but not `Sync`.
+  a `Result<T>` return type (a minimal class template modelled on
+  `std::expected` — a C++23 feature this design forgoes, restricting
+  itself to the C++22-era feature set; see `07-public-api.md` and
+  decision D11). The `Db` handle is thread-safe to
+  share (a documented contract backed by internal synchronization); a
+  `Tx` handle is not thread-safe and is move-only.
   - `Db::open(filepath)` — opens the database if it exists, initializes
     it if it does not; returns a `Db` object.
   - `Db::begin()` — returns a `Tx` object for a new transaction.
   - `Tx::put(key, val)` — inserts, or overwrites the value if the key
     already exists.
   - `Tx::get(key)` — returns the value for a key.
-  - `Tx::delete(key)` — removes a key.
+  - `Tx::delete_(key)` — removes a key. (Spelled with a trailing
+    underscore because `delete` is a C++ keyword; see decision D14.)
   - `Tx::scan_range(start, end)` — returns entries in ascending key
     order (keys compared as strings) for the scanned range. It does not
     need to return a snapshot as of the call point.
@@ -86,7 +92,8 @@ without embellishment.
 
 - R19. A simple client application is implemented that can open a DB,
   insert one entry, fetch one entry, and run `ScanRange`, usable through a
-  REPL interface. This client alone may use third-party crates.
+  REPL interface. The client is under the same standard-library-only
+  constraint as the library (R2).
 
 ## 3. Non-goals
 
@@ -107,17 +114,16 @@ implementation does not grow them by accident.
 - No snapshot isolation and no snapshot reads for `ScanRange` (R18).
 - No deadlock detection (R15).
 - No support for platforms other than x64 Linux, and no portability layer:
-  the design uses Unix-specific standard library facilities (positioned
-  file I/O, `std::os::unix::fs::FileExt`) without abstraction, because the
-  platform is fixed by R3.
+  the design uses the POSIX file-descriptor interface for file I/O
+  (decision D2) without abstraction, because the platform is fixed by R3.
 - No encryption, no compression, no access control.
 
 ## 4. Terminology
 
 - **Page**: a fixed 4 KiB block of the DB file; the unit of I/O, of buffer
   pool management, and of B-link tree nodes. Identified by a **PageID**
-  (u64), which is its index in the DB file: page `n` occupies bytes
-  `[n * 4096, (n + 1) * 4096)`.
+  (`std::uint64_t`), which is its index in the DB file: page `n` occupies
+  bytes `[n * 4096, (n + 1) * 4096)`.
 - **Frame**: a buffer pool slot holding one cached page, its pin count, its
   dirty flag, and its page latch.
 - **Latch**: a short-term, per-page read/write lock that protects the
@@ -125,7 +131,7 @@ implementation does not grow them by accident.
   Latches are held for the duration of one tree operation step, never for a
   whole transaction. Latches are the analogue of the per-node
   `sync.RWMutex` in the reference implementation; in JomoDB each frame's
-  latch is a `std::sync::RwLock` (see `04-buffer-pool.md`).
+  latch is a `std::shared_mutex` (see `04-buffer-pool.md`).
 - **Lock**: a transaction-duration, per-key shared/exclusive lock granted by
   the lock manager under SS2PL. Locks and latches are different mechanisms
   and must not be conflated: latches protect physical page structure, locks

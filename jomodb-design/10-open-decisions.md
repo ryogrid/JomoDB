@@ -4,20 +4,21 @@ Points the requirements do not fix. Each entry gives the options, the
 trade-off, and the recommended default that the design documents have
 already assumed. Changing a decision means editing the listed sections.
 
-Two entries (D1, D2) are recorded as **resolved**: they were open while
-the implementation language's standard library could not be assumed to
-provide threads or fsync. Under Rust both are plain std facilities, so
-the questions are closed — they are kept here, with the reason, rather
-than silently dropped.
+Four entries (D1, D2, D7, D14) are recorded as **resolved**: the
+question is closed by the standard library, by a stated platform
+route, by the owner's standard-library-only constraint, or by the
+language itself. They are kept here, with the reason, rather than
+silently dropped.
 
-## D1. Thread and synchronization primitives — RESOLVED (by Rust std)
+## D1. Thread and synchronization primitives — RESOLVED (by C++ std)
 
-**Question.** Which standard library facilities provide spawnable
-threads, mutexes, read/write latches, and condition variables?
+**Question.** Which facilities provide spawnable threads, mutexes,
+read/write latches, and condition variables?
 
-**Resolution.** All of them are in std: `std::thread`,
-`std::sync::{Mutex, RwLock, Condvar}`, and `std::sync::atomic`. Page
-latches are `RwLock` directly — no custom synchronization wrapper is
+**Resolution.** All of them are in the C++ standard library:
+`std::thread`, `std::mutex`, `std::shared_mutex`,
+`std::condition_variable`, and `std::atomic`. Page latches are
+`std::shared_mutex` directly — no custom synchronization wrapper is
 needed anywhere in the design. The library itself still spawns no
 threads (host applications call it from their own threads); only the
 tests use `std::thread`, which is unproblematic. Phase 0 of the
@@ -26,20 +27,36 @@ implementation plan is a smoke check of these APIs, not a gate.
 Affects: `01-architecture.md` sections 3 and 6, all phases. No further
 action.
 
-## D2. fsync mechanism — RESOLVED (by Rust std)
+## D2. fsync mechanism — RESOLVED (via the POSIX file-descriptor route)
 
-**Question.** How does the log manager fsync the WAL file (and the disk
-manager fsync the DB file at close)?
+**Question.** How does the log manager fsync the WAL file (and the
+disk manager fsync the DB file at close)?
 
-**Resolution.** `std::fs::File::sync_all` (fsync) — a safe std API, no
-FFI anywhere in the library. `sync_data` (fdatasync) would be
-sufficient for the WAL, but `sync_all` is the conservative choice and
-is what the design specifies. There is no "does FFI count as standard
-library" reading question anymore: nothing in the library calls outside
-std, and the library is `#![forbid(unsafe_code)]`.
+**Resolution.** File I/O goes through POSIX file descriptors behind
+the disk manager's small RAII file class: `::open`, `::pread`,
+`::pwrite`, `::fsync`, `::fdatasync`. This must be stated openly: ISO
+C++ provides **no** sync-to-disk operation, and no portable way to
+obtain a file descriptor from `std::fstream` or `std::FILE`, so a
+pure-ISO-C++ implementation cannot make commit durability promises at
+all. The route taken is the platform C interface of the fixed target
+(x64 Linux, R3) — it is part of the operating system's ABI, not a
+third-party library, and it is the same class of solution an earlier
+version of this design used via FFI in a language whose standard
+library likewise lacked fsync. Positioned I/O (`::pread`/`::pwrite`)
+comes with the same choice and is a natural fit for the disk manager:
+whole pages at computed offsets, no shared seek position to race over.
+`::fsync` is the specified sync call; `::fdatasync` would be
+sufficient for the WAL, but `::fsync` is the conservative choice.
 
-Affects: `05-wal-and-recovery.md` section 4, `04-buffer-pool.md`
-section 5. No further action.
+The owner's constraint (R2) is "standard library and standard
+templates only, no third-party libraries"; this entry records that
+file I/O is the single, deliberate exception at the *language*
+boundary, forced by a genuine gap in ISO C++, and that everything
+above the disk manager is standard C++.
+
+Affects: `01-architecture.md` sections 1 and 6,
+`02-files-and-pages.md` section 1, `05-wal-and-recovery.md` section 4,
+`04-buffer-pool.md` section 5. No further action.
 
 ## D3. Db::close in the API
 
@@ -47,12 +64,14 @@ section 5. No further action.
 adds `Db::close()` because a real program must flush and release the
 files.
 
-**Options.** (a) Keep `close()` as an addition (current design), shaped
-for Rust: `close(&self) -> Result<(), Error>`, idempotent, with `Drop`
-for `Db` as a best-effort fallback that performs the same protocol and
-discards errors. (b) Omit it and rely on `Drop` alone — rejected:
-`Drop` cannot return an error, so a failed final flush would be
-invisible, and durability must never rest on a destructor.
+**Options.** (a) Keep `close()` as an addition (current design),
+shaped for C++: a `const` member function on the handle,
+`Result<void> close()`, idempotent, with destruction of the internal
+state as a best-effort fallback that performs the same protocol and
+discards errors. (b) Omit it and rely on destruction alone —
+rejected: a destructor cannot return an error, so a failed final
+flush would be invisible, and durability must never rest on a
+destructor.
 
 **Recommendation:** (a). Flagged here only because it is an addition to
 the specified API surface.
@@ -66,10 +85,11 @@ count is the compiled-in default of 1,024 frames (4 MiB).
 
 **Options.**
 - (a) Fixed default only (current design).
-- (b) Add an options struct with a builder-style open:
-  `Db::open_with_options(filepath, Options { frame_count, .. })`,
+- (b) Add an options struct with a second open function:
+  `Db::open_with_options(filepath, Options{ .frame_count = N })`,
+  where `Options` is a plain struct with default member initializers,
   keeping `Db::open` as the default-options wrapper. This is the
-  idiomatic Rust shape for growing an open API without breaking the
+  idiomatic C++ shape for growing an open API without breaking the
   required signature.
 - (c) Read an environment variable at open.
 
@@ -104,35 +124,32 @@ in ascending key order but does not state whether `end` is inclusive.
 
 **Options.** (a) Half-open `[start, end)` with empty `end` meaning
 unbounded (current design — matches the reference implementation's
-`RangeScan`, which uses `[startKey, endKey)`, and matches Rust's own
-range conventions). (b) Inclusive `[start, end]`.
+`RangeScan`, which uses `[startKey, endKey)`, and matches the half-open
+range convention idiomatic in C++, from iterator pairs to
+`std::map` key ranges). (b) Inclusive `[start, end]`.
 
 **Recommendation:** (a).
 
 Affects: `03-b-link-tree.md` section 8, `07-public-api.md`,
 `08-client-repl.md`.
 
-## D7. REPL line editing
+## D7. REPL line editing — RESOLVED (by the std-only constraint)
 
-**Question.** Which route gives the REPL line editing (R19 permits
-third-party crates for the client only)?
+**Question.** Which route gives the REPL line editing (history, cursor
+movement)?
 
-**Options.**
-- (a) The `rustyline` crate: a mature readline implementation
-  (history, cursor movement) used by many Rust CLI tools. One small
-  dependency, confined to the `jomodb-cli` binary target.
-- (b) No crate: plain std line input (`std::io::Stdin::lines`). The
-  REPL works identically, just less comfortably, and the client then
-  has zero dependencies like the library.
+**Resolution.** None: plain `std::getline` input. Earlier versions of
+this design left the question open because the client was allowed
+third-party dependencies (a readline-style library was the recommended
+route in one of them). The owner's current constraint (R2) covers the
+client as well as the library, and the C++ standard library contains
+no line-editing facility, so the question is closed by the constraint
+itself. The REPL's command behaviour is identical; only interactive
+comfort is reduced, which is acceptable for a development and
+smoke-test tool, and scripted input over a pipe — how the end-to-end
+tests drive the REPL — is unaffected.
 
-**Recommendation:** (a). (An earlier version of this design, written
-against a language ecosystem where no suitable readline package could
-be assumed to exist, recommended the plain-input route; in Rust the
-crate exists and the client is explicitly allowed it, so the
-recommendation flips. The plain-input configuration must still build
-and pass acceptance, as a fallback.)
-
-Affects: `08-client-repl.md` section 5.
+Affects: `08-client-repl.md` section 5. No further action.
 
 ## D8. Torn-page recovery by full log replay
 
@@ -143,8 +160,8 @@ truncated, a full replay of the log onto a fresh tree would rebuild the
 entire logical content.
 
 **Options.**
-- (a) Accept the limitation (current design): `Db::open` returns
-  `Err(Error::Corrupt)` if recovery trips over a torn page.
+- (a) Accept the limitation (current design): `Db::open` returns an
+  error result (`Error::Corrupt`) if recovery trips over a torn page.
 - (b) Implement the rebuild fallback: on torn-page detection during
   recovery, construct a fresh DB file by replaying all committed
   transactions from the WAL in order, then continue. Cost: recovery
@@ -178,8 +195,8 @@ Affects: `05-wal-and-recovery.md` section 4.
 **Question.** The requirement says JomoDB creates the DB file and a log
 file, without naming the log file. The design uses `filepath + ".wal"`.
 
-**Options.** (a) `filepath + ".wal"` (current design; in Rust, formed
-by appending `.wal` to the path's `OsStr`). (b) A fixed name in the
+**Options.** (a) `filepath + ".wal"` (current design; formed by
+appending `".wal"` to the path string). (b) A fixed name in the
 same directory derived differently (e.g. `filepath` is a directory
 containing `data` and `wal` files) — rejected: `Db::open` takes a file
 path in the requirement's wording ("filepath"), so the two-file layout
@@ -189,79 +206,117 @@ keeps the path semantics literal.
 
 Affects: `02-files-and-pages.md` section 1, `07-public-api.md`.
 
-## D11. Public error type shape (new, Rust-specific)
+## D11. Error reporting shape (C++-specific)
 
-**Question.** What exactly is the public `Error` type that replaces the
-return codes?
+**Question.** How are failures reported, given that `std::expected` —
+the standard C++ type for value-or-error returns — is a C++23
+feature, and this design restricts itself to the C++22-era feature
+set? (GCC 13's C++2b build mode does provide `std::expected`; the
+feature ceiling is a deliberate design choice, not a hard limit.)
 
 **Options.**
-- (a) A `#[non_exhaustive]` enum with one variant per former code, the
-  `Io` variant carrying the `io::Error`, implementing
-  `std::error::Error` + `Display` (current design,
-  `07-public-api.md` section 3). Callers match on variants; the
-  `#[non_exhaustive]` attribute reserves the right to add variants.
-- (b) A struct wrapping a `kind` enum plus an optional source error
-  (the `io::Error` style). More extensible internally, but matching at
-  call sites is clumsier and the taxonomy is fixed by the requirements
-  anyway.
-- (c) Several small error types (one for open, one for transactions).
-  Most precise signatures, but callers juggling `?` across API layers
-  end up converting constantly, and the requirements' single taxonomy
-  argues for one type.
+- (a) A minimal hand-written `Result<T>` class template holding
+  `std::variant<T, ErrorState>`, modelled on `std::expected`'s interface
+  (`has_value`, `value`, `error`), with `Error` a public `enum class`
+  carrying the design's fixed taxonomy and the OS `std::error_code`
+  preserved alongside for `Error::Io` (current design,
+  `07-public-api.md` section 3). Callers check explicitly; the
+  interface will look familiar to anyone who knows `std::expected`,
+  and migrating to it later (if the language floor ever rises to
+  C++23) is mechanical.
+- (b) A plain status enum returned from every function, with results
+  delivered through out-parameters (the RocksDB `Status` style).
+  Simple and C-like, but value-returning operations (`get`,
+  `scan_range`, `begin`) all grow out-parameters, an ignored status is
+  easy and silent, and composing calls is noticeably clumsier.
+- (c) Exceptions as the primary mechanism. Idiomatic in much C++
+  code, but most of this taxonomy is routine control flow, not
+  exceptional conditions: `NotFound` is an ordinary answer, and
+  `TxAborted` is the *expected* outcome of contention under no-wait.
+  Making them exceptions also puts a burden on every throw path to
+  have completed the rollback protocol before unwinding. (The library
+  does not throw for expected failures under any option; note that
+  `std::bad_alloc` can still escape from allocations — it is not
+  representable in the taxonomy and no option changes that.)
 
 **Recommendation:** (a).
 
-Affects: `07-public-api.md` section 3, all call sites.
+Affects: `07-public-api.md` section 3, `01-architecture.md` section 5,
+all call sites.
 
-## D12. Db handle sharing model (new, Rust-specific)
+## D12. Db handle sharing model (C++-specific)
 
 **Question.** How do callers hold and share the database handle, and
 how do `Tx` objects relate to it?
 
 **Options.**
-- (a) `Db` is a small handle wrapping `Arc<DbInner>`; all methods take
-  `&self`; `Db: Send + Sync` via internal synchronization; a `Tx` owns
-  an `Arc<DbInner>` clone plus its own state, so a `Tx` never borrows
-  the `Db` and can outlive the handle it was begun from (its operations
-  then return `Error::DbClosed` once the database is closed). This is
-  the current design (`01-architecture.md` section 7).
-- (b) `Tx<'db>` borrows `&'db Db`. Zero reference counting and the
-  borrow checker ties transaction lifetime to the handle, but a `Tx`
-  cannot be stored or sent anywhere the borrow cannot follow, and
-  `close` while transactions are outstanding has to be policed at
-  runtime anyway (shared borrows do not exclude it), so the registry
-  and the closed flag are still needed — the borrow buys less than it
-  appears to.
-- (c) `Db` methods take `&mut self` (single-threaded handle, like a
-  plain connection object). Rejected outright: R17 requires concurrent
-  transactions from multiple threads against one database.
+- (a) `Db` is a small copyable handle wrapping
+  `std::shared_ptr<DbInner>`; its member functions are `const`;
+  thread-safety comes from internal synchronization (a documented
+  contract, `07-public-api.md` section 4); a `Tx` owns a
+  `std::shared_ptr<DbInner>` plus its own state, so a `Tx` never
+  depends on the lifetime of the `Db` object it was begun from and
+  can outlive that handle (its operations then return
+  `Error::DbClosed` once the database is closed). This is the current
+  design (`01-architecture.md` section 7).
+- (b) `Tx` holds a raw pointer / reference back to the `Db` object.
+  Zero reference counting, but C++ has no borrow checker to police
+  the lifetime: destroying the `Db` first leaves the `Tx` dangling,
+  and `close` while transactions are outstanding has to be policed at
+  runtime anyway (a reference does not exclude it), so the registry
+  and the closed flag are still needed — the raw pointer buys less
+  than it appears to, at real risk.
+- (c) `Db` member functions take the handle by unique ownership /
+  non-const access (single-threaded handle, like a plain connection
+  object). Rejected outright: R17 requires concurrent transactions
+  from multiple threads against one database.
 
 **Recommendation:** (a).
 
 Affects: `01-architecture.md` sections 2 and 7, `07-public-api.md`
 section 4.
 
-## D13. Should commit/rollback consume the Tx? (new, Rust-specific)
+## D13. Should commit/rollback consume the Tx? (C++-specific)
 
-**Question.** Do `commit`/`rollback` take `&mut self` (current design)
-or `self` by value?
+**Question.** Do `commit`/`rollback` behave as ordinary member
+functions (current design), or as consuming operations?
 
 **Options.**
-- (a) `&mut self` for all `Tx` methods (current design). Calls after
-  the terminal transition return `Err(Error::TxNotActive)` at runtime,
-  exactly as the specified contract states. Uniform, and matches the
-  fact that a `Tx` can also become finished *without* the caller
-  calling commit/rollback (a forced abort inside `put`), so runtime
-  state checks exist regardless.
-- (b) Consuming `commit(self)` / `rollback(self)`: use-after-finish on
-  the success paths becomes a compile error. But the forced-abort path
-  still leaves a live-but-dead `Tx` value in the caller's hands, so
-  `TxNotActive` and the state field cannot be eliminated — the
-  type-level win is partial, and it makes the API asymmetric (two
-  methods consume, four do not).
+- (a) Ordinary member functions with runtime state checks (current
+  design). Calls after the terminal transition return
+  `Error::TxNotActive` at runtime, exactly as the specified contract
+  states. Uniform, and matches the fact that a `Tx` can also become
+  finished *without* the caller calling commit/rollback (a forced
+  abort inside `put`), so runtime state checks exist regardless.
+- (b) Consuming member functions via `&&`-ref-qualification
+  (`Result<void> commit() &&`): the C++ analogue of a by-value
+  consuming method — use-after-finish on the success paths becomes a
+  compile error. But the forced-abort path still leaves a
+  live-but-dead `Tx` value in the caller's hands, so `TxNotActive`
+  and the state field cannot be eliminated — the type-level win is
+  partial, and it makes the API asymmetric (two methods callable
+  only on rvalues, four callable normally), which surprises callers.
 
 **Recommendation:** (a), for uniformity and fidelity to the specified
 post-finish contract. Revisit if a future API revision drops the
 `TxNotActive` requirement.
 
 Affects: `07-public-api.md` section 2.
+
+## D14. Spelling of the delete operation — RESOLVED (by the language)
+
+**Question.** The requirement-level operation is `Delete`; what is the
+C++ member function called?
+
+**Resolution.** `Tx::delete_`, with a trailing underscore. `delete` is
+a C++ keyword and cannot name a member function, so the exact
+snake_case spelling used by the other operations is unavailable.
+Alternatives considered: `erase` (the standard containers' removal
+verb — idiomatic, but a gratuitous rename of a requirement-level
+operation) and `Delete` (breaks the naming convention of the rest of
+the API). `delete_` stays closest to the specified name while being
+legal C++. The REPL command remains `del`, as before.
+
+Affects: `00-overview-and-requirements.md` section 2.5,
+`07-public-api.md` section 2, `08-client-repl.md` section 3. No
+further action.

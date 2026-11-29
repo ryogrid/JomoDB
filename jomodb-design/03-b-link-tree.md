@@ -8,16 +8,16 @@ specifies invariants and each operation.
 
 ## 1. From the in-memory reference to disk pages
 
-| Reference (Go, in-memory) | JomoDB (Rust, on-disk) |
+| Reference (Go, in-memory) | JomoDB (C++22, on-disk) |
 |---|---|
 | `Node` object | one 4 KiB page (layout in `02-files-and-pages.md`) |
-| `*Node` pointer | PageID (u64); 0 = none |
+| `*Node` pointer | PageID (`std::uint64_t`); 0 = none |
 | `entries []*Entry` in a node | slotted cells in the page, sorted by key |
 | `children []*Node` | child PageIDs in internal cells (slot 0 = leftmost child) |
 | `rightLink *Node` | `rightLink` PageID in the page header |
 | `highKey []byte` (nil = none) | high key bytes after the header; length 0 = none |
-| per-node `sync.RWMutex` | per-frame page latch in the buffer pool: a `std::sync::RwLock` over the frame's page image, held through an RAII guard |
-| tree `sync.RWMutex` on the root | `root_latch: std::sync::RwLock<PageId>` guarding the root PageID in `DbInner` |
+| per-node `sync.RWMutex` | per-frame page latch in the buffer pool: a `std::shared_mutex` over the frame's page image, held through an RAII `PageGuard` |
+| tree `sync.RWMutex` on the root | a `std::shared_mutex` in `DbInner` guarding the root PageID (the root latch) |
 | node capacity = `order` entries | capacity = what fits in 4 KiB (variable, key-size dependent) |
 | keys/values are `[]byte` | keys are UTF-8 strings (compared bytewise), values are byte strings fitting one page |
 | insert splits on overflow, delete never merges | identical policy |
@@ -53,7 +53,7 @@ For every node (page) `N` at level `L`:
 - I6. Underfull nodes are legal at all times (delete never merges), down
   to and including an empty non-root leaf. An empty root leaf is the empty
   database.
-- I7. The root PageID, read under `root_latch`, always names a valid node.
+- I7. The root PageID, read under the root latch, always names a valid node.
   During a root split there is a moment when the old root's right link
   already points at the new sibling but the root PageID still names the
   old root; searches remain correct because of I2/I3 (they move right).
@@ -64,24 +64,22 @@ All operations start by locating the leaf for a target key. The descent
 follows the reference's `searchNode` loop, with pages fetched and latched
 through the buffer pool:
 
-```rust
-fn locate_leaf(key: &[u8], mode: LatchMode) -> Result<PageGuard<'_>, Error> {
-    let mut page_id = read_root_page_id();   // root_latch read guard, copied, dropped
-    loop {
-        let page = buffer_pool.fetch(page_id, mode)?;   // pin + latch (mode per operation)
-        if let Some(high) = page.high_key() && key >= high {
-            let next = page.right_link();    // move right (B-link step)
-            drop(page);                      // unlatch + unpin
-            page_id = next;
-            continue;
+```cpp
+Result<PageGuard> locate_leaf(std::span<const std::byte> key, LatchMode mode) {
+    PageId page_id = read_root_page_id();   // root latch shared lock, copied, released
+    for (;;) {
+        Result<PageGuard> fetched = buffer_pool.fetch(page_id, mode);  // pin + latch
+        if (!fetched) return fetched;       // propagate the error (BufferFull, ...)
+        PageGuard page = std::move(fetched).value();
+        if (auto high = page.high_key(); high && key >= *high) {
+            page_id = page.right_link();    // move right (B-link step)
+            continue;                       // guard destroyed: unlatch + unpin
         }
-        if page.is_leaf() {
-            return Ok(page);
+        if (page.is_leaf()) {
+            return Result<PageGuard>::ok(std::move(page));
         }
-        let child = child_page_id(&page, key);  // binary search: first separator > key
-        drop(page);                          // unlatch + unpin
-        page_id = child;
-    }
+        page_id = child_page_id(page, key);  // binary search: first separator > key
+    }                                        // guard destroyed each iteration
 }
 ```
 
@@ -109,8 +107,9 @@ Notes:
 
 1. `locate_leaf(key)` with read latches.
 2. In the leaf, binary-search the slot array for `key`.
-3. Found: copy the value bytes out of the page, drop the guard, return
-   the value. Not found: drop the guard, return `Err(Error::NotFound)`.
+3. Found: copy the value bytes out of the page, destroy the guard,
+   return the value. Not found: destroy the guard, return an error
+   result (`Error::NotFound`).
 
 The copy-out under the read latch is required: after unlatching, the page
 may be modified or evicted at any time.
@@ -162,7 +161,7 @@ reference's `Insert` / `insertIntoNode`:
      both children and returns it as the split key), then recurse to post
      the new separator one level up.
    - If the node that split was the root: **root installation**. Take
-     the `root_latch` write guard; if the current root PageID is still the
+     the root latch's exclusive lock; if the current root PageID is still the
      node that split, allocate a new root page containing one separator
      (the split key) with leftmost child = old root and second child =
      new sibling, set the meta root PageID and the in-memory root, and
@@ -177,12 +176,12 @@ procedure (section 7).
 
 ## 6. Latch protocol summary
 
-- Latches are per frame, read/write (`std::sync::RwLock`), and are
+- Latches are per frame, read/write (`std::shared_mutex`), and are
   acquired only through the buffer pool's fetch operation
-  (`04-buffer-pool.md`). A latch is held by an RAII guard value: every
-  "unlatch" in the procedures above is a guard drop, which also happens
-  automatically on error returns, so the release points of this protocol
-  cannot be skipped by an early exit.
+  (`04-buffer-pool.md`). A latch is held by an RAII guard object: every
+  "unlatch" in the procedures above is a guard destruction, which also
+  happens automatically on early error returns, so the release points
+  of this protocol cannot be skipped by an early exit.
 - At most two pages are latched simultaneously: a node and its new
   sibling during a split, and (briefly, in sequence, not nested) a node
   and the root-installation path. When two are held, they are always a
@@ -200,12 +199,13 @@ procedure (section 7).
   for siblings) and is therefore acyclic. This is the standard B-link
   argument and matches the reference's use of blocking `sync.RWMutex`.
 
-## 7. Delete (for Tx::delete)
+## 7. Delete (for Tx::delete_)
 
 1. `locate_leaf(key)` with a write latch on the leaf.
-2. Binary-search. Absent: unlatch, return `Err(Error::NotFound)`.
-   Present: remove the slot (contents become a hole; no compaction),
-   stamp LSN, mark dirty, unlatch, return `Ok(())`.
+2. Binary-search. Absent: unlatch, return an error result
+   (`Error::NotFound`). Present: remove the slot (contents become a
+   hole; no compaction), stamp LSN, mark dirty, unlatch, return
+   success.
 3. No merge, no redistribution, no parent update: separators that name the
    deleted key may remain in internal nodes as routing keys. That is
    correct — a separator is a fence, not an existence claim; the leaf
@@ -247,7 +247,7 @@ one call (no persistent cursor object in the API, R18). Internally the
 implementation may stream leaf by leaf into the result list; the result
 list is bounded by the range size, not by the database size. The
 internal cursor state carried between leaves is owned data — the last
-returned key as a `Vec<u8>` copy and the next leaf's PageID — never a
+returned key as a `std::string` copy and the next leaf's PageID — never a
 latch guard or a reference into a page, so no latch is held between
 leaves (see also `01-architecture.md` section 7).
 

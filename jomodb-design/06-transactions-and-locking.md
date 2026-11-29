@@ -3,7 +3,8 @@
 ## 1. Transaction lifecycle
 
 A transaction is created by `Db::begin`, which allocates a transaction
-ID from the `DbInner` atomic counter (`AtomicU64`) and returns a `Tx`
+ID from the `DbInner` atomic counter
+(`std::atomic<std::uint64_t>`) and returns a `Tx`
 object in state **active**. From active, exactly one terminal transition
 happens:
 
@@ -15,20 +16,23 @@ happens:
 - A no-wait lock conflict, an `Error::BufferFull` from the buffer pool,
   or an I/O error during any operation -> **aborted**, forced: the
   library performs the same steps as rollback immediately (R16), and the
-  operation that triggered the abort returns `Err(Error::TxAborted)`
-  (or the specific I/O error) instead of its normal result.
+  operation that triggered the abort returns an error result
+  (`Error::TxAborted`) (or the specific I/O error) instead of its
+  normal result.
 
 After the terminal transition the `Tx` object is inert: every method on
-it returns `Err(Error::TxNotActive)`. A `Tx` object is never reused for
-a second transaction; `Db::begin` makes a new one. If a `Tx` object is
-dropped while still active (the owner forgot to finish it), its `Drop`
-implementation rolls it back — an active transaction must never leak
-locks. Rust's `Drop` is deterministic (it runs when the value goes out
-of scope, including during panic unwinding), so this is a guarantee,
-not a best effort; the only ways a `Tx` can escape `Drop` are
-`mem::forget` and process abort, and for those `Db::close` also
-force-rolls-back every still-active transaction it knows about:
-`DbInner` keeps a registry of live transaction IDs for this purpose.
+it returns an error result (`Error::TxNotActive`). A `Tx` object is
+never reused for a second transaction; `Db::begin` makes a new one. If
+a `Tx` object is destroyed while still active (the owner forgot to
+finish it), its destructor `~Tx()` rolls it back — an active
+transaction must never leak locks. C++ destruction is deterministic
+(it runs when the object goes out of scope, including during stack
+unwinding), so this is a guarantee, not a best effort; the only ways a
+`Tx` can escape its destructor are leaking the object (a heap-allocated
+`Tx` that is never deleted) and process abort, and for those
+`Db::close` also force-rolls-back every still-active transaction it
+knows about: `DbInner` keeps a registry of live transaction IDs for
+this purpose.
 
 ## 2. The lock manager
 
@@ -50,18 +54,20 @@ key-level granularity keep the lock table simple:
 
 A hash map from key bytes to a lock entry:
 
-```rust
+```cpp
 struct LockEntry {
-    holders: Vec<(TxId, LockMode)>,   // LockMode::{Shared, Exclusive}
+    std::vector<std::pair<TxId, LockMode>> holders;  // LockMode::{Shared, Exclusive}
     // no wait queue exists — no-wait means nobody ever queues,
-    // so no Condvar is needed in the lock manager
-}
+    // so no condition variable is needed in the lock manager
+};
 ```
 
 An entry with no holders is removed from the map. The whole table is a
-`Mutex<HashMap<Vec<u8>, LockEntry>>`; grant checks and releases are
-single critical sections. Lock counts are tiny per transaction (one per
-key touched), so holder lists are small vectors scanned linearly.
+`std::unordered_map<std::string, LockEntry>` (the key string is the
+key's byte string) guarded by a `std::mutex`; grant checks and
+releases are single critical sections. Lock counts are tiny per
+transaction (one per key touched), so holder lists are small vectors
+scanned linearly.
 
 ### 2.3 Grant rule (no-wait)
 
@@ -99,10 +105,10 @@ returning the error to the caller:
    LSN is the one the rollback stamps on the pages it dirties.
 3. Rolls back its write set (section 4).
 4. Releases all its locks.
-5. Returns `Err(Error::TxAborted)` for a lock conflict (the caller is
-   told the transaction aborted, per R16), or the specific error for
-   other causes (`Error::BufferFull`, `Error::Io(..)`), with the
-   transaction equally dead.
+5. Returns an error result (`Error::TxAborted`) for a lock conflict
+   (the caller is told the transaction aborted, per R16), or the
+   specific error for other causes (`Error::BufferFull`,
+   `Error::Io`), with the transaction equally dead.
 
 The caller may then start a fresh transaction with `Db::begin` and retry
 the whole unit of work if it wishes; retry policy is the application's
@@ -125,7 +131,7 @@ recovery. Pages dirtied by rollback are stamped with the Abort record's
 LSN as described in `05-wal-and-recovery.md`.
 
 If rollback itself hits an I/O error, the transaction is still released
-(locks dropped, state = aborted) and the error is reported; recovery at
+(locks released, state = aborted) and the error is reported; recovery at
 the next open will finish the undo from the WAL, since the transaction
 has no Commit record. Correctness never depends on runtime rollback
 having succeeded.

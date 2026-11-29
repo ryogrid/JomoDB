@@ -2,11 +2,14 @@
 
 ## 1. Component map
 
-JomoDB is a single Cargo package. The library crate (`src/lib.rs`, crate
-name `jomodb`) contains the components below; the REPL client is a binary
-target of the same package (`src/bin/jomodb-cli.rs`, see
-`08-client-repl.md`), and integration tests live under `tests/`.
-Dependencies point downward only; no component reaches around a layer.
+JomoDB is a CMake project (CMake >= 3.20; the language mode is the
+C++22-era draft mode — see the toolchain policy in section 6). The
+library is one target (`jomodb`: public headers under `include/jomodb/`,
+sources under `src/`), the REPL client is an executable target of the
+same project (`jomodb-cli`, see `08-client-repl.md`), and tests are
+separate executables under `tests/`, run via CTest. All library and
+client code lives in namespace `jomodb`. Dependencies point downward
+only; no component reaches around a layer.
 
 ```
                 +-------------------------------------------+
@@ -35,23 +38,28 @@ Dependencies point downward only; no component reaches around a layer.
    files        | Disk manager                              |  02-files-and-pages.md
                 |  - DB file: positioned read/write of      |
                 |    whole pages                            |
-                |  - WAL file: append writes, sync_all      |
+                |  - WAL file: append writes, ::fsync       |
                 +-------------------------------------------+
 ```
 
-- **Disk manager**: owns the two `std::fs::File` handles. Reads and writes
-  whole 4 KiB pages at `PageID * 4096` offsets in the DB file using
-  positioned I/O (`std::os::unix::fs::FileExt::read_exact_at` /
-  `write_all_at` — safe std APIs, so positioned I/O needs no unsafe code
-  and no FFI); appends record bytes to the WAL file and syncs
-  (`File::sync_all`) on request. Contains no caching and no policy.
+- **Disk manager**: owns the two files through a small RAII file class
+  (section 7) wrapping POSIX file descriptors. Reads and writes whole
+  4 KiB pages at `PageID * 4096` offsets in the DB file using positioned
+  I/O (`::pread` / `::pwrite`); appends record bytes to the WAL file
+  (`::pwrite` at the tracked end offset — appends are serialized by the
+  log manager, so this is exactly append semantics) and syncs
+  (`::fsync`) on request. ISO C++ offers no fsync and no portable way to
+  obtain a file descriptor from `std::fstream` / `std::FILE`, so this
+  one component uses the platform C interface — not a third-party
+  library; see decision D2 in `10-open-decisions.md`. Contains no
+  caching and no policy.
 - **Log manager**: serializes WAL appends from concurrent transactions,
   assigns LSNs (byte offsets), buffers appended bytes, and flushes the WAL
   on commit and whenever the buffer pool needs to write back a dirty page
   (the WAL rule). See `05-wal-and-recovery.md`.
 - **Buffer pool**: a fixed number of frames, a page table (PageID -> frame
   index), per-frame pin counts, dirty flags, reference bits for the Clock
-  algorithm, and one `std::sync::RwLock` per frame guarding that frame's
+  algorithm, and one `std::shared_mutex` per frame guarding that frame's
   page bytes. See `04-buffer-pool.md`.
 - **B-link tree**: all tree logic. Operates only on pages obtained from the
   buffer pool, under the latch protocol of `03-b-link-tree.md`. Knows
@@ -63,8 +71,10 @@ Dependencies point downward only; no component reaches around a layer.
 - **Transaction manager**: owns `Tx` objects: their state
   (active / committed / aborted), their write sets (for undo), their lock
   lists (for release), and their prev-LSN chains (for WAL linkage).
-- **Db / Tx (public API)**: thin, thread-safe facade over the above. See
-  `07-public-api.md` and the ownership design in section 7.
+- **Db / Tx (public API)**: thin facade over the above; `Db` is safe to
+  call from multiple threads, `Tx` is not (a documented contract,
+  section 7 and `07-public-api.md` section 4). See `07-public-api.md`
+  and the ownership/RAII design in section 7.
 
 ## 2. Where each kind of state lives
 
@@ -72,37 +82,38 @@ Dependencies point downward only; no component reaches around a layer.
 |---|---|---|
 | DB file contents | disk manager | pages written only via buffer pool write-back |
 | WAL file contents | log manager | append-only, never truncated (R8) |
-| Cached pages, pins, dirty flags | buffer pool | page bytes behind one `RwLock` per frame; bookkeeping under the pool mutex |
+| Cached pages, pins, dirty flags | buffer pool | page bytes behind one `std::shared_mutex` per frame; bookkeeping under the pool mutex |
 | Root page ID, page count, format version | meta page (page 0) | cached in `DbInner` after open; root ID updates are serialized by the tree latch (section 4) |
 | Next PageID to allocate | `DbInner` (guarded by a mutex) | allocation extends the DB file; the meta page is rewritten on allocation |
 | Lock table | lock manager | guarded by the lock manager mutex |
-| Tx state, write set, held locks | the `Tx` object | a `Tx` is used by one thread at a time: its methods take `&mut self`, so the borrow checker enforces this at compile time (see `07-public-api.md`) |
-| Next transaction ID | `DbInner` (`AtomicU64`) | monotonically increasing |
+| Tx state, write set, held locks | the `Tx` object | a `Tx` is used by one thread at a time (documented contract, `07-public-api.md` section 4); `Tx` is move-only, so a transaction handle cannot be copied |
+| Next transaction ID | `DbInner` (`std::atomic<std::uint64_t>`) | monotonically increasing |
 
 ## 3. Concurrency model at a glance
 
 Three independent synchronization mechanisms, in three different scopes.
 Keeping them separate is the central design rule of JomoDB.
 
-1. **Page latches** (per frame, `std::sync::RwLock`, held for
+1. **Page latches** (per frame, `std::shared_mutex`, held for
    microseconds): protect page bytes while the tree reads or modifies
    them. Acquired and released inside a single tree operation, following
    the B-link protocol (at most two pages latched at once; see
-   `03-b-link-tree.md` section 6). Guards are RAII values: dropping the
-   guard releases the latch, including on error paths.
+   `03-b-link-tree.md` section 6). Latches are held through RAII guard
+   objects: destroying the guard releases the latch, including on error
+   paths.
 2. **Key locks** (per key, shared/exclusive, held to end of transaction):
    provide SS2PL isolation. Managed by the lock manager; acquisition is
    no-wait, so a lock request never blocks and therefore locks can never
    deadlock. See `06-transactions-and-locking.md`.
-3. **Internal mutexes** (`std::sync::Mutex`, held for single
+3. **Internal mutexes** (`std::mutex`, held for single
    data-structure updates): guard the page table / Clock hand, the lock
-   table, the log append buffer, the page allocator, and (as an
-   `RwLock`) the root pointer. These are held only for the duration of
-   one in-memory structure update, never across I/O — with one documented
-   exception: the log manager holds its mutex across the WAL write+sync
-   of a flush, because appends must not interleave (see
+   table, the log append buffer, the page allocator, and (as a
+   `std::shared_mutex`) the root pointer. These are held only for the
+   duration of one in-memory structure update, never across I/O — with
+   one documented exception: the log manager holds its mutex across the
+   WAL write+sync of a flush, because appends must not interleave (see
    `05-wal-and-recovery.md` section 4). The buffer pool's page-loading
-   wait uses a `std::sync::Condvar` paired with the pool mutex.
+   wait uses a `std::condition_variable` paired with the pool mutex.
 
 Global lock-ordering rule: a thread may acquire resources in the order
 *internal mutex -> key lock -> page latch* is **not** the rule; the actual
@@ -114,15 +125,17 @@ graph acyclic by construction: key locks never wait (no-wait), latches are
 only ever held in the B-link order (parent before child, left before
 right), and internal mutexes are leaf resources held briefly.
 
-**Mutex poisoning.** std mutexes and rwlocks become *poisoned* when a
-thread panics while holding them. JomoDB's policy: internal locks are
-held only across infallible in-memory updates (the log flush is the one
-exception, and an I/O failure there is returned as an error, not a
-panic), so poisoning can only result from a bug (an unexpected panic).
-Code therefore unwraps lock results: a poisoned internal lock is a fatal
-internal error and the process should not continue on possibly torn
-in-memory state. This is stated here so the `unwrap()`s in the storage
-layer are a deliberate policy, not carelessness.
+**Exceptions and lock guards.** `std` mutexes have no poisoning state
+(they cannot be left "poisoned" by a failure in the way some other
+standard libraries' mutexes can). All internal locks are held through
+RAII guards (`std::lock_guard`, `std::unique_lock`,
+`std::shared_lock`), so a lock is released even if an exception — in
+practice `std::bad_alloc` from an allocation — unwinds through a
+critical section. The accompanying policy: internal critical sections
+perform only non-allocating in-memory updates wherever the design
+allows (buffers are grown outside the lock), so an unwinding exception
+cannot leave a structure half-updated. Expected failures are never
+thrown at all: they are reported as `Result` errors (section 5).
 
 **No library-spawned threads.** The library never creates threads: host
 applications call `Db`/`Tx` methods from their own threads (R17). There
@@ -133,12 +146,14 @@ harness can simply use `std::thread` — see
 ## 4. The root pointer and the tree latch
 
 Following the reference implementation, a single tree-level read/write
-latch (`root_latch: RwLock<PageId>` in `DbInner`) guards the root page ID:
+latch guards the root page ID: `DbInner` holds a `PageId` together with
+a `mutable std::shared_mutex` (the root latch):
 
-- Every tree operation reads the current root page ID under a read guard
-  (held only long enough to copy the ID), then proceeds from that page.
+- Every tree operation reads the current root page ID under a shared
+  lock (held only long enough to copy the ID), then proceeds from that
+  page.
 - A root split (the only operation that changes the root page ID) takes
-  the write guard, re-checks that the root has not changed since the
+  the exclusive lock, re-checks that the root has not changed since the
   operation started, and only then installs the new root. This mirrors
   the reference implementation's `t.mutex` and its root-identity
   re-check in `Insert`.
@@ -148,13 +163,22 @@ the in-memory copy in `DbInner` is authoritative while the DB is open.
 
 ## 5. Error handling model
 
-The library reports all failures through one public error type:
-every public function returns `Result<T, Error>`, where `Error` is the
-enum defined in `07-public-api.md` section 3. Internally, components
-return the same `Result` and propagate with `?`; `std::io::Error` is
-converted into `Error::Io` (via `From`), so no second error type crosses
-a component boundary either. Nothing panics across the public API for an
-expected failure condition.
+The library reports all failures through one error taxonomy: every
+public function returns `Result<T>` (a minimal hand-written class
+template modelled on `std::expected` — a C++23 feature this design
+forgoes, restricting itself to the C++22-era feature set (GCC 13's
+C++2b build mode does provide `std::expected`; the design's feature
+ceiling is deliberate — see decision D11),
+carrying either a value or an `Error` code from the enum defined in
+`07-public-api.md` section 3. Internally, components return the same
+`Result` and propagate errors explicitly; OS errors reported by the
+disk manager (`errno`) are converted into `Error::Io`, with the
+`std::error_code` preserved inside the `Result` for diagnostics, so no
+second error type crosses a component boundary either. Nothing is
+thrown across the public API for an expected failure condition; the
+only exception that can escape a public function is
+`std::bad_alloc` (allocation failure is not representable in the error
+taxonomy — see D11).
 
 Two error classes matter for control flow and are treated specially
 throughout the design:
@@ -168,84 +192,125 @@ throughout the design:
   file unusable (see `05-wal-and-recovery.md` section 7 for the
   torn-page limitation).
 
-## 6. Rust standard library mapping
+## 6. C++ standard library mapping
 
-Everything the design needs is in std; this is the point on which the
-Rust design is simpler than a design against a younger standard library.
+Almost everything the design needs is in the standard library; the one
+exception is file I/O with sync, which ISO C++ does not provide and
+which therefore goes through the platform C interface (decision D2).
 No facility has to be verified by a spike before the architecture can
 stand on it — Phase 0 of the implementation plan is a smoke check, not a
 gate.
 
-| Design primitive | std facility |
+| Design primitive | Facility |
 |---|---|
-| Positioned read/write of whole pages | `std::os::unix::fs::FileExt::read_exact_at` / `write_all_at` on `std::fs::File` |
-| fsync / fdatasync | `File::sync_all` / `File::sync_data` (the design uses `sync_all`; see `05-wal-and-recovery.md`) |
-| Mutex / read-write latch / condition variable | `std::sync::{Mutex, RwLock, Condvar}` |
-| Atomics | `std::sync::atomic` (`AtomicU64`, `AtomicBool`) |
+| Positioned read/write of whole pages | POSIX `::pread` / `::pwrite` on a file descriptor (disk manager; D2) |
+| fsync / fdatasync | POSIX `::fsync` / `::fdatasync` (the design uses `::fsync`; see `05-wal-and-recovery.md`) |
+| Mutex / read-write latch / condition variable | `std::mutex`, `std::shared_mutex`, `std::condition_variable` |
+| Atomics | `std::atomic` (`std::atomic<std::uint64_t>`, `std::atomic<bool>`) |
 | Spawnable OS threads with shared memory | `std::thread` — used by tests and host applications only; the library spawns none |
-| Hash map, dynamic arrays, byte buffers | `HashMap`, `Vec`, `Box<[u8; PAGE_SIZE]>` |
-| CRC32 | std has no CRC; implemented by hand in the library (table-driven Castagnoli CRC-32C, ~40 lines; test vector in `09-implementation-plan.md`) |
+| Error returns | hand-written `Result<T>` over `std::variant<T, Error>` (`std::expected` is C++23, forgone under the design's feature ceiling; D11) |
+| Hash map, dynamic arrays, byte buffers | `std::unordered_map`, `std::vector`, `std::array<std::byte, PAGE_SIZE>`, `std::span` |
+| CRC32 | std has no CRC; implemented by hand in the library (table-driven Castagnoli CRC-32C, table generated by a `constexpr` function, ~40 lines; test vector in `09-implementation-plan.md`) |
 
-No external crates are used anywhere in the library (R2), and the
-library is `#![forbid(unsafe_code)]`: every facility above is a safe
-API. No mmap (R4): the disk manager uses explicit positioned reads and
-writes only. Toolchain policy: recent stable Rust, edition 2021; no
-nightly features.
+No third-party libraries are used anywhere, in the library or the
+client (R2). No mmap (R4): the disk manager uses explicit positioned
+reads and writes only. Toolchain policy: C++22 with GCC >= 13 or
+Clang >= 17, built by CMake >= 3.20; no compiler extensions are used.
+Dialect naming, stated plainly: there is no published "C++22"
+standard and GCC 13 has no `-std=c++22` flag — the C++22-era draft
+mode is C++2b, selected in CMake as `CMAKE_CXX_STANDARD 23` (which
+passes `-std=c++23` to GCC 13, its C++2b mode) with
+`CMAKE_CXX_EXTENSIONS OFF`.
 
-## 7. Ownership and lifetime design
+## 7. Ownership and RAII design
 
-Rust's ownership rules shape how the components hold each other. The
-rules below are the design; they exist so that no structure is
-self-referential and no page is ever referenced after its latch is
+C++ has no borrow checker, so ownership is expressed with RAII and the
+standard smart pointers, and the rules below are the design; they exist
+so that every heap object has exactly one owner, no structure is
+self-referential, and no page is ever touched after its latch is
 released.
 
+- **Everything is RAII.** There are no owning raw pointers and no naked
+  `new`/`delete` outside RAII wrappers (smart pointers, containers, the
+  disk manager's file class, guard objects). This is the C++ analogue
+  of the unsafe-code ban a design in a memory-safe language would
+  state: resource release is tied to scope, deterministically,
+  including on error returns and stack unwinding. Raw pointers and
+  references appear only as non-owning, scope-bound observers (for
+  example the buffer-pool pointer inside a page guard).
 - **Pages are referenced by value, never by reference.** Cross-component
-  references are `PageId` (u64) and `TxId` (u64) values, exactly as
-  stored on disk. No component stores a reference to another component's
-  page; to touch a page you fetch it from the buffer pool by ID. This
-  mirrors the on-disk design and avoids self-referential structures
-  entirely.
-- **The buffer pool owns the frames.** Frames live in a
-  `Vec<Frame>` owned by the buffer pool inside `DbInner`. Each frame
-  owns its page image as a `Box<[u8; PAGE_SIZE]>` behind the frame's
-  `RwLock`, so page bytes have exactly one owner and one latch.
-- **Latch guards are RAII.** `fetch` returns a guard object that owns
-  the `RwLock` guard plus the pin; dropping it unlatches and unpins, in
-  that order, on every path including early `?` returns. There is no
-  manual unlatch call to forget (see `04-buffer-pool.md` section 3).
+  references are `PageId` (`std::uint64_t`) and `TxId`
+  (`std::uint64_t`) values, exactly as stored on disk. No component
+  stores a pointer or reference to another component's page; to touch a
+  page you fetch it from the buffer pool by ID. This mirrors the
+  on-disk design and avoids self-referential structures entirely.
+- **The buffer pool owns the frames.** Frames are heap-allocated and
+  owned as `std::vector<std::unique_ptr<Frame>>` inside the buffer pool
+  in `DbInner`. Heap allocation is necessary, not incidental:
+  `std::shared_mutex` is neither copyable nor movable, so frames cannot
+  live directly in a `std::vector` that might reallocate; the
+  `unique_ptr` layer keeps every `Frame` at a stable address. Each
+  `Frame` holds its latch (`std::shared_mutex`) and its page image
+  (`std::array<std::byte, PAGE_SIZE>`), so page bytes have exactly one
+  owner and one latch. Frame bookkeeping (pin count, dirty flag, …)
+  lives separately, in the pool-mutex state (see
+  `04-buffer-pool.md` section 2).
+- **Latch guards are RAII.** `fetch` returns a `PageGuard` object that
+  holds the frame's latch (a `std::shared_lock` or
+  `std::unique_lock` on the frame's `std::shared_mutex`) plus the pin;
+  its destructor unlatches and unpins, in that order, on every path
+  including early error returns. There is no manual unlatch call to
+  forget (see `04-buffer-pool.md` section 3).
+- **The file class is RAII.** The disk manager's small `File` class
+  owns one POSIX file descriptor: it opens in its factory/constructor,
+  closes in its destructor, is move-only, and offers positioned
+  read/write and sync as methods returning `Result`. No descriptor is
+  ever owned by a raw `int` outside this class.
 - **The `Db` handle is a shared handle to internal state.**
-  `pub struct Db { inner: Arc<DbInner> }`, where `DbInner` holds the
-  disk manager, buffer pool, log manager, lock manager, allocator, root
-  latch, and the closed flag. All `Db` methods take `&self`; `Db` is
-  `Send + Sync` because every field of `DbInner` is internally
-  synchronized. Callers share a `Db` across threads either by reference
-  (scoped threads) or by wrapping it in their own `Arc<Db>` — the
-  internal `Arc` means `Tx` objects can also hold a handle (next point)
-  without borrowing the `Db`. See decision D12 in
-  `10-open-decisions.md` for the alternatives considered.
+  `class Db { std::shared_ptr<DbInner> inner_; … }`, where `DbInner`
+  holds the disk manager, buffer pool, log manager, lock manager,
+  allocator, root latch, and the closed flag. `Db` is a copyable
+  handle: copies share the same `DbInner`. All `Db` member functions
+  are `const` and may be called concurrently from multiple threads,
+  because every field of `DbInner` is internally synchronized — this
+  thread-safety is a documented contract (C++ has no equivalent of
+  auto-derived thread-safety traits to enforce it mechanically).
+  The internal `shared_ptr` means `Tx` objects can also hold a handle
+  (next point) without depending on the lifetime of the `Db` object
+  they were begun from. See decision D12 in `10-open-decisions.md` for
+  the alternatives considered.
 - **A `Tx` owns its state and a handle to the database.**
-  `struct Tx { db: Arc<DbInner>, state: TxState, write_set: Vec<...>,
-  locks: Vec<...>, _not_sync: PhantomData<*mut ()> }`. `Tx` is `Send`
-  (it can move to another thread) but not `Sync`: its methods take
-  `&mut self`, so concurrent use of one `Tx` from two threads is a
-  compile error rather than a runtime hazard, and no per-`Tx` mutex
-  is needed. The `PhantomData<*mut ()>` marker is what makes the
-  `!Sync` bound real: `Sync` is an auto trait derived from the
-  fields, and the plain fields above would make `Tx` automatically
-  `Sync` — the `&mut self` methods alone do not change that. A `Tx` that is
-  dropped while still active is rolled back by its `Drop`
-  implementation (see `06-transactions-and-locking.md` section 1).
-- **Scan cursors own copies, never page references.** `ScanRange`
-  materializes owned `Entry { key: String, value: Vec<u8> }` values.
-  Internally, an in-progress scan holds only its position as owned key
-  copies (the last returned key, the current leaf's `PageId`) between
-  latch acquisitions — never a guard and never a reference into a page —
-  so no latch is held while the caller (or the scan loop between
-  leaves) does other work. This matches the cursor discipline of
+  `class Tx { std::shared_ptr<DbInner> db_; TxState state_;
+  WriteSet write_set_; std::vector<Key> locks_; … }`. `Tx` is
+  **move-only**: its copy constructor and copy assignment are deleted,
+  so a transaction handle cannot be accidentally duplicated. A `Tx` is
+  **not thread-safe**: it may be moved to another thread, but it must
+  be used by one thread at a time — its member functions are non-const
+  and mutate the object, and no internal mutex is provided. Unlike in
+  a language with compile-time thread-safety traits, this is a
+  documented contract: the compiler enforces move-only copying, but it
+  cannot stop a caller from sharing a `Tx&` between threads; doing so
+  is a contract violation on the caller's side (a caller who genuinely
+  wants to share one transaction between threads wraps it in a
+  `std::mutex` itself). A `Tx` that is destroyed while still active is
+  rolled back by its destructor `~Tx()` — destruction is deterministic
+  in C++ (scope exit, including during stack unwinding), so this is a
+  guarantee, not a best effort (see
+  `06-transactions-and-locking.md` section 1).
+- **Scan cursors own copies, never page references.** `scan_range`
+  materializes owned `Entry { std::string key;
+  std::vector<std::byte> value; }` values. Internally, an in-progress
+  scan holds only its position as owned key copies (the last returned
+  key as a `std::string`, the current leaf's `PageId`) between latch
+  acquisitions — never a guard and never a pointer into a page — so no
+  latch is held while the caller (or the scan loop between leaves)
+  does other work. This matches the cursor discipline of
   `03-b-link-tree.md` section 8.
-- **`Db::close` is explicit; `Drop` is the safety net.** `close(&self)`
-  performs the full flush-and-close protocol and is idempotent
-  (`07-public-api.md` section 1). If a `Db` is dropped without
-  `close`, its `Drop` makes a best-effort attempt at the same protocol
-  and discards errors — durability guarantees are only promised through
-  `close` and through commit-time WAL syncs, never through `Drop`.
+- **`Db::close` is explicit; the destructor is the safety net.**
+  `close()` performs the full flush-and-close protocol and is
+  idempotent (`07-public-api.md` section 1). If a `Db` handle is
+  destroyed without `close`, the `DbInner` destructor (run when the
+  last `shared_ptr` goes away) makes a best-effort attempt at the same
+  protocol and discards errors — durability guarantees are only
+  promised through `close` and through commit-time WAL syncs, never
+  through destruction.

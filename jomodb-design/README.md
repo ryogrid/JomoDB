@@ -1,6 +1,6 @@
 # JomoDB — Design Documents
 
-JomoDB is a simple embedded on-disk key-value store written in Rust. Its single
+JomoDB is a simple embedded on-disk key-value store written in C++22. Its single
 container is a concurrent B-link tree whose nodes are 4 KiB disk pages, managed
 by a Clock-replacement buffer pool, with write-ahead logging (WAL) for crash
 recovery and strict two-phase locking with no-wait conflict resolution
@@ -17,23 +17,26 @@ every point that the requirements leave open is collected in
 | File | Contents |
 |---|---|
 | `00-overview-and-requirements.md` | Purpose, scope, non-goals, terminology, and the full requirement list this design answers. |
-| `01-architecture.md` | Component map, layering, ownership of state, the ownership/lifetime design, and how the pieces interact at runtime. |
+| `01-architecture.md` | Component map, layering, ownership of state, the ownership/RAII design, and how the pieces interact at runtime. |
 | `02-files-and-pages.md` | The two files (DB file, WAL file), the meta page, and the exact 4 KiB page layouts. Derives the maximum key and value sizes. |
 | `03-b-link-tree.md` | The B-link tree container: invariants, search / insert / delete / scan procedures, latch protocol, splits, root handling. Based on the reference implementation `ryogrid/bptree-with-cursor`. |
 | `04-buffer-pool.md` | Buffer pool frames, page table, pinning and latching rules, Clock victim selection, write-back and the WAL rule. |
 | `05-wal-and-recovery.md` | WAL record format, LSN assignment, commit protocol, and the recovery procedure (analysis / logical redo / logical undo). No checkpoints, no log truncation. |
 | `06-transactions-and-locking.md` | Transaction lifecycle and the SS2PL-NoWait lock manager: lock modes, no-wait abort semantics, interaction with page latches, phantom behaviour. |
-| `07-public-api.md` | The library API (`Db::open`, `Db::begin`, `Tx::put/get/delete/scan_range/commit/rollback`), the public error enum, and the thread-safety contract. |
+| `07-public-api.md` | The library API (`Db::open`, `Db::begin`, `Tx::put/get/delete_/scan_range/commit/rollback`), the public error type, and the thread-safety contract. |
 | `08-client-repl.md` | The simple client application with a REPL interface: commands, behaviour, example session. |
 | `09-implementation-plan.md` | Phased implementation plan with tasks, acceptance criteria, testing strategy, and risks. |
 | `10-open-decisions.md` | Points not fixed by the requirements, each with options, trade-offs, and a recommended default. |
 
 ## Fixed points from the requirements
 
-- Implementation language: Rust (recent stable, edition 2021). The library
-  uses only the Rust standard library — no external crates — and forbids
-  unsafe code (`#![forbid(unsafe_code)]`). The REPL client may use crates;
-  tests use std only.
+- Implementation language: C++22 (a C++22-conforming compiler: GCC >= 13 or
+  Clang >= 17), built with CMake (>= 3.20). Only the C++ standard library
+  (including the STL) is used — no third-party libraries anywhere, in the
+  library or in the client. The single exception is the platform C interface
+  (POSIX file descriptors: `::open`, `::pread`, `::pwrite`, `::fsync`) used
+  for file I/O and sync-to-disk, which ISO C++ does not provide; see decision
+  D2 in `10-open-decisions.md`.
 - Platform: x64 Linux only.
 - One database namespace; entries are (key, value) pairs; keys are unique.
 - Keys are UTF-8 strings, compared bytewise (UTF-8 byte order equals
@@ -43,8 +46,9 @@ every point that the requirements leave open is collected in
 - Storage: exactly two files — the DB file and the append-only WAL file. The
   WAL file is never truncated. No checkpoints. No mmap.
 - All access goes through transactions. Transactions run concurrently, one
-  `Tx` object per transaction, and the `Db` handle is safe to share between
-  threads (`Send + Sync`); a `Tx` is `Send` but not `Sync`.
+  `Tx` object per transaction. The `Db` handle is safe to share between
+  threads (a documented contract backed by internal synchronization); a `Tx`
+  is used by one thread at a time and is move-only.
 - Concurrency control: SS2PL-NoWait. On a lock conflict the transaction is
   aborted and rolled back immediately, and the caller is told it aborted.
   No deadlock detection (none is needed under no-wait).

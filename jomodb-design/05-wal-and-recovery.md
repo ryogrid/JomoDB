@@ -56,7 +56,7 @@ is correct because they change nothing).
 
 ## 3. Runtime logging protocol
 
-For each `tx.put` / `tx.delete`, in this order:
+For each `tx.put` / `tx.delete_`, in this order:
 
 1. Acquire the key lock (exclusive) — `06-transactions-and-locking.md`.
    On conflict the transaction aborts before anything is logged for this
@@ -72,9 +72,9 @@ For each `tx.put` / `tx.delete`, in this order:
    this record's LSN; mark the page dirty.
 
 **Commit**: append a Commit record, then flush the WAL (write +
-`File::sync_all`) up to and including the Commit record's end. Only
+`::fsync`) up to and including the Commit record's end. Only
 then report success to the caller and release locks. This is the durability point of the
-transaction: after `tx.commit()` returns `Ok(())`, the transaction's changes
+transaction: after `tx.commit()` returns success, the transaction's changes
 survive a crash, because recovery will find the Commit record and redo
 the updates.
 
@@ -100,30 +100,34 @@ logical state.
 
 ## 4. Log manager mechanics
 
-- Appends are serialized by the log mutex (`Mutex<LogState>`). The
-  mutex protects an in-memory append buffer (a `Vec<u8>`, default
-  256 KiB) and the `next_lsn` counter (the offset the next record will
-  occupy = flushed size + buffered size).
-- `append(record) -> Result<Lsn, Error>`: under the mutex, if the
+- Appends are serialized by the log mutex (a `std::mutex` guarding
+  the log state). The mutex protects an in-memory append buffer (a
+  `std::vector<std::byte>`, default 256 KiB) and the `next_lsn`
+  counter (the offset the next record will occupy = flushed size +
+  buffered size).
+- `Result<Lsn> append(record)`: under the mutex, if the
   record does not fit the buffer's free space, first write the buffer
   out (without sync) to make room — a record larger than the whole
   buffer (possible: an update record is at most ~ 21 + 1024 + 3 + 4025
   + 3 + 4025 ≈ 9 KiB, so in practice records always fit) is written
   directly. Copy the record in, return its LSN.
 - `flush_up_to(lsn)`: write out buffered bytes until the file size >=
-  the end offset of `lsn`, then sync the WAL file with
-  `File::sync_all` (fsync; `sync_data`/fdatasync would suffice for the
-  data but `sync_all` is the conservative choice and the cost
-  difference is irrelevant at this design's scale). Called (a) at
-  commit, (b) by the buffer pool before writing back a dirty page (WAL
-  rule), (c) at `Db::close`. Concurrent flushers serialize on the log
-  mutex; a flusher whose target is already durable returns immediately.
-  Holding the log mutex across write+sync is deliberate: appends must
-  not interleave with a flush, and flushes are the only long critical
-  sections in the system. Group commit (batching concurrent committers
-  into one sync) falls out naturally when committers queue on the
-  mutex, though no explicit batching logic is implemented. No FFI is
-  involved anywhere: `sync_all` is a safe std wrapper over fsync.
+  the end offset of `lsn`, then sync the WAL file with `::fsync`
+  (`::fdatasync` would suffice for the data but `::fsync` is the
+  conservative choice and the cost difference is irrelevant at this
+  design's scale). Called (a) at commit, (b) by the buffer pool before
+  writing back a dirty page (WAL rule), (c) at `Db::close`. Concurrent
+  flushers serialize on the log mutex; a flusher whose target is
+  already durable returns immediately. Holding the log mutex across
+  write+sync is deliberate: appends must not interleave with a flush,
+  and flushes are the only long critical sections in the system. Group
+  commit (batching concurrent committers into one sync) falls out
+  naturally when committers queue on the mutex, though no explicit
+  batching logic is implemented. The sync is `::fsync` on the WAL
+  file descriptor — the one place the design steps outside ISO C++
+  into the platform C interface (decision D2 in
+  `10-open-decisions.md`); everything else in the log manager is
+  standard C++.
 
 ## 5. Recovery procedure
 
@@ -221,7 +225,8 @@ principle the page's content could be rebuilt by replaying the entire
 log onto an empty tree). JomoDB does not implement that rebuild: if a
 checksum fails during normal operation, the operation returns
 `Error::Corrupt`; if it fails during recovery's redo/undo (which read
-pages through the tree), `Db::open` returns `Err(Error::Corrupt)`.
+pages through the tree), `Db::open` returns an error result
+(`Error::Corrupt`).
 Rebuilding the whole tree from the
 log as a fallback is possible future work and is noted as decision D8
 in `10-open-decisions.md`. On commodity filesystems with 4 KiB block

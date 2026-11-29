@@ -20,9 +20,9 @@ say `/data/mydb`:
   `Error::Corrupt`. (Deleting a database means deleting both files.)
 
 Neither file is ever memory-mapped (R4). All file access uses positioned
-reads and writes (`std::os::unix::fs::FileExt::read_exact_at` /
-`write_all_at`); the WAL path is formed by appending `.wal` to the DB
-path's `OsStr`. The DB file grows by whole pages
+reads and writes (`::pread` / `::pwrite` on the files' descriptors,
+through the disk manager — decision D2); the WAL path is formed by
+appending `.wal` to the DB path string. The DB file grows by whole pages
 only, when the page allocator hands out a new PageID. The WAL file grows by
 appends only and is never truncated (R8), so a byte offset in the WAL file
 is a stable, never-reused identifier for a log record — JomoDB uses the
@@ -164,14 +164,16 @@ code-point order, so this satisfies "compare keys as strings" (R18) for
 `ScanRange` ordering and for key equality. No normalization is performed:
 two different UTF-8 encodings of visually equal text are different keys
 (canonical UTF-8 encodings of the same code-point sequence are of course
-byte-identical). Keys must be valid UTF-8. At the public API this needs
-no runtime check: key parameters are `&str`, which is guaranteed valid
-UTF-8 by the type system, so malformed UTF-8 is unrepresentable for
-callers. The empty key is rejected with `Error::InvalidArgument`
-(matching the reference implementation's `ErrEmptyKey`). Keys read back
-from disk are trusted — they were written through the same validation —
-and are handled as byte strings internally, converted to `String` only
-at the API boundary.
+byte-identical). Keys must be valid UTF-8. At the public API this is a
+runtime check, not a type-level one: key parameters are
+`std::string_view`, a byte string with no UTF-8 guarantee, so the API
+validates every key (and scan bound) for UTF-8 well-formedness and
+rejects malformed input with `Error::InvalidArgument`. The empty key is
+likewise rejected with `Error::InvalidArgument` (matching the reference
+implementation's `ErrEmptyKey`). Keys read back from disk are trusted —
+they were written through the same validation — and are handled as byte
+strings internally, converted to `std::string` only at the API
+boundary.
 
 ## 5. Size limits — derivation
 
@@ -222,8 +224,8 @@ capacity above a usable size. Keys longer than 1,024 bytes are rejected
 with `Error::KeyTooLarge`.
 
 An empty value (V = 0) is legal and is distinct from the key not existing:
-`get` returns `Ok` with a zero-length value; a missing key returns
-`Err(Error::NotFound)`.
+`get` succeeds with a zero-length value; a missing key returns an error
+result with `Error::NotFound`.
 
 ## 6. Page allocation
 
@@ -234,7 +236,7 @@ An empty value (V = 0) is legal and is distinct from the key not existing:
   no-merge simplification of the reference implementation and keeps the
   allocator trivial.
 - Allocation procedure: take the allocator mutex
-  (`std::sync::Mutex` in `DbInner`), read `pageCount` as the
+  (a `std::mutex` in `DbInner`), read `pageCount` as the
   new PageID, increment it, rewrite the meta page, release the mutex. The
   new page is formatted in the buffer pool and becomes durable through the
   normal write-back path; the meta write itself is a direct positioned
