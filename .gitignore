@@ -1,17 +1,2 @@
-# Mojo build artifacts
-*.mojopkg
-.mojo_cache/
-__mojocache__/
-
-# Compiled binaries produced by `mojo build` / `mojo run`
-/jomodb-cli
-/spikes/*
-!/spikes/*.mojo
-
-# Test databases and WAL files
-*.db
-*.wal
-
-# Editor / OS noise
-*.swp
-.DS_Store
+# Rust build artifacts
+/target

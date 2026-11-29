@@ -1,0 +1,14 @@
+[package]
+name = "jomodb"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A simple embedded on-disk key-value store"
+
+[lib]
+name = "jomodb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jomodb-cli"
+path = "src/bin/jomodb-cli.rs"

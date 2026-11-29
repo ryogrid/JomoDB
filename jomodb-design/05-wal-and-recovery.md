@@ -56,7 +56,7 @@ is correct because they change nothing).
 
 ## 3. Runtime logging protocol
 
-For each `Tx.Put` / `Tx.Delete`, in this order:
+For each `tx.put` / `tx.delete`, in this order:
 
 1. Acquire the key lock (exclusive) — `06-transactions-and-locking.md`.
    On conflict the transaction aborts before anything is logged for this
@@ -71,10 +71,10 @@ For each `Tx.Put` / `Tx.Delete`, in this order:
 4. Apply the change to the tree page; stamp the page's page LSN with
    this record's LSN; mark the page dirty.
 
-**Commit**: append a Commit record, then flush the WAL (write + fsync)
-up to and including the Commit record's end. Only then report success to
-the caller and release locks. This is the durability point of the
-transaction: after `Tx.Commit` returns `Ok`, the transaction's changes
+**Commit**: append a Commit record, then flush the WAL (write +
+`File::sync_all`) up to and including the Commit record's end. Only
+then report success to the caller and release locks. This is the durability point of the
+transaction: after `tx.commit()` returns `Ok(())`, the transaction's changes
 survive a crash, because recovery will find the Commit record and redo
 the updates.
 
@@ -84,7 +84,7 @@ each stamped with a fresh page LSN — but no new WAL records are written
 for the undo itself at runtime; instead an Abort record is appended so
 recovery knows the transaction's updates must be undone if any of its
 pages reached disk). Flush policy for the Abort record: it is appended
-to the buffer but not fsynced synchronously — the WAL rule still
+to the buffer but not synced synchronously — the WAL rule still
 protects correctness, because any page dirtied by this transaction can
 only be written back after the WAL is flushed up to that page's LSN,
 which is <= the Abort record's position... with one exception: pages
@@ -100,30 +100,34 @@ logical state.
 
 ## 4. Log manager mechanics
 
-- Appends are serialized by the log mutex. The mutex protects an
-  in-memory append buffer (a byte array, default 256 KiB) and the
-  `nextLSN` counter (the offset the next record will occupy =
-  flushed size + buffered size).
-- `append(record) -> LSN`: under the mutex, if the record does not fit
-  the buffer's free space, first write the buffer out (without fsync)
-  to make room — a record larger than the whole buffer (possible: an
-  update record is at most ~ 21 + 1024 + 3 + 4025 + 3 + 4025 ≈ 9 KiB, so
-  in practice records always fit) is written directly. Copy the record
-  in, return its LSN.
-- `flushUpTo(lsn)`: write out buffered bytes until the file size >= the
-  end offset of `lsn`, then fsync the WAL file. Called (a) at commit,
-  (b) by the buffer pool before writing back a dirty page (WAL rule),
-  (c) at `Db.Close`. Concurrent flushers serialize on the log mutex; a
-  flusher whose target is already durable returns immediately. Holding
-  the log mutex across write+fsync is deliberate: appends must not
-  interleave with a flush, and flushes are the only long critical
+- Appends are serialized by the log mutex (`Mutex<LogState>`). The
+  mutex protects an in-memory append buffer (a `Vec<u8>`, default
+  256 KiB) and the `next_lsn` counter (the offset the next record will
+  occupy = flushed size + buffered size).
+- `append(record) -> Result<Lsn, Error>`: under the mutex, if the
+  record does not fit the buffer's free space, first write the buffer
+  out (without sync) to make room — a record larger than the whole
+  buffer (possible: an update record is at most ~ 21 + 1024 + 3 + 4025
+  + 3 + 4025 ≈ 9 KiB, so in practice records always fit) is written
+  directly. Copy the record in, return its LSN.
+- `flush_up_to(lsn)`: write out buffered bytes until the file size >=
+  the end offset of `lsn`, then sync the WAL file with
+  `File::sync_all` (fsync; `sync_data`/fdatasync would suffice for the
+  data but `sync_all` is the conservative choice and the cost
+  difference is irrelevant at this design's scale). Called (a) at
+  commit, (b) by the buffer pool before writing back a dirty page (WAL
+  rule), (c) at `Db::close`. Concurrent flushers serialize on the log
+  mutex; a flusher whose target is already durable returns immediately.
+  Holding the log mutex across write+sync is deliberate: appends must
+  not interleave with a flush, and flushes are the only long critical
   sections in the system. Group commit (batching concurrent committers
-  into one fsync) falls out naturally when committers queue on the
-  mutex, though no explicit batching logic is implemented.
+  into one sync) falls out naturally when committers queue on the
+  mutex, though no explicit batching logic is implemented. No FFI is
+  involved anywhere: `sync_all` is a safe std wrapper over fsync.
 
 ## 5. Recovery procedure
 
-Runs inside `OpenDB`, before the `Db` object is returned. The DB file may
+Runs inside `Db::open`, before the `Db` object is returned. The DB file may
 contain arbitrary steal/no-force state: pages of committed, uncommitted,
 and partially undone transactions, in any mix. The WAL is the only
 authority on what committed.
@@ -140,12 +144,12 @@ transaction whose Commit record is torn away is a loser). Build:
 - For undo: nothing needs to be precomputed; undo walks the log
   backwards using prev-LSN chains.
 
-Also record `validLogEnd` = offset just past the last valid record. New
-appends after recovery start at `validLogEnd` (the torn tail is simply
+Also record `valid_log_end` = offset just past the last valid record. New
+appends after recovery start at `valid_log_end` (the torn tail is simply
 overwritten by the next append — the file is not truncated as an
-operation, the write position is set to `validLogEnd`; stale bytes
+operation, the write position is set to `valid_log_end`; stale bytes
 beyond it are never read because scanning stops at the first invalid
-record, and the first append overwrites from `validLogEnd`).
+record, and the first append overwrites from `valid_log_end`).
 
 **Phase 2 — redo (forward).** Replay the log from offset 0 in order.
 For each Update record whose transaction is in `committed`, apply its
@@ -215,9 +219,10 @@ page may also have contained data whose only copy was on that page
 log is never truncated, **all** records are still present, so in
 principle the page's content could be rebuilt by replaying the entire
 log onto an empty tree). JomoDB does not implement that rebuild: if a
-checksum fails during normal operation, the operation returns `Corrupt`;
-if it fails during recovery's redo/undo (which read pages through the
-tree), `OpenDB` returns `Corrupt`. Rebuilding the whole tree from the
+checksum fails during normal operation, the operation returns
+`Error::Corrupt`; if it fails during recovery's redo/undo (which read
+pages through the tree), `Db::open` returns `Err(Error::Corrupt)`.
+Rebuilding the whole tree from the
 log as a fallback is possible future work and is noted as decision D8
 in `10-open-decisions.md`. On commodity filesystems with 4 KiB block
 sizes, single-page writes are in practice rarely torn; the design

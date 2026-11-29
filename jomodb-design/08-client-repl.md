@@ -6,11 +6,13 @@ A simple command-line client (`jomodb-cli`) that demonstrates and
 exercises the library: open a database, insert entries, fetch entries,
 delete entries, and run range scans, all from a REPL (R19). It is a
 development and smoke-test tool, not a production interface. This client
-alone may use a third-party library (R19) — see section 5.
+alone may use third-party crates (R19) — see section 5.
 
-The client links the `jomodb` library and keeps at most one `Db` open
-and at most one `Tx` active at a time (the REPL is single-threaded;
-concurrency is exercised by the library's tests, not by the REPL).
+The client is the `jomodb-cli` binary target of the JomoDB Cargo
+package (`src/bin/jomodb-cli.rs`); it links the `jomodb` library crate
+and keeps at most one `Db` open and at most one `Tx` active at a time
+(the REPL is single-threaded; concurrency is exercised by the library's
+tests, not by the REPL).
 
 ## 2. Invocation
 
@@ -18,7 +20,7 @@ concurrency is exercised by the library's tests, not by the REPL).
 jomodb-cli <dbfile>
 ```
 
-Opens (or creates) the database at `<dbfile>` via `OpenDB`, prints a
+Opens (or creates) the database at `<dbfile>` via `Db::open`, prints a
 one-line banner with the path and whether the database was created or
 recovered, and enters the REPL. On exit it closes the `Db` cleanly.
 
@@ -32,12 +34,12 @@ contain spaces: for `put`, everything after the key is the value.
 | Command | Effect |
 |---|---|
 | `begin` | start a transaction (error if one is already active) |
-| `put <key> <value...>` | `Tx.Put(key, value)`; requires an active transaction |
-| `get <key>` | `Tx.Get(key)`; prints the value, or `(not found)` |
-| `del <key>` | `Tx.Delete(key)`; prints `ok` or `(not found)` |
-| `scan <start> <end>` | `Tx.ScanRange(start, end)`; prints one `key = value` line per entry, then a count line. `scan <start>` scans to the end of the tree; `scan` alone scans everything |
-| `commit` | `Tx.Commit()` |
-| `rollback` | `Tx.Rollback()` |
+| `put <key> <value...>` | `tx.put(key, value)`; requires an active transaction |
+| `get <key>` | `tx.get(key)`; prints the value, or `(not found)` |
+| `del <key>` | `tx.delete(key)`; prints `ok` or `(not found)` |
+| `scan <start> <end>` | `tx.scan_range(start, end)`; prints one `key = value` line per entry, then a count line. `scan <start>` scans to the end of the tree; `scan` alone scans everything |
+| `commit` | `tx.commit()` |
+| `rollback` | `tx.rollback()` |
 | `help` | print the command list |
 | `quit` / `exit` | roll back any active transaction, close the DB, exit |
 
@@ -48,12 +50,13 @@ Behaviour rules:
   Without one, the REPL prints `error: no active transaction (use
   'begin')` and does not implicitly start one — the point of the tool is
   to make transaction boundaries visible.
-- Every library `Code` is printed verbatim in brackets when it is not
-  `Ok`, e.g. `put` returning an abort prints
-  `[TxAborted] transaction aborted and rolled back`. After a `TxAborted`
-  the REPL notes that no transaction is active anymore.
+- Every library error is printed by variant name in brackets when an
+  operation fails, e.g. `put` returning an abort prints
+  `[TxAborted] transaction aborted and rolled back`. After a
+  `TxAborted` the REPL notes that no transaction is active anymore.
 - If the process receives EOF (Ctrl-D) with a transaction active, it
-  rolls back before exiting, matching the library's drop semantics.
+  rolls back before exiting — explicitly, though the library's `Drop`
+  for `Tx` would do the same if the handle simply went out of scope.
 - Read-only usage is just `begin`, some `get`/`scan`, then `commit`
   (or `rollback` — equivalent for a read-only transaction).
 
@@ -98,17 +101,19 @@ jomodb> quit
 bye
 ```
 
-## 5. Third-party library allowance
+## 5. Third-party crate allowance
 
-The REPL may use a third-party library (R19); the design uses it for
-exactly one thing: line editing (history, cursor movement) at the
-prompt, e.g. a readline-style package, or Mojo's Python interoperability
-to reach Python's `readline` module. If no suitable package is available
-for the pinned Mojo version, the fallback is plain standard-library
-line input (`input()` equivalent) with no editing features — the REPL's
-command behaviour is identical either way. The library proper never
-depends on this choice. Which route to take is decision D7 in
-`10-open-decisions.md`.
+The REPL may use third-party crates (R19); the design uses exactly one:
+`rustyline`, for line editing (history, cursor movement) at the prompt.
+Unlike the situation this design originally faced — where no suitable
+readline package could be assumed to exist — `rustyline` is a mature,
+widely used crate and the client is explicitly allowed dependencies,
+so it is the default route. The fallback is plain std line input
+(`std::io::Stdin::lines`) with no editing features — the REPL's command
+behaviour is identical either way, and the client must still build and
+pass its acceptance checks in that configuration. The library proper
+never depends on this choice (and itself uses no crates at all, R2).
+Which route to take is decision D7 in `10-open-decisions.md`.
 
 ## 6. Acceptance behaviour
 

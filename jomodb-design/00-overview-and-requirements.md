@@ -3,7 +3,7 @@
 ## 1. Purpose
 
 JomoDB is an embedded, on-disk key-value store library for x64 Linux, written
-in Mojo. It stores one namespace of unique UTF-8 string keys mapped to byte
+in Rust. It stores one namespace of unique UTF-8 string keys mapped to byte
 string values, supports concurrent transactions, and survives process crashes
 through write-ahead logging. It is deliberately small: one container data
 structure (a B-link tree), one buffer pool, one lock manager, one log.
@@ -15,9 +15,11 @@ without embellishment.
 
 ### 2.1 Platform and implementation constraints
 
-- R1. Implementation language is Mojo.
-- R2. Only the Mojo standard library may be used by the library. (The REPL
-  client application is exempt and may use a third-party library.)
+- R1. Implementation language is Rust (recent stable, edition 2021).
+- R2. Only the Rust standard library may be used by the library: no external
+  crates, and the library forbids unsafe code
+  (`#![forbid(unsafe_code)]`). (The REPL client application is exempt and
+  may use crates. Tests use std only.)
 - R3. Target platform is x64 Linux only.
 - R4. mmap must not be used. All file access goes through explicit
   read/write system calls on file handles.
@@ -63,26 +65,28 @@ without embellishment.
 
 ### 2.5 Public API
 
-- R18. The library exposes the following API, with appropriate return
-  codes. Every function/method is thread-safe.
-  - `OpenDB(filepath)` — opens the database if it exists, initializes it
-    if it does not; returns a `Db` object.
-  - `Db.Begin()` — returns a `Tx` object for a new transaction.
-  - `Tx.Put(key, val)` — inserts, or overwrites the value if the key
+- R18. The library exposes the following API. Errors are reported through
+  a `Result<T, Error>` return type with a public error enum (see
+  `07-public-api.md`). The `Db` handle is thread-safe to share
+  (`Send + Sync`); a `Tx` handle is `Send` but not `Sync`.
+  - `Db::open(filepath)` — opens the database if it exists, initializes
+    it if it does not; returns a `Db` object.
+  - `Db::begin()` — returns a `Tx` object for a new transaction.
+  - `Tx::put(key, val)` — inserts, or overwrites the value if the key
     already exists.
-  - `Tx.Get(key)` — returns the value for a key.
-  - `Tx.Delete(key)` — removes a key.
-  - `Tx.ScanRange(start, end)` — returns entries in ascending key order
-    (keys compared as strings) for the scanned range. It does not need to
-    return a snapshot as of the call point.
-  - `Tx.Commit()` — commits the transaction.
-  - `Tx.Rollback()` — rolls the transaction back.
+  - `Tx::get(key)` — returns the value for a key.
+  - `Tx::delete(key)` — removes a key.
+  - `Tx::scan_range(start, end)` — returns entries in ascending key
+    order (keys compared as strings) for the scanned range. It does not
+    need to return a snapshot as of the call point.
+  - `Tx::commit()` — commits the transaction.
+  - `Tx::rollback()` — rolls the transaction back.
 
 ### 2.6 Client application
 
 - R19. A simple client application is implemented that can open a DB,
   insert one entry, fetch one entry, and run `ScanRange`, usable through a
-  REPL interface. This client alone may use a third-party library.
+  REPL interface. This client alone may use third-party crates.
 
 ## 3. Non-goals
 
@@ -102,8 +106,10 @@ implementation does not grow them by accident.
   (Splits do occur on insert.)
 - No snapshot isolation and no snapshot reads for `ScanRange` (R18).
 - No deadlock detection (R15).
-- No support for platforms other than x64 Linux, and no portability layer
-  beyond what falls out of the Mojo standard library naturally.
+- No support for platforms other than x64 Linux, and no portability layer:
+  the design uses Unix-specific standard library facilities (positioned
+  file I/O, `std::os::unix::fs::FileExt`) without abstraction, because the
+  platform is fixed by R3.
 - No encryption, no compression, no access control.
 
 ## 4. Terminology
@@ -117,8 +123,9 @@ implementation does not grow them by accident.
 - **Latch**: a short-term, per-page read/write lock that protects the
   in-memory contents of a page while an operation inspects or modifies it.
   Latches are held for the duration of one tree operation step, never for a
-  whole transaction. Latches are the Mojo analogue of the per-node
-  `sync.RWMutex` in the reference implementation.
+  whole transaction. Latches are the analogue of the per-node
+  `sync.RWMutex` in the reference implementation; in JomoDB each frame's
+  latch is a `std::sync::RwLock` (see `04-buffer-pool.md`).
 - **Lock**: a transaction-duration, per-key shared/exclusive lock granted by
   the lock manager under SS2PL. Locks and latches are different mechanisms
   and must not be conflated: latches protect physical page structure, locks

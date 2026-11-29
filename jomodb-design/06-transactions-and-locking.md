@@ -2,28 +2,33 @@
 
 ## 1. Transaction lifecycle
 
-A transaction is created by `Db.Begin`, which allocates a transaction ID
-from the `Db` atomic counter and returns a `Tx` object in state
-**active**. From active, exactly one terminal transition happens:
+A transaction is created by `Db::begin`, which allocates a transaction
+ID from the `DbInner` atomic counter (`AtomicU64`) and returns a `Tx`
+object in state **active**. From active, exactly one terminal transition
+happens:
 
-- `Tx.Commit()` -> **committed**: append the Commit record, flush the WAL
-  past it, release all locks, discard the write set.
-- `Tx.Rollback()` -> **aborted**: undo the write set (section 4), append
-  an Abort record, release all locks.
-- A no-wait lock conflict, a `BufferFull` from the buffer pool, or an I/O
-  error during any operation -> **aborted**, forced: the library performs
-  the same steps as rollback immediately (R16), and the operation that
-  triggered the abort returns `TxAborted` (or the I/O error code)
-  instead of its normal result.
+- `tx.commit()` -> **committed**: append the Commit record, flush the
+  WAL past it, release all locks, discard the write set.
+- `tx.rollback()` -> **aborted**: append an Abort record (its LSN is
+  the one the undo stamps on the pages it dirties, section 4), undo
+  the write set (section 4), release all locks.
+- A no-wait lock conflict, an `Error::BufferFull` from the buffer pool,
+  or an I/O error during any operation -> **aborted**, forced: the
+  library performs the same steps as rollback immediately (R16), and the
+  operation that triggered the abort returns `Err(Error::TxAborted)`
+  (or the specific I/O error) instead of its normal result.
 
 After the terminal transition the `Tx` object is inert: every method on
-it returns `TxNotActive`. A `Tx` object is never reused for a second
-transaction; `Db.Begin` makes a new one. If a `Tx` object is dropped
-while still active (the owner forgot to finish it), finalization rolls
-it back — an active transaction must never leak locks. (If Mojo
-finalization timing makes this unreliable in a given build, `Db.Close`
-also force-rolls-back every still-active transaction it knows about;
-`Db` keeps a registry of live `Tx` objects for this purpose.)
+it returns `Err(Error::TxNotActive)`. A `Tx` object is never reused for
+a second transaction; `Db::begin` makes a new one. If a `Tx` object is
+dropped while still active (the owner forgot to finish it), its `Drop`
+implementation rolls it back — an active transaction must never leak
+locks. Rust's `Drop` is deterministic (it runs when the value goes out
+of scope, including during panic unwinding), so this is a guarantee,
+not a best effort; the only ways a `Tx` can escape `Drop` are
+`mem::forget` and process abort, and for those `Db::close` also
+force-rolls-back every still-active transaction it knows about:
+`DbInner` keeps a registry of live transaction IDs for this purpose.
 
 ## 2. The lock manager
 
@@ -45,17 +50,18 @@ key-level granularity keep the lock table simple:
 
 A hash map from key bytes to a lock entry:
 
-```
-LockEntry {
-  holders: small list of (txnID, mode)   # mode in {S, X}
-  # no wait queue exists — no-wait means nobody ever queues
+```rust
+struct LockEntry {
+    holders: Vec<(TxId, LockMode)>,   // LockMode::{Shared, Exclusive}
+    // no wait queue exists — no-wait means nobody ever queues,
+    // so no Condvar is needed in the lock manager
 }
 ```
 
-An entry with no holders is removed from the map. The whole table is
-guarded by the lock manager mutex; grant checks and releases are single
-critical sections. Lock counts are tiny per transaction (one per key
-touched), so holder lists are simple arrays scanned linearly.
+An entry with no holders is removed from the map. The whole table is a
+`Mutex<HashMap<Vec<u8>, LockEntry>>`; grant checks and releases are
+single critical sections. Lock counts are tiny per transaction (one per
+key touched), so holder lists are small vectors scanned linearly.
 
 ### 2.3 Grant rule (no-wait)
 
@@ -84,19 +90,21 @@ waits cannot deadlock (R15).
 ## 3. Abort semantics (R16)
 
 When any operation of an active transaction cannot proceed — lock
-conflict, `BufferFull`, I/O error — the library, before returning the
-error code to the caller:
+conflict, `Error::BufferFull`, I/O error — the library, before
+returning the error to the caller:
 
 1. Marks the transaction aborted (no further operations will run).
-2. Rolls back its write set (section 4).
-3. Appends an Abort record (section 5 of `05-wal-and-recovery.md` for
-   the flush discipline).
+2. Appends an Abort record (section 5 of `05-wal-and-recovery.md` for
+   the flush discipline). This comes before the undo: the record's
+   LSN is the one the rollback stamps on the pages it dirties.
+3. Rolls back its write set (section 4).
 4. Releases all its locks.
-5. Returns `TxAborted` for a lock conflict (the caller is told the
-   transaction aborted, per R16), or the specific error code for other
-   causes (`BufferFull`, `IoError`), with the transaction equally dead.
+5. Returns `Err(Error::TxAborted)` for a lock conflict (the caller is
+   told the transaction aborted, per R16), or the specific error for
+   other causes (`Error::BufferFull`, `Error::Io(..)`), with the
+   transaction equally dead.
 
-The caller may then start a fresh transaction with `Db.Begin` and retry
+The caller may then start a fresh transaction with `Db::begin` and retry
 the whole unit of work if it wishes; retry policy is the application's
 business, the library never retries internally.
 
@@ -128,7 +136,7 @@ The two mechanisms meet at one rule, already stated in
 `01-architecture.md`: **the key lock is acquired before the tree
 operation starts; the tree operation then works with latches only.**
 
-Order inside `Tx.Put(key, val)`:
+Order inside `tx.put(key, val)`:
 
 1. Validate arguments (key/value size, UTF-8) — no locks needed.
 2. Lock manager: request X lock on `key`. Denied -> abort path.

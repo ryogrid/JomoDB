@@ -1,7 +1,7 @@
 # JomoDB
 
-A simple embedded on-disk key-value store written in [Mojo](https://mojolang.org/),
-for x86-64 Linux.
+A simple embedded on-disk key-value store written in
+[Rust](https://www.rust-lang.org/), for x86-64 Linux.
 
 JomoDB stores key/value pairs in a single namespace on top of a
 concurrent B-link tree whose nodes are 4 KiB pages, managed by a
@@ -17,9 +17,10 @@ Implementation in progress, following the phase plan in
 [`jomodb-design/09-implementation-plan.md`](jomodb-design/09-implementation-plan.md);
 progress is tracked in [`TODO.md`](TODO.md).
 
-- Phase 0 (Mojo standard library verification) is complete except
-  the thread-spawning route for tests, which is deferred to Phase 4 —
-  see [`PHASE0-NOTES.md`](PHASE0-NOTES.md).
+- The design was redone for Rust in November 2026. An earlier start
+  in Mojo was retired after its Phase 0 (the Mojo standard library
+  has no thread-spawning API, no read-write lock and no condition
+  variable); that attempt remains in the git history.
 - The library itself is not implemented yet.
 
 ## Design
@@ -33,16 +34,18 @@ Key design points:
 
 - Keys are UTF-8 strings up to 1,024 bytes; values up to 4,025 bytes
   (1,978 bytes guaranteed for any key on any leaf).
-- Public API: `OpenDB`, `Db.Begin`, `Tx.Put`, `Tx.Get`, `Tx.Delete`,
-  `Tx.ScanRange`, `Tx.Commit`, `Tx.Rollback` — every call returns a
-  status code, and every function is thread-safe.
+- Public API: `Db::open`, `Db::begin`, `Tx::put`, `Tx::get`,
+  `Tx::delete`, `Tx::scan_range`, `Tx::commit`, `Tx::rollback` —
+  fallible calls return `Result`, and the database handle is safe to
+  share across threads.
 - Concurrency control: SS2PL-NoWait. A transaction that hits a lock
-  conflict is rolled back immediately and reports `TxAborted`.
-- Mojo standard library only; no `mmap`.
+  conflict is rolled back immediately and reports an error.
+- Rust standard library only for the library; no external crates,
+  no `unsafe` code, no `mmap`.
 
 ## Requirements
 
-- Mojo 1.2.0 (pinned)
+- Recent stable Rust (edition 2021)
 - x86-64 Linux
 
 ## Known limitations (by design)
@@ -50,8 +53,8 @@ Key design points:
 - The WAL file grows without bound (no truncation, no checkpoints).
 - A torn database page after a power loss is detected by checksum but
   cannot be repaired from the logical WAL; opening such a database
-  reports `Corrupt`.
-- `ScanRange` may observe phantoms under concurrent writers (no
+  fails with a corruption error.
+- `scan_range` may observe phantoms under concurrent writers (no
   snapshot is provided).
 
 ## License

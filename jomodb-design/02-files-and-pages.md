@@ -2,7 +2,7 @@
 
 ## 1. The two files
 
-JomoDB creates exactly two files (R7). Given the path passed to `OpenDB`,
+JomoDB creates exactly two files (R7). Given the path passed to `Db::open`,
 say `/data/mydb`:
 
 | File | Path | Contents |
@@ -10,16 +10,19 @@ say `/data/mydb`:
 | DB file | `/data/mydb` (the path itself) | an array of 4 KiB pages; page `n` at byte offset `n * 4096` |
 | WAL file | `/data/mydb` + `.wal` | the append-only write-ahead log (R8) |
 
-`OpenDB` behaviour:
+`Db::open` behaviour:
 
 - Neither file exists: create both, initialize the DB file with a meta page
   and one empty leaf page as the initial root, and create an empty WAL file.
 - Both files exist: open them and run recovery (`05-wal-and-recovery.md`).
 - Exactly one of the two exists: this is an inconsistent state (a crash
   between the two creations, or a partially deleted database). Return
-  `Corrupt`. (Deleting a database means deleting both files.)
+  `Error::Corrupt`. (Deleting a database means deleting both files.)
 
-Neither file is ever memory-mapped (R4). The DB file grows by whole pages
+Neither file is ever memory-mapped (R4). All file access uses positioned
+reads and writes (`std::os::unix::fs::FileExt::read_exact_at` /
+`write_all_at`); the WAL path is formed by appending `.wal` to the DB
+path's `OsStr`. The DB file grows by whole pages
 only, when the page allocator hands out a new PageID. The WAL file grows by
 appends only and is never truncated (R8), so a byte offset in the WAL file
 is a stable, never-reused identifier for a log record — JomoDB uses the
@@ -161,10 +164,14 @@ code-point order, so this satisfies "compare keys as strings" (R18) for
 `ScanRange` ordering and for key equality. No normalization is performed:
 two different UTF-8 encodings of visually equal text are different keys
 (canonical UTF-8 encodings of the same code-point sequence are of course
-byte-identical). Keys must be valid UTF-8; `Put`/`Get`/`Delete` validate
-and return `InvalidArgument` for malformed UTF-8. The empty key is rejected
-with `InvalidArgument` (matching the reference implementation's
-`ErrEmptyKey`).
+byte-identical). Keys must be valid UTF-8. At the public API this needs
+no runtime check: key parameters are `&str`, which is guaranteed valid
+UTF-8 by the type system, so malformed UTF-8 is unrepresentable for
+callers. The empty key is rejected with `Error::InvalidArgument`
+(matching the reference implementation's `ErrEmptyKey`). Keys read back
+from disk are trusted — they were written through the same validation —
+and are handled as byte strings internally, converted to `String` only
+at the API boundary.
 
 ## 5. Size limits — derivation
 
@@ -192,8 +199,9 @@ From this, three numbers define the value size limit:
   in a rightmost leaf (HK = 0): `V <= 4026 - 1 - 0 = 4025`.
 - **Per-operation limit:** a `Put` is legal iff
   `V <= 4026 - K - HK` for the leaf it lands in. The implementation checks
-  the simpler sufficient condition below and returns `ValueTooLarge` when
-  it fails; it never splits a value across pages (R13).
+  the simpler sufficient condition below and returns
+  `Error::ValueTooLarge` when it fails; it never splits a value across
+  pages (R13).
 - **Guaranteed capacity: 1,978 bytes.** With `MAX_KEY_SIZE = 1024`, the
   worst legal case is K = 1024 and HK = 1024, giving
   `V <= 4026 - 1024 - 1024 = 1978`. Therefore:
@@ -209,12 +217,13 @@ From this, three numbers define the value size limit:
 minimum internal-node fanout acceptable (an internal page of maximum-size
 separators still holds `(4096 - 64) / (2 + 10 + 1024) = 3` separators plus
 the leftmost child — low but legal; typical keys are far shorter, e.g.
-32-byte keys give a fanout of about 96); and it makes the guaranteed value
+32-byte keys give a fanout of about 91); and it makes the guaranteed value
 capacity above a usable size. Keys longer than 1,024 bytes are rejected
-with `KeyTooLarge`.
+with `Error::KeyTooLarge`.
 
 An empty value (V = 0) is legal and is distinct from the key not existing:
-`Get` returns `Ok` with a zero-length value.
+`get` returns `Ok` with a zero-length value; a missing key returns
+`Err(Error::NotFound)`.
 
 ## 6. Page allocation
 
@@ -224,7 +233,8 @@ An empty value (V = 0) is legal and is distinct from the key not existing:
   therefore grows monotonically, by one page per split. This matches the
   no-merge simplification of the reference implementation and keeps the
   allocator trivial.
-- Allocation procedure: take the allocator mutex, read `pageCount` as the
+- Allocation procedure: take the allocator mutex
+  (`std::sync::Mutex` in `DbInner`), read `pageCount` as the
   new PageID, increment it, rewrite the meta page, release the mutex. The
   new page is formatted in the buffer pool and becomes durable through the
   normal write-back path; the meta write itself is a direct positioned

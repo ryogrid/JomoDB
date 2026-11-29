@@ -8,7 +8,7 @@ specifies invariants and each operation.
 
 ## 1. From the in-memory reference to disk pages
 
-| Reference (Go, in-memory) | JomoDB (Mojo, on-disk) |
+| Reference (Go, in-memory) | JomoDB (Rust, on-disk) |
 |---|---|
 | `Node` object | one 4 KiB page (layout in `02-files-and-pages.md`) |
 | `*Node` pointer | PageID (u64); 0 = none |
@@ -16,8 +16,8 @@ specifies invariants and each operation.
 | `children []*Node` | child PageIDs in internal cells (slot 0 = leftmost child) |
 | `rightLink *Node` | `rightLink` PageID in the page header |
 | `highKey []byte` (nil = none) | high key bytes after the header; length 0 = none |
-| per-node `sync.RWMutex` | per-frame page latch in the buffer pool |
-| tree `sync.RWMutex` on the root | `rootLatch` guarding the root PageID in `Db` |
+| per-node `sync.RWMutex` | per-frame page latch in the buffer pool: a `std::sync::RwLock` over the frame's page image, held through an RAII guard |
+| tree `sync.RWMutex` on the root | `root_latch: std::sync::RwLock<PageId>` guarding the root PageID in `DbInner` |
 | node capacity = `order` entries | capacity = what fits in 4 KiB (variable, key-size dependent) |
 | keys/values are `[]byte` | keys are UTF-8 strings (compared bytewise), values are byte strings fitting one page |
 | insert splits on overflow, delete never merges | identical policy |
@@ -53,7 +53,7 @@ For every node (page) `N` at level `L`:
 - I6. Underfull nodes are legal at all times (delete never merges), down
   to and including an empty non-root leaf. An empty root leaf is the empty
   database.
-- I7. The root PageID, read under `rootLatch`, always names a valid node.
+- I7. The root PageID, read under `root_latch`, always names a valid node.
   During a root split there is a moment when the old root's right link
   already points at the new sibling but the root PageID still names the
   old root; searches remain correct because of I2/I3 (they move right).
@@ -64,17 +64,25 @@ All operations start by locating the leaf for a target key. The descent
 follows the reference's `searchNode` loop, with pages fetched and latched
 through the buffer pool:
 
-```
-locateLeaf(key) -> (leafPageID, leafFrame write- or read-latched)
-  pageID = readRootPageID()            # under rootLatch read latch, copied, released
-  loop:
-    frame = bufferPool.fetch(pageID)   # pin + latch (mode per operation)
-    if frame.highKey exists and key >= frame.highKey:
-        next = frame.rightLink         # move right (B-link step)
-        unlatch+unpin(frame); pageID = next; continue
-    if frame is leaf: return frame
-    child = childPageID(frame, key)    # binary search: first separator > key
-    unlatch+unpin(frame); pageID = child
+```rust
+fn locate_leaf(key: &[u8], mode: LatchMode) -> Result<PageGuard<'_>, Error> {
+    let mut page_id = read_root_page_id();   // root_latch read guard, copied, dropped
+    loop {
+        let page = buffer_pool.fetch(page_id, mode)?;   // pin + latch (mode per operation)
+        if let Some(high) = page.high_key() && key >= high {
+            let next = page.right_link();    // move right (B-link step)
+            drop(page);                      // unlatch + unpin
+            page_id = next;
+            continue;
+        }
+        if page.is_leaf() {
+            return Ok(page);
+        }
+        let child = child_page_id(&page, key);  // binary search: first separator > key
+        drop(page);                          // unlatch + unpin
+        page_id = child;
+    }
+}
 ```
 
 Notes:
@@ -91,28 +99,30 @@ Notes:
   mode during insert/delete descent only if the implementation chooses
   the conservative variant; the specified protocol latches internal pages
   in read mode during descent for all operations, because splits are
-  handled bottom-up after the leaf operation (section 5), exactly as in
-  the reference's recursive `insertIntoNode`, which releases the parent
-  latch before recursing and re-acquires it to post the separator.
+  handled bottom-up after the leaf operation (section 5), as in the
+  reference — but where the reference's recursive `insertIntoNode`
+  posts the separator into the parent while unwinding, this design
+  posts it by re-descent from the root (section 5, step 4), so no
+  parent latch is held or re-acquired on the way up.
 
-## 4. Search (for Tx.Get)
+## 4. Search (for Tx::get)
 
-1. `locateLeaf(key)` with read latches.
+1. `locate_leaf(key)` with read latches.
 2. In the leaf, binary-search the slot array for `key`.
-3. Found: copy the value bytes out of the page, unlatch, return the value.
-   Not found: unlatch, return `NotFound`.
+3. Found: copy the value bytes out of the page, drop the guard, return
+   the value. Not found: drop the guard, return `Err(Error::NotFound)`.
 
 The copy-out under the read latch is required: after unlatching, the page
 may be modified or evicted at any time.
 
-## 5. Insert (for Tx.Put)
+## 5. Insert (for Tx::put)
 
 The transaction layer has already acquired the exclusive key lock and
 appended the WAL update record (see `06-transactions-and-locking.md` for
 ordering) before the tree is touched. The tree procedure mirrors the
 reference's `Insert` / `insertIntoNode`:
 
-1. `locateLeaf(key)` with a **write** latch on the leaf (internal pages
+1. `locate_leaf(key)` with a **write** latch on the leaf (internal pages
    read-latched during descent, released as in section 3).
 2. Binary-search the leaf.
    - Key present: overwrite the value in place if the new value fits the
@@ -152,7 +162,7 @@ reference's `Insert` / `insertIntoNode`:
      both children and returns it as the split key), then recurse to post
      the new separator one level up.
    - If the node that split was the root: **root installation**. Take
-     `rootLatch` for writing; if the current root PageID is still the
+     the `root_latch` write guard; if the current root PageID is still the
      node that split, allocate a new root page containing one separator
      (the split key) with leftmost child = old root and second child =
      new sibling, set the meta root PageID and the in-memory root, and
@@ -167,8 +177,12 @@ procedure (section 7).
 
 ## 6. Latch protocol summary
 
-- Latches are per frame, read/write, and are acquired only through the
-  buffer pool's fetch operation (`04-buffer-pool.md`).
+- Latches are per frame, read/write (`std::sync::RwLock`), and are
+  acquired only through the buffer pool's fetch operation
+  (`04-buffer-pool.md`). A latch is held by an RAII guard value: every
+  "unlatch" in the procedures above is a guard drop, which also happens
+  automatically on error returns, so the release points of this protocol
+  cannot be skipped by an early exit.
 - At most two pages are latched simultaneously: a node and its new
   sibling during a split, and (briefly, in sequence, not nested) a node
   and the root-installation path. When two are held, they are always a
@@ -186,25 +200,25 @@ procedure (section 7).
   for siblings) and is therefore acyclic. This is the standard B-link
   argument and matches the reference's use of blocking `sync.RWMutex`.
 
-## 7. Delete (for Tx.Delete)
+## 7. Delete (for Tx::delete)
 
-1. `locateLeaf(key)` with a write latch on the leaf.
-2. Binary-search. Absent: unlatch, return `NotFound`. Present: remove the
-   slot (contents become a hole; no compaction), stamp LSN, mark dirty,
-   unlatch, return `Ok`.
+1. `locate_leaf(key)` with a write latch on the leaf.
+2. Binary-search. Absent: unlatch, return `Err(Error::NotFound)`.
+   Present: remove the slot (contents become a hole; no compaction),
+   stamp LSN, mark dirty, unlatch, return `Ok(())`.
 3. No merge, no redistribution, no parent update: separators that name the
    deleted key may remain in internal nodes as routing keys. That is
    correct — a separator is a fence, not an existence claim; the leaf
    search decides existence. (The reference implementation behaves the
    same way.)
 
-## 8. Range scan (for Tx.ScanRange)
+## 8. Range scan (for Tx::scan_range)
 
 `ScanRange(start, end)` returns entries with `start <= key < end`, in
 ascending key order. An empty `end` means "to the end of the tree" (see
 decision D6 in `10-open-decisions.md` for the end-bound convention).
 
-1. `locateLeaf(start)` with read latches.
+1. `locate_leaf(start)` with read latches.
 2. From that leaf, collect cells with `key >= start` (and `key < end`),
    copying key and value bytes out under the leaf's read latch.
 3. While the last collected key may not be the end of the range — i.e.
@@ -231,7 +245,11 @@ as under SS2PL with key locks generally.
 Cursor: the scan is materialized into a list of entries and returned in
 one call (no persistent cursor object in the API, R18). Internally the
 implementation may stream leaf by leaf into the result list; the result
-list is bounded by the range size, not by the database size.
+list is bounded by the range size, not by the database size. The
+internal cursor state carried between leaves is owned data — the last
+returned key as a `Vec<u8>` copy and the next leaf's PageID — never a
+latch guard or a reference into a page, so no latch is held between
+leaves (see also `01-architecture.md` section 7).
 
 ## 9. Structural modification (SMO) summary
 

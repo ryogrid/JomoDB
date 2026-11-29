@@ -4,16 +4,16 @@ Progress is tracked here. The design documents under `jomodb-design/`
 are the specification; `jomodb-design/09-implementation-plan.md` is the
 phase plan this list follows.
 
-## Phase 0 — Mojo standard library verification
+The project was originally designed for Mojo and restarted in Rust in
+November 2026 (design redone for Rust; the Mojo Phase 0 results remain
+in the git history at commit `a0232846`).
 
-- [x] Set up the Mojo 1.2.0 toolchain and verify it runs
-- [x] Spike: file I/O (open modes, seek, positioned write, read back, file size)
-- [x] Spike: fsync via `std.ffi` on the public `FileHandle.handle` fd
-- [x] Spike: `BlockingSpinLock` mutex and `Atomic` counters
-- [x] Spike: hand-written CRC-32C against the standard test vector
-- [x] Record findings in `PHASE0-NOTES.md`, spikes under `spikes/`
-- [ ] Thread spawning for tests: no stdlib API in Mojo 1.2.0 — settle the route in Phase 4 (see `PHASE0-NOTES.md` item 4); the plan's 8-thread mutex counter test rides on this. This deferral re-scopes the Phase 0 gate in `09-implementation-plan.md` and is recorded here for the project owner
-- [ ] Owner confirmation: the FFI-to-libc reading of the "standard library only" constraint (open decisions D1/D2)
+## Phase 0 — Rust environment
+
+- [x] Set up the Rust toolchain (stable, edition 2021) and verify it runs
+- [x] Cargo project skeleton (library + `jomodb-cli` binary, `#![forbid(unsafe_code)]` in the library)
+- [x] Smoke test: `File::sync_all` / `sync_data`, `RwLock` / `Condvar`, 8-thread `Mutex` counter via `std::thread`, hand-written CRC-32C against the standard test vector
+- [x] Record the toolchain and smoke results in `PHASE0-NOTES.md`
 
 ## Phase 1 — Storage skeleton (single-threaded)
 
@@ -21,7 +21,7 @@ phase plan this list follows.
 - [ ] Disk manager: DB file page read/write; WAL raw append + flush primitives
 - [ ] Buffer pool: page table, pin/unpin, fetch/newPage, Clock victim selection, dirty write-back (no-op WAL flush hook for now)
 - [ ] Page allocator and meta page
-- [ ] `OpenDB` create path and plain open path (no recovery yet)
+- [ ] `Db::open` create path and plain open path (no recovery yet)
 - [ ] Unit tests: page round-trips, Clock order under scripted access, create/close/reopen identity, checksum catches a flipped byte
 
 ## Phase 2 — B-link tree (single-threaded)
@@ -34,23 +34,21 @@ phase plan this list follows.
 
 ## Phase 3 — WAL and transactions (single-threaded)
 
-- [ ] Log manager: record encode/decode, append buffer, LSN assignment, `flushUpTo`, commit flush
+- [ ] Log manager: record encode/decode, append buffer, LSN assignment, `flush_up_to`, commit flush
 - [ ] Wire buffer-pool write-back to the WAL rule (replace the Phase 1 hook)
 - [ ] Lock manager (key S/X locks, grant rule, release-all) and `Tx` write sets
-- [ ] Public API: `Put/Get/Delete/ScanRange/Commit/Rollback` with return codes and forced-abort plumbing
+- [ ] Public API: `put/get/delete/scan_range/commit/rollback` with `Result`-based errors and forced-abort plumbing
 - [ ] Runtime rollback from the write set; Abort records
-- [ ] Recovery (analysis / redo / undo) called from `OpenDB`
+- [ ] Recovery (analysis / redo / undo) called from `Db::open`
 - [ ] Tests: interleaved transactions on one thread; kill -9 crash harness vs committed-prefix model (hundreds of seeds); rollback correctness incl. multiple writes to the same key in one transaction
 
 ## Phase 4 — Concurrency hardening
 
-- [ ] Audit shared structures against the concurrency model (no internal mutex held across I/O or latch/lock acquisition)
-- [ ] Settle the thread-spawning route for tests (Phase 0 leftover)
-- [ ] Multithreaded stress test with retries and a serializability check via per-key version counters
+- [ ] Audit shared structures against the concurrency model (no internal lock held across I/O or latch/lock acquisition)
+- [ ] Multithreaded stress test (`std::thread`) with retries and a serializability check via per-key version counters
 - [ ] Contention behaviour test (no-wait aborts are prompt, wall-clock bounded)
 - [ ] Buffer-pool fetch storms under concurrency
-- [ ] Run the stress suite under `mojo build --sanitize thread` (confirmed available in Phase 0)
-- [ ] Acceptance: stress suite passes 100 consecutive runs; invariant checker clean after each run
+- [ ] Acceptance: stress suite passes 100 consecutive runs; invariant checker clean after each run (neither ThreadSanitizer nor Miri is available on stable Rust — both need nightly — so acceptance rests on the stress suite and the invariant checker; a Miri pass is an optional extra)
 
 ## Phase 5 — REPL client and end-to-end tests
 
@@ -65,4 +63,5 @@ phase plan this list follows.
 
 ## Housekeeping
 
-- [x] Replace the placeholder `.gitignore` (Rust template) with a Mojo one
+- [x] Redo the design for Rust; retire the Mojo spikes; replace `PHASE0-NOTES.md` with the Rust Phase 0 record
+- [x] Replace `.gitignore` with a Rust one
