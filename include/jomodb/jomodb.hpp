@@ -7,19 +7,21 @@
 // `jomodb-design/09-implementation-plan.md`; progress is tracked in
 // `TODO.md`.
 //
-// Phase 1 surface: the error taxonomy and `Result` (07-public-api.md
-// section 3), and `Db::open` / `Db::close` with the `Options` struct
-// (decision D4). The transaction API (`Db::begin`, `Tx`) lands in
-// Phase 3.
+// Surface: the error taxonomy and `Result` (07-public-api.md
+// section 3), `Db::open` / `Db::close` with the `Options` struct
+// (decision D4), and the transaction API (`Db::begin`, `Tx`).
 
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <variant>
+#include <vector>
 
 namespace jomodb {
 
@@ -141,6 +143,57 @@ struct Options {
 };
 
 struct DbInner;
+struct TxState;
+
+// One entry of a `Tx::scan_range` result: an owned key/value copy.
+struct Entry {
+    std::string key;
+    std::vector<std::byte> value;
+};
+
+// A transaction (06-transactions-and-locking.md, 07-public-api.md
+// section 2). Move-only; not thread-safe — distinct Tx objects are
+// fully independent and are the intended unit of parallelism.
+// Destroying a still-active Tx rolls it back.
+class Tx {
+  public:
+    Tx(Tx&& other) noexcept;
+    Tx& operator=(Tx&& other) noexcept;
+    Tx(const Tx&) = delete;
+    Tx& operator=(const Tx&) = delete;
+    ~Tx();  // rolls back if still active
+
+    // Inserts or overwrites. On a no-wait lock conflict the
+    // transaction is rolled back and Error::TxAborted is returned.
+    Result<void> put(std::string_view key,
+                     std::span<const std::byte> val);
+    // The value stored for `key` (an owned copy), or
+    // Error::NotFound; the transaction continues either way unless
+    // the key lock conflicts (Error::TxAborted).
+    Result<std::vector<std::byte>> get(std::string_view key);
+    // Removes `key`. Error::NotFound if it did not exist (the
+    // transaction continues). Spelled with a trailing underscore:
+    // `delete` is a C++ keyword (decision D14).
+    Result<void> delete_(std::string_view key);
+    // All entries with start <= key < end, ascending. An empty
+    // `end` means no upper bound; an empty `start` scans from the
+    // first key (decision D6).
+    Result<std::vector<Entry>> scan_range(std::string_view start,
+                                          std::string_view end);
+    // Appends the Commit record and flushes the WAL past it — the
+    // durability point — then releases all locks.
+    Result<void> commit();
+    // Appends an Abort record, undoes the write set, releases all
+    // locks.
+    Result<void> rollback();
+
+  private:
+    friend class Db;
+    Tx(std::shared_ptr<DbInner> inner, std::unique_ptr<TxState> state);
+
+    std::shared_ptr<DbInner> inner_;  // keeps DbInner alive
+    std::unique_ptr<TxState> state_;
+};
 
 // The database handle: a small copyable handle over shared internal
 // state (decision D12). All member functions are const and
@@ -156,6 +209,11 @@ class Db {
     Db(Db&& other) noexcept;
     Db& operator=(Db&& other) noexcept;
     ~Db();
+
+    // Starts a transaction (07 section 2). Always succeeds on an
+    // open, healthy Db; Error::DbClosed on a closed one,
+    // Error::Io once a WAL failure has poisoned the Db.
+    Result<Tx> begin() const;
 
     // Flush and close the database (decision D3). Idempotent: calling
     // it twice returns success.

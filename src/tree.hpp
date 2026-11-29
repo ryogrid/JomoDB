@@ -30,6 +30,13 @@
 
 namespace jomodb {
 
+// A key parameter of the public API shape (07-public-api.md;
+// 02 section 4): non-empty unless `allow_empty` (the open scan
+// bounds of decision D6), at most kMaxKeySize bytes, valid UTF-8.
+// Shared by the tree layer and the transaction layer, which must
+// reject the same arguments before taking any lock.
+Result<void> validate_key_arg(std::string_view key, bool allow_empty);
+
 class Tree {
   public:
     explicit Tree(DbInner& inner) : inner_(inner) {}
@@ -37,12 +44,32 @@ class Tree {
     // The value stored for `key` (an owned copy), or
     // Error::NotFound.
     Result<std::vector<std::byte>> get(std::string_view key);
-    // Inserts or overwrites (03 section 5).
+
+    // The transaction layer's before-image read (05 section 3,
+    // step 2): the key's current value (nullopt = the key does not
+    // exist) plus the length of the high key of the leaf the key
+    // lands in, which the per-operation value limit of 02 section 5
+    // is computed against.
+    struct Lookup {
+        std::optional<std::vector<std::byte>> value;
+        std::size_t high_key_length = 0;
+    };
+    Result<Lookup> lookup(std::string_view key);
+
+    // Inserts or overwrites (03 section 5). Every page the
+    // operation dirties is stamped with `stamp` as its page LSN
+    // (never lowered: a page keeps the newest stamp whose change
+    // it carries), so the buffer pool's WAL rule can order the
+    // write-back after the corresponding log record (05 section 3,
+    // step 4). The stamp is the record's END offset (its LSN +
+    // its length): flush_up_to is byte-prefix (05 section 4), so
+    // only an end offset makes flush_up_to(page LSN) cover the
+    // record itself. The transaction-less caller passes 0.
     Result<void> put(std::string_view key,
-                     std::span<const std::byte> value);
+                     std::span<const std::byte> value, Lsn stamp = 0);
     // Removes `key`; Error::NotFound if it did not exist. No merge,
-    // no redistribution (03 section 7).
-    Result<void> erase(std::string_view key);
+    // no redistribution (03 section 7). `stamp` is as in put().
+    Result<void> erase(std::string_view key, Lsn stamp = 0);
 
     struct Entry {
         std::string key;
@@ -85,7 +112,7 @@ class Tree {
     // `leaf` is consumed (both split pages are unlatched before the
     // posting re-descent begins).
     Result<void> split_leaf(PageGuard leaf,
-                            const std::vector<LeafData>& merged);
+                            const std::vector<LeafData>& merged, Lsn stamp);
     // The multi-page form of split_leaf, used when no two-way
     // split position fits: `merged` is partitioned into the groups
     // delimited by `starts` (group g = merged[starts[g],
@@ -95,13 +122,14 @@ class Tree {
                                   const std::vector<LeafData>& merged,
                                   const std::vector<std::size_t>& starts,
                                   const std::vector<std::byte>& old_high,
-                                  PageId old_right);
+                                  PageId old_right, Lsn stamp);
     // Splits the write-latched internal node `node` at `level` so
     // that it holds the merged separator sequence `merged`, then
     // posts the separator that moves up.
     Result<void> split_internal(PageGuard node,
                                 const std::vector<SepData>& merged,
-                                PageId leftmost_child, std::uint16_t level);
+                                PageId leftmost_child, std::uint16_t level,
+                                Lsn stamp);
     // The multi-page form of split_internal: `starts` delimits
     // separator groups as in the partition function (group g =
     // merged[starts[g], starts[g + 1] - 1); the separator at
@@ -112,21 +140,21 @@ class Tree {
                                       std::uint16_t level,
                                       const std::vector<std::size_t>& starts,
                                       const std::vector<std::byte>& old_high,
-                                      PageId old_right);
+                                      PageId old_right, Lsn stamp);
     // Posts the separator (split_key -> new_page) for the node
     // `split_page` that split at `split_level` (03 section 5,
     // step 4): by root installation if that node is still the root,
     // otherwise by a coupled re-descent to its parent.
     Result<void> post_separator(std::vector<std::byte> split_key,
                                 PageId new_page, PageId split_page,
-                                std::uint16_t split_level);
+                                std::uint16_t split_level, Lsn stamp);
     // Prepares a new root above `split_page` and installs it via
     // the root latch. Returns ok(true) if installed, ok(false) if
     // the root changed meanwhile (the prepared page is then
     // unreachable, exactly as 03 section 5 prescribes).
     Result<bool> install_root(const std::vector<std::byte>& split_key,
                               PageId new_page, PageId split_page,
-                              std::uint16_t split_level);
+                              std::uint16_t split_level, Lsn stamp);
 
     DbInner& inner_;
 };

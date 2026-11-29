@@ -145,6 +145,18 @@ The caller may then start a fresh transaction with `Db::begin` and retry
 the whole unit of work if it wishes; retry policy is the application's
 business, the library never retries internally.
 
+Tree errors during `Put`/`Delete` take the same abort path. This
+includes a separator posting that fails after the triggering key was
+already inserted into its leaf, and the residual `Error::ValueTooLarge`
+of `03-b-link-tree.md` section 5 (a value that passed the per-operation
+limit but whose split has no fitting placement). Because the
+operation's write-set entry — with its before-image — is appended
+before the apply (`05-wal-and-recovery.md` section 3, step 3), the
+rollback undoes the partial application: a partially applied operation
+never survives as a silent success. (Rule settled in Phase 3; it is
+what makes the Phase 2 split machinery's error returns safe to
+propagate.)
+
 ## 4. Runtime rollback (undo)
 
 The transaction's write set is the in-memory list of (key, before-image)

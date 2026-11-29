@@ -370,7 +370,22 @@ Result<T> fail_like(const Result<U>& r) {
     return Result<T>::error(r.error(), r.error_code());
 }
 
+// Stamps the page's LSN (never lowering it: a page keeps the
+// newest LSN whose change it carries) and marks the frame dirty.
+// Every page a mutating operation dirties goes through here, so
+// the buffer pool's WAL rule can order its write-back after the
+// corresponding log record (05 section 3, step 4).
+void stamp_dirty(PageGuard& guard, Lsn stamp) {
+    TreePage view(guard.bytes());
+    if (stamp > view.page_lsn()) view.set_page_lsn(stamp);
+    guard.mark_dirty();
+}
+
 }  // namespace
+
+Result<void> validate_key_arg(std::string_view key, bool allow_empty) {
+    return validate_key(key, allow_empty);
+}
 
 // ------------------------------------------------------------------
 // Descent (03 section 3)
@@ -446,12 +461,34 @@ Result<std::vector<std::byte>> Tree::get(std::string_view key) {
     return Result<std::vector<std::byte>>::error(Error::NotFound);
 }
 
+Result<Tree::Lookup> Tree::lookup(std::string_view key) {
+    auto valid = validate_key(key, /*allow_empty=*/false);
+    if (!valid) return fail_like<Lookup>(valid);
+    if (inner_.is_closed()) {
+        return Result<Lookup>::error(Error::DbClosed);
+    }
+    const auto key_bytes = as_bytes(key);
+    auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
+                       LatchMode::kRead);
+    if (!leaf) return fail_like<Lookup>(leaf);
+    PageGuard guard = std::move(leaf).value();
+    TreePage view(guard.bytes());
+    Lookup out;
+    out.high_key_length = view.high_key_length();
+    const std::size_t pos = leaf_lower_bound(view, key_bytes);
+    if (pos < view.cell_count() &&
+        compare_bytes(view.leaf_cell(pos).key, key_bytes) == 0) {
+        out.value = to_bytes(view.leaf_cell(pos).value);
+    }
+    return Result<Lookup>::ok(std::move(out));
+}
+
 // ------------------------------------------------------------------
 // Insert (03 section 5)
 // ------------------------------------------------------------------
 
 Result<void> Tree::put(std::string_view key,
-                       std::span<const std::byte> value) {
+                       std::span<const std::byte> value, Lsn stamp) {
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return valid;
     if (value.size() > kAbsoluteMaxValueSize) {
@@ -496,16 +533,16 @@ Result<void> Tree::put(std::string_view key,
             const bool inserted =
                 view.insert_leaf_cell(pos, key_bytes, value);
             if (!inserted) return Result<void>::error(Error::Corrupt);
-            guard.mark_dirty();
+            stamp_dirty(guard, stamp);
             return Result<void>::ok();
         }
         auto merged = read_leaf_cells(view);
         merged[pos].value = to_bytes(value);
-        return split_leaf(std::move(guard), merged);
+        return split_leaf(std::move(guard), merged, stamp);
     }
 
     if (view.insert_leaf_cell(pos, key_bytes, value)) {
-        guard.mark_dirty();
+        stamp_dirty(guard, stamp);
         return Result<void>::ok();
     }
     // Does not fit even after compaction: split with the merged
@@ -513,11 +550,12 @@ Result<void> Tree::put(std::string_view key,
     auto merged = read_leaf_cells(view);
     merged.insert(merged.begin() + static_cast<std::ptrdiff_t>(pos),
                   LeafData{to_bytes(key_bytes), to_bytes(value)});
-    return split_leaf(std::move(guard), merged);
+    return split_leaf(std::move(guard), merged, stamp);
 }
 
 Result<void> Tree::split_leaf(PageGuard leaf,
-                              const std::vector<LeafData>& merged) {
+                              const std::vector<LeafData>& merged,
+                              Lsn stamp) {
     TreePage view(leaf.bytes());
     const std::vector<std::byte> old_high = to_bytes(view.high_key());
     const PageId old_right = view.right_link();
@@ -530,7 +568,7 @@ Result<void> Tree::split_leaf(PageGuard leaf,
         const auto starts = partition_leaf(merged, old_high.size());
         if (!starts) return Result<void>::error(Error::ValueTooLarge);
         return split_leaf_chain(std::move(leaf), merged, *starts, old_high,
-                                old_right);
+                                old_right, stamp);
     }
     const std::size_t p = *pos;
 
@@ -554,7 +592,7 @@ Result<void> Tree::split_leaf(PageGuard leaf,
                 return Result<void>::error(Error::Corrupt);
             }
         }
-        sibling.mark_dirty();
+        stamp_dirty(sibling, stamp);
     }
     // The leaf keeps the lower half; its high key becomes the split
     // key (the first key of the sibling).
@@ -570,14 +608,15 @@ Result<void> Tree::split_leaf(PageGuard leaf,
                 return Result<void>::error(Error::Corrupt);
             }
         }
-        leaf.mark_dirty();
+        stamp_dirty(leaf, stamp);
     }
     // Both pages are published through the right link before the
     // separator exists (I7-style reasoning); unlatch both, then post
     // the separator by re-descent.
     sibling = PageGuard{};
     leaf = PageGuard{};
-    return post_separator(split_key, sibling_id, leaf_id, /*split_level=*/0);
+    return post_separator(split_key, sibling_id, leaf_id, /*split_level=*/0,
+                          stamp);
 }
 
 // ------------------------------------------------------------------
@@ -586,10 +625,10 @@ Result<void> Tree::split_leaf(PageGuard leaf,
 
 Result<void> Tree::post_separator(std::vector<std::byte> split_key,
                                   PageId new_page, PageId split_page,
-                                  std::uint16_t split_level) {
+                                  std::uint16_t split_level, Lsn stamp) {
     if (inner_.root_page_id() == split_page) {
         auto installed =
-            install_root(split_key, new_page, split_page, split_level);
+            install_root(split_key, new_page, split_page, split_level, stamp);
         if (!installed) return fail_like<void>(installed);
         if (installed.value()) return Result<void>::ok();
         // The root changed meanwhile: fall through and post by the
@@ -612,18 +651,19 @@ Result<void> Tree::post_separator(std::vector<std::byte> split_key,
     }
     // Separator slots start at 1 (slot 0 is the pseudo-cell).
     if (view.insert_internal_cell(idx + 1, as_bytes(split_key), new_page)) {
-        guard.mark_dirty();
+        stamp_dirty(guard, stamp);
         return Result<void>::ok();
     }
     seps.insert(seps.begin() + static_cast<std::ptrdiff_t>(idx),
                 SepData{split_key, new_page});
-    return split_internal(std::move(guard), seps, leftmost, target_level);
+    return split_internal(std::move(guard), seps, leftmost, target_level,
+                          stamp);
 }
 
 Result<void> Tree::split_internal(PageGuard node,
                                   const std::vector<SepData>& merged,
                                   PageId leftmost_child,
-                                  std::uint16_t level) {
+                                  std::uint16_t level, Lsn stamp) {
     TreePage view(node.bytes());
     const std::vector<std::byte> old_high = to_bytes(view.high_key());
     const PageId old_right = view.right_link();
@@ -634,7 +674,8 @@ Result<void> Tree::split_internal(PageGuard node,
         const auto starts = partition_internal(merged, old_high.size());
         if (!starts) return Result<void>::error(Error::Corrupt);
         return split_internal_chain(std::move(node), merged, leftmost_child,
-                                    level, *starts, old_high, old_right);
+                                    level, *starts, old_high, old_right,
+                                    stamp);
     }
     const std::size_t m = *mid;
     const std::vector<std::byte> up_key = merged[m].key;
@@ -662,7 +703,7 @@ Result<void> Tree::split_internal(PageGuard node,
                 return Result<void>::error(Error::Corrupt);
             }
         }
-        sibling.mark_dirty();
+        stamp_dirty(sibling, stamp);
     }
     // The node keeps the separators before the moved-up one; its
     // high key becomes the moved-up separator's key.
@@ -680,18 +721,18 @@ Result<void> Tree::split_internal(PageGuard node,
                 return Result<void>::error(Error::Corrupt);
             }
         }
-        node.mark_dirty();
+        stamp_dirty(node, stamp);
     }
     sibling = PageGuard{};
     node = PageGuard{};
-    return post_separator(up_key, sibling_id, node_id, level);
+    return post_separator(up_key, sibling_id, node_id, level, stamp);
 }
 
 Result<void> Tree::split_leaf_chain(PageGuard leaf,
                                     const std::vector<LeafData>& merged,
                                     const std::vector<std::size_t>& starts,
                                     const std::vector<std::byte>& old_high,
-                                    PageId old_right) {
+                                    PageId old_right, Lsn stamp) {
     const PageId leaf_id = leaf.page_id();
     const std::size_t groups = starts.size() - 1;
     // A chain partition has at least two groups by construction;
@@ -724,7 +765,7 @@ Result<void> Tree::split_leaf_chain(PageGuard leaf,
                 return Result<void>::error(Error::Corrupt);
             }
         }
-        guard.mark_dirty();
+        stamp_dirty(guard, stamp);
     }
     // The leaf keeps group 0.
     {
@@ -738,13 +779,13 @@ Result<void> Tree::split_leaf_chain(PageGuard leaf,
                 return Result<void>::error(Error::Corrupt);
             }
         }
-        leaf.mark_dirty();
+        stamp_dirty(leaf, stamp);
     }
     leaf = PageGuard{};
     // Post one separator per new sibling, in key order.
     for (std::size_t g = 1; g < groups; ++g) {
         auto posted = post_separator(merged[starts[g]].key, ids[g], leaf_id,
-                                     /*split_level=*/0);
+                                     /*split_level=*/0, stamp);
         if (!posted) return posted;
     }
     return Result<void>::ok();
@@ -754,7 +795,7 @@ Result<void> Tree::split_internal_chain(
     PageGuard node, const std::vector<SepData>& merged,
     PageId leftmost_child, std::uint16_t level,
     const std::vector<std::size_t>& starts,
-    const std::vector<std::byte>& old_high, PageId old_right) {
+    const std::vector<std::byte>& old_high, PageId old_right, Lsn stamp) {
     const PageId node_id = node.page_id();
     const std::size_t groups = starts.size() - 1;
     // A chain partition has at least two groups by construction;
@@ -792,7 +833,7 @@ Result<void> Tree::split_internal_chain(
                 return Result<void>::error(Error::Corrupt);
             }
         }
-        guard.mark_dirty();
+        stamp_dirty(guard, stamp);
     }
     // The node keeps group 0 under the first cut separator's key.
     {
@@ -810,14 +851,14 @@ Result<void> Tree::split_internal_chain(
                 return Result<void>::error(Error::Corrupt);
             }
         }
-        node.mark_dirty();
+        stamp_dirty(node, stamp);
     }
     node = PageGuard{};
     // Post each cut separator, in key order; each points at the
     // page of the group that follows it.
     for (std::size_t g = 0; g + 1 < groups; ++g) {
         auto posted = post_separator(merged[starts[g + 1] - 1].key, ids[g + 1],
-                                     node_id, level);
+                                     node_id, level, stamp);
         if (!posted) return posted;
     }
     return Result<void>::ok();
@@ -825,7 +866,7 @@ Result<void> Tree::split_internal_chain(
 
 Result<bool> Tree::install_root(const std::vector<std::byte>& split_key,
                                 PageId new_page, PageId split_page,
-                                std::uint16_t split_level) {
+                                std::uint16_t split_level, Lsn stamp) {
     auto allocated = inner_.allocate_page();
     if (!allocated) return fail_like<bool>(allocated);
     const PageId root_id = allocated.value();
@@ -841,7 +882,7 @@ Result<bool> Tree::install_root(const std::vector<std::byte>& split_key,
             !view.insert_internal_cell(1, as_bytes(split_key), new_page)) {
             return Result<bool>::error(Error::Corrupt);
         }
-        guard.mark_dirty();
+        stamp_dirty(guard, stamp);
     }
     guard = PageGuard{};  // the root latch is held only for the swap
     auto swapped = inner_.swap_root_page_id(split_page, root_id);
@@ -853,7 +894,7 @@ Result<bool> Tree::install_root(const std::vector<std::byte>& split_key,
 // Delete (03 section 7)
 // ------------------------------------------------------------------
 
-Result<void> Tree::erase(std::string_view key) {
+Result<void> Tree::erase(std::string_view key, Lsn stamp) {
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return valid;
     if (inner_.is_closed()) return Result<void>::error(Error::DbClosed);
@@ -869,7 +910,7 @@ Result<void> Tree::erase(std::string_view key) {
         return Result<void>::error(Error::NotFound);
     }
     view.erase_cell(pos);  // the content becomes a hole; no merge
-    guard.mark_dirty();
+    stamp_dirty(guard, stamp);
     return Result<void>::ok();
 }
 

@@ -16,6 +16,7 @@ namespace jomodb {
 
 using PageId = std::uint64_t;
 using Lsn = std::uint64_t;
+using TxId = std::uint64_t;
 
 // Fixed constants (02-files-and-pages.md section 5). kMaxKeySize and
 // kMaxValueSize are API-contract constants and live in the public

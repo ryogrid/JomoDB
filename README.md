@@ -28,8 +28,16 @@ progress is tracked in [`TODO.md`](TODO.md).
   transaction-less layer: descent with move-right and latch
   coupling, insert with splits and separator posting by re-descent,
   root installation, delete without merge, and range scans.
-  WAL logging and the transaction API land in Phase 3, so the
-  library is not yet usable end-to-end.
+- Phase 3 (WAL and transactions) is implemented: the log manager
+  with its durable-watermark flush discipline, the WAL rule wired
+  into buffer-pool write-back, page LSN stamping, the striped key
+  lock manager, the transaction API (`Db::begin`,
+  `Tx::put/get/delete_/scan_range/commit/rollback`) with runtime
+  rollback from the write set, and recovery in `Db::open`
+  (analysis, redo, per-key undo) that ignores a torn WAL tail.
+  Single-threaded semantics are complete and covered by unit,
+  recovery, and kill -9 crash-harness tests; concurrent use of one
+  `Db` from multiple threads is Phase 4.
 
 ## Design
 

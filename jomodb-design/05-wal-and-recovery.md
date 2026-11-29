@@ -69,7 +69,20 @@ For each `tx.put` / `tx.delete_`, in this order:
    to the transaction's in-memory write set (key + before-image) for
    runtime rollback.
 4. Apply the change to the tree page; stamp the page's page LSN with
-   this record's LSN; mark the page dirty.
+   this record's end offset (see the convention note below); mark
+   the page dirty.
+
+Page LSN convention: the stamp is the record's **end** offset (its
+LSN + its length), not the LSN itself. Section 4's `flush_up_to` is
+byte-prefix — it makes durable the bytes up to its argument — so
+`flush_up_to(page LSN)` covers the page's last record only if the
+stamp is that record's end. The same convention applies to the
+Abort record whose stamp the rollback below uses, and to the
+stamps recovery's redo/undo apply in section 5. (Clarified during
+the Phase 3 implementation: with a start-offset stamp, a page
+could be written back while its last record was still only in the
+log buffer, and a crash would lose the record but keep the page —
+an uncommitted change recovery could never undo.)
 
 **Commit**: append a Commit record, then flush the WAL (write +
 `::fsync`) up to and including the Commit record's end. Only
@@ -89,8 +102,9 @@ protects correctness, because any page dirtied by this transaction can
 only be written back after the WAL is flushed up to that page's LSN,
 which is <= the Abort record's position... with one exception: pages
 dirtied by the *undo* carry fresh page LSNs that have no records. Those
-page LSNs are set to the LSN of the transaction's Abort record (stamped
-before the undo begins), so the WAL rule forces the Abort record out
+page LSNs are set to the transaction's Abort record's end offset (the
+page LSN convention above; the record is appended before the undo
+begins), so the WAL rule forces the Abort record out
 before any undo-dirtied page. If a crash loses both the Abort record and
 the undo (neither reached disk), the DB file still shows the
 transaction's original updates and no Abort record — recovery then
@@ -277,8 +291,9 @@ still only appear at the very end of the durable prefix, and any
 transaction whose Commit record is torn away is a loser). Build:
 
 - `committed`: set of transaction IDs with a Commit record.
-- For undo: nothing needs to be precomputed; undo walks the log
-  backwards using prev-LSN chains.
+- `losers`: the remaining transaction IDs that have Update records.
+  Undo's per-key facts are collected during the redo pass below,
+  not here.
 
 Also record `valid_log_end` = offset just past the last valid record. New
 appends after recovery start at `valid_log_end` (the torn tail is simply
@@ -299,28 +314,44 @@ committed transaction that touched it — write-write order between
 transactions is the order their updates appear in the log, which under
 SS2PL is consistent with commit order for conflicting writes.
 
-**Phase 3 — undo (backward).** For each transaction not in `committed`
-that has Update records (a loser — crashed mid-flight, or aborted at
-runtime with its Abort record present or lost), walk its prev-LSN chain
-from its last record backwards and apply each Update record's
-before-image through the tree (restore the old value, or delete the key
-if the before-image kind is "did not exist"). Transactions with an Abort
-record are undone the same way (runtime rollback may not have reached
-disk). Undo is also idempotent at the logical level: before-images are
-absolute values.
+**Phase 3 — undo (per key).** For each key that no committed
+transaction ever wrote, restore the before-image of the **first**
+Update record for that key in the log (restore the old value, or
+delete the key if the before-image kind is "did not exist"). The
+redo pass collects both facts (the committed-key set, and each
+loser-written key's first before-image) on its way through. Keys
+with a committed writer are already final after phase 2 and are
+not touched here. Undo is idempotent at the logical level:
+before-images are absolute values.
 
-Order note: redo runs before undo. If a loser's stolen page overwrote a
-winner's value on disk, redo restores the winner's value from its
-after-image, and undo then restores the loser's before-image — which,
-under SS2PL, is exactly the value the loser saw when it wrote, i.e. the
-winner's value if the winner committed before the loser wrote, or an
-older value if the loser wrote first (in which case the winner could not
-have written the key until the loser ended, so no winner after-image for
-that key exists later in the log than the loser's write... the two
-phases therefore cannot fight: for any key, the final state is the
-after-image of the last committed writer, or the pre-transaction value
-if the last writer was a loser). After phase 3, the tree's logical
-content equals exactly the committed transactions' effects.
+Why per key, and not the textbook prev-LSN chain walk: a loser's
+before-image is the value it saw when it wrote, which is final
+only if nothing committed a later write to that key. For a loser
+that crashed mid-flight that is guaranteed — it held its locks to
+the crash, so no later write to its keys exists. But a loser that
+**aborted at runtime** released its locks when it ended: later
+transactions could (and did) write its keys and commit, and its
+before-images are stale for exactly those keys. Walking its chain
+after redo and applying its before-images would clobber those
+committed values. (This correction comes from the Phase 3 crash
+harness, which produced exactly that interleaving: a rolled-back
+transaction's key, rewritten and committed by a later transaction,
+was erased by chain-walking undo.) The per-key rule reaches the
+same final state as the chain walk wherever the chain walk is
+correct, because for a key with no committed writer, every
+writer's before-image chains back to the first update's
+before-image — the pre-history value — through the runtime
+rollbacks SS2PL forces between successive writers.
+
+Order note: redo runs before undo, and the two cannot fight. If a
+loser's stolen page overwrote a winner's value on disk, redo
+restores the winner's value from its after-image; undo then only
+touches keys with no committed writer at all, restoring their
+pre-history value regardless of what the disk held. For any key,
+the final state is the after-image of the last committed writer,
+or the pre-history value if there is none. After phase 3, the
+tree's logical content equals exactly the committed transactions'
+effects.
 
 **Crash during recovery:** recovery performs no WAL writes and its tree
 changes are ordinary dirty pages. A crash mid-recovery loses some of

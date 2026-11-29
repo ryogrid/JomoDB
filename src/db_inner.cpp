@@ -1,8 +1,12 @@
 #include "db_inner.hpp"
 
+#include <algorithm>
 #include <utility>
+#include <vector>
 
 #include <fcntl.h>
+
+#include "recovery.hpp"
 
 namespace jomodb {
 namespace {
@@ -30,15 +34,20 @@ Result<void> check_options(const Options& options) {
 }  // namespace
 
 DbInner::DbInner(DiskManager&& disk_manager, std::size_t frame_count,
-                 MetaPage meta, std::string path)
+                 MetaPage meta, std::string path, Lsn log_start,
+                 std::uint64_t tx_id_seed)
     : disk(std::move(disk_manager)),
+      log(disk, log_start),
       pool(disk, frame_count,
-           // Phase 1 WAL-flush hook: a no-op (09 Phase 1). Phase 3
-           // replaces this with the log manager's flush_up_to.
-           [](Lsn) { return Result<void>::ok(); }),
+           // The WAL rule (04 section 5): before a dirty page is
+           // written back, the WAL is flushed up to the page's LSN.
+           // The lambda only runs on write-back, after construction
+           // has completed and `log` exists.
+           [this](Lsn lsn) { return log.flush_up_to(lsn); }),
       path_(std::move(path)),
       meta_(meta),
-      root_id_(meta.root_page_id) {}
+      root_id_(meta.root_page_id),
+      next_tx_id_(tx_id_seed) {}
 
 DbInner::~DbInner() {
     if (!closed_.load()) {
@@ -106,7 +115,8 @@ Result<std::shared_ptr<DbInner>> DbInner::create(const std::string& path,
     DiskManager disk_manager(std::move(db_file).value(),
                              std::move(wal_file).value(), /*wal_end=*/0);
     auto inner = std::make_shared<DbInner>(std::move(disk_manager),
-                                           options.frame_count, meta, path);
+                                           options.frame_count, meta, path,
+                                           /*log_start=*/0, /*tx_id_seed=*/1);
     return Result<std::shared_ptr<DbInner>>::ok(std::move(inner));
 }
 
@@ -177,17 +187,81 @@ Result<std::shared_ptr<DbInner>> DbInner::open_existing(
                                                        wal_size.error_code());
     }
 
+    // Recovery phase 1 — analysis (05 section 5): scan the WAL,
+    // verify CRCs, find the committed set, the losers, and the end
+    // of the valid prefix (the torn tail after it is ignored and
+    // will be overwritten by the next append).
+    auto analysis = analyze_wal(wal_file.value(), wal_size.value());
+    if (!analysis) {
+        return Result<std::shared_ptr<DbInner>>::error(analysis.error(),
+                                                       analysis.error_code());
+    }
+    // The valid prefix is about to become the log manager's
+    // starting watermark (written and flushed): sync the file once
+    // so that claim is durable before recovery trusts it.
+    auto wal_synced = wal_file.value().sync();
+    if (!wal_synced) {
+        return Result<std::shared_ptr<DbInner>>::error(
+            wal_synced.error(), wal_synced.error_code());
+    }
+    // Transaction IDs must never repeat while their records are in
+    // the never-truncated WAL: seed past both the meta counter and
+    // the largest ID the log mentions.
+    const std::uint64_t tx_id_seed =
+        std::max(meta.next_tx_id, analysis.value().max_tx_id + 1);
+
     DiskManager disk_manager(std::move(db_file).value(),
-                             std::move(wal_file).value(), wal_size.value());
-    auto inner = std::make_shared<DbInner>(std::move(disk_manager),
-                                           options.frame_count, meta, path);
+                             std::move(wal_file).value(),
+                             analysis.value().valid_log_end);
+    auto inner = std::make_shared<DbInner>(
+        std::move(disk_manager), options.frame_count, meta, path,
+        analysis.value().valid_log_end, tx_id_seed);
+
+    // Recovery phases 2–3 — redo committed after-images, undo
+    // losers (05 section 5). A checksum failure during replay is a
+    // torn DB page: Error::Corrupt (05 section 7).
+    auto recovered = run_recovery(*inner, analysis.value());
+    if (!recovered) {
+        return Result<std::shared_ptr<DbInner>>::error(
+            recovered.error(), recovered.error_code());
+    }
     return Result<std::shared_ptr<DbInner>>::ok(std::move(inner));
 }
 
 Result<void> DbInner::write_meta_locked() {
+    // Keep the persisted counter fresh from the live one, so a
+    // reopen resumes past every ID handed out so far (the WAL scan
+    // at open is the other, dominant term of the seed).
+    meta_.next_tx_id = next_tx_id_.load();
     PageImage image;
     encode_meta_page(meta_, image);
     return disk.write_page(kMetaPageId, image);
+}
+
+void DbInner::register_tx(TxState* state) {
+    std::lock_guard<std::mutex> lock(registry_mutex_);
+    registry_.insert(state);
+}
+
+void DbInner::unregister_tx(TxState* state) {
+    std::lock_guard<std::mutex> lock(registry_mutex_);
+    registry_.erase(state);
+}
+
+void DbInner::force_rollback_all() {
+    std::vector<TxState*> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(registry_mutex_);
+        snapshot.assign(registry_.begin(), registry_.end());
+    }
+    for (TxState* state : snapshot) {
+        if (state->phase == TxState::Phase::kActive) {
+            // Best-effort, like ~Tx: close proceeds regardless, and
+            // recovery finishes any incomplete undo (06 section 4).
+            auto aborted = abort_transaction(*state);
+            (void)aborted;
+        }
+    }
 }
 
 Result<PageId> DbInner::allocate_page() {
@@ -241,6 +315,10 @@ Result<void> DbInner::close() {
     std::lock_guard<std::mutex> lock(close_mutex_);
     if (close_attempted_) return Result<void>::ok();
     close_attempted_ = true;
+
+    // Force-roll-back first, while the tree and the WAL are still
+    // usable (07 section 1); only then is the Db marked closed.
+    force_rollback_all();
     closed_.store(true);
 
     Result<void> first_error = Result<void>::ok();
@@ -248,7 +326,9 @@ Result<void> DbInner::close() {
     if (!flushed && first_error) first_error = flushed;
     auto synced = disk.sync_db();
     if (!synced && first_error) first_error = synced;
-    auto wal_flushed = disk.wal_flush();
+    // Flush and sync the WAL through the log manager: everything
+    // appended up to next_lsn becomes durable.
+    auto wal_flushed = log.flush_up_to(log.next_lsn());
     if (!wal_flushed && first_error) first_error = wal_flushed;
     disk.close_files();
     return first_error;

@@ -31,6 +31,19 @@ Result<std::uint64_t> DiskManager::wal_append(
     return Result<std::uint64_t>::ok(offset);
 }
 
+Result<void> DiskManager::wal_write_at(std::uint64_t offset,
+                                       std::span<const std::byte> data) {
+    auto written = wal_file_.write_at(offset, data);
+    if (!written) return written;
+    if (offset + data.size() > wal_end_) wal_end_ = offset + data.size();
+    return Result<void>::ok();
+}
+
+Result<void> DiskManager::wal_read_at(std::uint64_t offset,
+                                      std::span<std::byte> out) const {
+    return wal_file_.read_at(offset, out);
+}
+
 Result<void> DiskManager::wal_flush() { return wal_file_.sync(); }
 
 void DiskManager::close_files() {

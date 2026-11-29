@@ -21,7 +21,12 @@ add_library(jomodb
   src/disk_manager.cpp
   src/buffer_pool.cpp
   src/db_inner.cpp
-  src/tree.cpp)
+  src/tree.cpp
+  src/log_record.cpp
+  src/log_manager.cpp
+  src/lock_manager.cpp
+  src/recovery.cpp
+  src/tx.cpp)
 target_include_directories(jomodb PUBLIC include)
 
 add_executable(jomodb-cli src/cli/main.cpp)
@@ -32,11 +37,24 @@ add_executable(jomodb-smoke tests/smoke.cpp)
 target_link_libraries(jomodb-smoke PRIVATE jomodb)
 add_test(NAME smoke COMMAND jomodb-smoke)
 
-# Phase 1 unit tests. They exercise internal components (page layer,
-# disk manager, buffer pool, DbInner), so they also see src/.
-foreach(test_name page disk buffer_pool db tree)
+# Unit tests. They exercise internal components (page layer, disk
+# manager, buffer pool, DbInner, log/lock managers, recovery), so
+# they also see src/.
+foreach(test_name page disk buffer_pool db tree log lock tx recovery)
   add_executable(jomodb-${test_name}-test tests/${test_name}_test.cpp)
   target_include_directories(jomodb-${test_name}-test PRIVATE src)
   target_link_libraries(jomodb-${test_name}-test PRIVATE jomodb)
   add_test(NAME ${test_name} COMMAND jomodb-${test_name}-test)
 endforeach()
+
+# Crash harness (Phase 3): a helper process runs transactions
+# against a database and is killed with SIGKILL at random points;
+# the driver reopens the database and checks the committed-prefix
+# model. The helper is a separate executable so the kill is real.
+add_executable(jomodb-crash-helper tests/crash_helper.cpp)
+target_include_directories(jomodb-crash-helper PRIVATE src)
+target_link_libraries(jomodb-crash-helper PRIVATE jomodb)
+add_executable(jomodb-crash-test tests/crash_test.cpp)
+target_include_directories(jomodb-crash-test PRIVATE src)
+target_link_libraries(jomodb-crash-test PRIVATE jomodb)
+add_test(NAME crash COMMAND jomodb-crash-test)

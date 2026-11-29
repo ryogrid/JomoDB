@@ -36,13 +36,13 @@ commit `a0232846`, the Rust design at commit `0ac1dbcd`).
 
 ## Phase 3 — WAL and transactions (single-threaded)
 
-- [ ] Log manager: record encode/decode, append buffer, LSN assignment (reserve + copy-in under a brief append mutex), `flush_up_to` behind the durable watermark, commit flush — no sync per append
-- [ ] Wire buffer-pool write-back to the WAL rule (replace the Phase 1 hook)
-- [ ] Lock manager: striped key lock table (`LOCK_STRIPES` = 64 stripes, one mutex each), key S/X locks, grant rule, release-all; `Tx` write sets
-- [ ] Public API: `put/get/delete_/scan_range/commit/rollback` with `Result`-based errors and forced-abort plumbing
-- [ ] Runtime rollback from the write set; Abort records
-- [ ] Recovery (analysis / redo / undo) called from `Db::open`
-- [ ] Tests: interleaved transactions on one thread; kill -9 crash harness vs committed-prefix model (hundreds of seeds); rollback correctness incl. multiple writes to the same key in one transaction
+- [x] Log manager: record encode/decode, append buffer, LSN assignment (reserve + copy-in under a brief append mutex), `flush_up_to` behind the durable watermark, commit flush — no sync per append
+- [x] Wire buffer-pool write-back to the WAL rule (replace the Phase 1 hook)
+- [x] Lock manager: striped key lock table (`LOCK_STRIPES` = 64 stripes, one mutex each), key S/X locks, grant rule, release-all; `Tx` write sets
+- [x] Public API: `put/get/delete_/scan_range/commit/rollback` with `Result`-based errors and forced-abort plumbing
+- [x] Runtime rollback from the write set; Abort records
+- [x] Recovery (analysis / redo / undo) called from `Db::open`
+- [x] Tests: interleaved transactions on one thread; kill -9 crash harness vs committed-prefix model (hundreds of seeds); rollback correctness incl. multiple writes to the same key in one transaction
 
 ## Phase 4 — Concurrency hardening
 

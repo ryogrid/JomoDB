@@ -122,7 +122,11 @@ Semantics per function:
   then decided by the WAL content at the next recovery — if the Commit
   record did reach the file intact, recovery treats it as committed;
   the caller cannot distinguish, which is the standard ambiguity of a
-  failed commit and is stated here deliberately).
+  failed commit and is stated here deliberately). Once a WAL I/O
+  failure has occurred the database is poisoned: `Db::begin` and
+  every further `Tx` operation fail with `Error::Io`, and only
+  closing and reopening the database — which runs recovery over the
+  surviving WAL — restores service.
 - **Tx::rollback**: appends an Abort record, undoes the write set,
   releases locks, returns success. Rolling back an already-finished
   transaction returns `Error::TxNotActive`.
@@ -210,7 +214,14 @@ exception of the argument-validation errors (`InvalidArgument`,
 taken or any change is made and therefore leave the transaction active
 and untouched. This rule is part of the API contract: a caller that
 sees `TxAborted`, `BufferFull`, `Io`, `Corrupt`, or `DbClosed`
-from a `Tx` method must start a new transaction to continue.
+from a `Tx` method must start a new transaction to continue. One
+refinement (Phase 3): the per-operation form of `ValueTooLarge`
+(`02-files-and-pages.md` section 5) depends on the high key of the
+leaf the key lands in, so it can only be detected after the key lock
+is taken and the before-image read — still before any WAL record is
+appended or any change is made. The transaction likewise stays
+active; the only residue is the key lock, which strict 2PL would
+have it hold until it ends in any case.
 
 ## 4. Thread-safety contract
 
