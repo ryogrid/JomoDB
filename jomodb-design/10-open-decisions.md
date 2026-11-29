@@ -172,6 +172,37 @@ entire logical content.
 **Recommendation:** (a) for the first implementation; revisit if the
 store is ever used for data that matters beyond development.
 
+**Decision (2026-11-29, Ryo's direction):** (b), with automatic
+fallback, implemented as Phase 7. When `Db::open`'s recovery detects
+a torn DB page — a meta page that fails to decode, a root page that
+fails its checksum pre-check, or a checksum failure inside
+recovery's redo/undo — the open does not fail: it builds a fresh DB
+file beside the original (`<filepath>.rebuild`), replays the WAL's
+valid prefix into it (committed transactions only, in log order —
+the redo pass, with no undo phase, since losers never touch the
+fresh tree), syncs it, atomically renames it over the original
+(with a directory sync), and continues opening normally against the
+rebuilt file. The rule's edges:
+
+- The fallback engages only at open. A checksum failure during
+  normal operation still returns `Error::Corrupt` to the caller.
+- The WAL must certify a non-empty valid prefix
+  (`valid_log_end > 0`); with an empty prefix the log attests no
+  committed state, a rebuild could only fabricate an empty
+  database, and the open returns `Error::Corrupt` — as it does for
+  non-page corruption (file geometry, structural inconsistency in
+  a checksum-valid meta page) and for a missing WAL file.
+- The rebuilt database is exactly the committed state of the
+  valid prefix — the same bound normal recovery guarantees.
+- The original file is never modified in place, a crash before
+  the rename leaves it untouched for a retry, and the WAL is
+  neither rotated nor truncated: appends continue into the same
+  log, and rebuilt pages carry the redo pass's record-end LSNs.
+
+The full specification is `05-wal-and-recovery.md` section 7,
+rewritten by the same change from "known limitation" to the
+rebuild procedure.
+
 Affects: `05-wal-and-recovery.md` section 7.
 
 ## D9. Group commit

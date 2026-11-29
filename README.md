@@ -15,8 +15,9 @@ exactly two files: the database file and its append-only WAL file
 
 The implementation is complete: all six phases of the plan in
 [`jomodb-design/09-implementation-plan.md`](jomodb-design/09-implementation-plan.md)
-are implemented and tested; progress is tracked in
-[`TODO.md`](TODO.md).
+are implemented and tested, and the post-plan Phase 7 (the
+torn-page rebuild, decision D8(b)) is implemented as well;
+progress is tracked in [`TODO.md`](TODO.md).
 
 - The design was redone for C++23 in November 2026. (The language
   was initially recorded as "C++22"; that designation was wrong —
@@ -71,6 +72,16 @@ are implemented and tested; progress is tracked in
   cannot be demonstrated on the development VM, whose shared
   ~1.5-CPU quota saturates first — see `bench/RESULTS.md` and
   `TODO.md`.
+- Phase 7 (torn-page rebuild, decision D8(b)) is implemented: if
+  `Db::open`'s recovery detects a torn DB page — including a torn
+  meta page — it automatically rebuilds a fresh DB file by
+  replaying the WAL's valid prefix (committed transactions only),
+  atomically swaps it in, and opens normally; the WAL is never
+  truncated or rotated. Covered by a dedicated test suite that
+  corrupts data, internal, and meta pages between opens, plus the
+  refusal cases (an emptied or missing WAL still fails the open
+  with a corruption error rather than fabricating an empty
+  database).
 
 ## Building and running
 
@@ -87,7 +98,7 @@ cmake --build build-release -j
 ./build-release/jomodb-bench                 # the throughput benchmark
 ```
 
-The test suite (CTest, 19 tests) covers the page/WAL codecs,
+The test suite (CTest, 20 tests) covers the page/WAL codecs,
 the buffer pool, the B-link tree against a model, transactions,
 recovery and a kill -9 crash harness, the concurrency suite,
 WAL fuzzing, API boundary tests, graceful shutdown, and the
@@ -217,9 +228,12 @@ for the full specification.
 ## Known limitations (by design)
 
 - The WAL file grows without bound (no truncation, no checkpoints).
-- A torn database page after a power loss is detected by checksum but
-  cannot be repaired from the logical WAL; opening such a database
-  fails with a corruption error.
+- A torn database page after a power loss is detected by checksum
+  and rebuilt at open by replaying the WAL — but only up to the
+  WAL's valid prefix: if the WAL itself is empty or missing, the
+  open still fails with a corruption error rather than fabricating
+  an empty database, and a checksum failure during normal
+  operation (after a successful open) is reported, not rebuilt.
 - `scan_range` may observe phantoms under concurrent writers (no
   snapshot is provided).
 - One `Db`, one process: the database files are not locked

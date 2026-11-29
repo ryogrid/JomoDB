@@ -198,8 +198,9 @@ page was synced before the change could be acknowledged and the WAL
 rule guarantees the log was flushed before the page was ever written.
 A final `::fsync` of the DB file is issued at `Db::close`. (If
 the OS loses a *torn* page — a partially written 4 KiB block — the
-checksum detects it but the logical WAL cannot rebuild the page's exact
-prior content; see the limitation in `05-wal-and-recovery.md`
+checksum detects it; the page's exact prior content is not
+reconstructible, but the database is: `Db::open` rebuilds the
+whole DB file by replaying the WAL, per `05-wal-and-recovery.md`
 section 7.)
 
 ## 6. What the buffer pool does not do

@@ -75,9 +75,10 @@ add_test(NAME log_concurrency COMMAND jomodb-concurrency-test logmt)
 # Db::open recovery), public-API boundary tests (size limits,
 # empty value, single-entry database, multi-level growth, scan
 # edges), and graceful-shutdown tests (Db::shutdown and the
-# CHECKPOINT record). All see src/ for the internal headers they
-# exercise.
-foreach(test_name wal_fuzz boundary shutdown)
+# CHECKPOINT record). Phase 7 adds the torn-page rebuild tests
+# (D8(b): corrupt DB pages rebuilt from the WAL at open). All
+# see src/ for the internal headers they exercise.
+foreach(test_name wal_fuzz boundary shutdown rebuild)
   add_executable(jomodb-${test_name}-test tests/${test_name}_test.cpp)
   target_include_directories(jomodb-${test_name}-test PRIVATE src)
   target_link_libraries(jomodb-${test_name}-test PRIVATE jomodb)

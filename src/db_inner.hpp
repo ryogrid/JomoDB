@@ -21,14 +21,29 @@
 #include "lock_manager.hpp"
 #include "log_manager.hpp"
 #include "page.hpp"
+#include "recovery.hpp"
 #include "tx_state.hpp"
 
 namespace jomodb {
 
+// What one open attempt learned before it failed (or succeeded).
+// The D8(b) rebuild decision (05 section 7) is made from this:
+// whether the failure was a torn/corrupt DB page — the rebuild
+// trigger — and, once analysis has run, the WAL facts a rebuild
+// would replay from.
+struct OpenDiagnostics {
+    bool torn_page = false;
+    bool have_analysis = false;
+    WalAnalysis analysis;
+};
+
 struct DbInner {
     // Create path: both files are new. Open path: both files
     // exist; reads back the meta page, analyzes the WAL, and runs
-    // recovery (05 section 5) before returning.
+    // recovery (05 section 5) before returning. If the attempt
+    // trips over a torn DB page, open_existing falls back to the
+    // D8(b) rebuild (05 section 7): a fresh DB file replayed
+    // from the WAL, atomically swapped in, then opened normally.
     static std::expected<std::shared_ptr<DbInner>, ErrorState> create(const std::string& path,
                                                    const Options& options);
     static std::expected<std::shared_ptr<DbInner>, ErrorState> open_existing(
@@ -122,6 +137,23 @@ struct DbInner {
     LockManager locks;
 
   private:
+    // One open attempt against the files as they stand; fills
+    // `diag` with the rebuild decision's inputs. open_existing
+    // wraps this with the D8(b) fallback.
+    static std::expected<std::shared_ptr<DbInner>, ErrorState> open_existing_once(
+        const std::string& path, const Options& options,
+        OpenDiagnostics& diag);
+    // The D8(b) rebuild (05 section 7): build a fresh DB file at
+    // path + ".rebuild" holding exactly the committed state of
+    // `analysis`' valid prefix, sync it, and atomically rename
+    // it over the original (plus a directory sync). The original
+    // file is never modified in place; on any failure it stands
+    // untouched and the partial .rebuild file is simply left for
+    // the next attempt to discard.
+    static std::expected<void, ErrorState> rebuild_from_log(
+        const std::string& path, const Options& options,
+        const WalAnalysis& analysis);
+
     // Precondition: allocator_mutex_ held (or the object is still
     // being constructed).
     std::expected<void, ErrorState> write_meta_locked();

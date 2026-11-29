@@ -1,10 +1,14 @@
 #include "db_inner.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <filesystem>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 #include <fcntl.h>
+#include <unistd.h>
 
 #include "log_record.hpp"
 #include "recovery.hpp"
@@ -115,8 +119,9 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::create(const std::s
     return inner;
 }
 
-std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
-    const std::string& path, const Options& options) {
+std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing_once(
+    const std::string& path, const Options& options,
+    OpenDiagnostics& diag) {
     auto valid = check_options(options);
     if (!valid) {
         return std::unexpected(valid.error());
@@ -135,8 +140,31 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
         return std::unexpected(db_size.error());
     }
     if (db_size.value() < kPageSize || db_size.value() % kPageSize != 0) {
+        // File geometry, not a torn page: the rebuild trigger of
+        // 05 section 7 does not cover it (a page-multiple size is
+        // a precondition of the page layer itself).
         return std::unexpected(ErrorState{Error::Corrupt});
     }
+
+    auto wal_size = wal_file.value().size();
+    if (!wal_size) {
+        return std::unexpected(wal_size.error());
+    }
+
+    // Recovery phase 1 — analysis (05 section 5) runs before the
+    // meta page is trusted, so the diagnostics carry the WAL
+    // facts even when the meta page turns out to be torn (the
+    // D8(b) rebuild decision needs them, and analysis is a pure
+    // read scan): scan the WAL, verify CRCs, find the committed
+    // set, the losers, and the end of the valid prefix (the torn
+    // tail after it is ignored and will be overwritten by the
+    // next append).
+    auto analysis = analyze_wal(wal_file.value(), wal_size.value());
+    if (!analysis) {
+        return std::unexpected(analysis.error());
+    }
+    diag.have_analysis = true;
+    diag.analysis = analysis.value();
 
     PageImage meta_image;
     auto meta_read = db_file.value().read_at(0, meta_image);
@@ -145,6 +173,9 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
     }
     auto meta_decoded = decode_meta_page(meta_image);
     if (!meta_decoded) {
+        // A torn meta page (checksum/magic/version failure) —
+        // a D8(b) rebuild trigger (05 section 7).
+        diag.torn_page = true;
         return std::unexpected(meta_decoded.error());
     }
     MetaPage meta = meta_decoded.value();
@@ -154,11 +185,13 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
     if (file_pages > meta.page_count) meta.page_count = file_pages;
     if (meta.root_page_id == kMetaPageId ||
         meta.root_page_id >= meta.page_count) {
+        // Structural inconsistency in a checksum-valid meta page:
+        // not a torn page, no rebuild (05 section 7).
         return std::unexpected(ErrorState{Error::Corrupt});
     }
 
-    // Plain open path (no recovery until Phase 3): verify the root
-    // page's checksum before trusting it.
+    // Verify the root page's checksum before trusting it; a
+    // failure here is a torn data page — a D8(b) rebuild trigger.
     PageImage root_image;
     auto root_read = db_file.value().read_at(meta.root_page_id * kPageSize,
                                              root_image);
@@ -166,22 +199,10 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
         return std::unexpected(root_read.error());
     }
     if (!TreePage::verify_checksum(root_image)) {
+        diag.torn_page = true;
         return std::unexpected(ErrorState{Error::Corrupt});
     }
 
-    auto wal_size = wal_file.value().size();
-    if (!wal_size) {
-        return std::unexpected(wal_size.error());
-    }
-
-    // Recovery phase 1 — analysis (05 section 5): scan the WAL,
-    // verify CRCs, find the committed set, the losers, and the end
-    // of the valid prefix (the torn tail after it is ignored and
-    // will be overwritten by the next append).
-    auto analysis = analyze_wal(wal_file.value(), wal_size.value());
-    if (!analysis) {
-        return std::unexpected(analysis.error());
-    }
     // The valid prefix is about to become the log manager's
     // starting watermark (written and flushed): sync the file once
     // so that claim is durable before recovery trusts it.
@@ -203,13 +224,161 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
         analysis.value().valid_log_end, tx_id_seed);
 
     // Recovery phases 2–3 — redo committed after-images, undo
-    // losers (05 section 5). A checksum failure during replay is a
-    // torn DB page: Error::Corrupt (05 section 7).
+    // losers (05 section 5). A checksum failure during replay is
+    // a torn DB page: Error::Corrupt, and a D8(b) rebuild
+    // trigger (05 section 7).
     auto recovered = run_recovery(*inner, analysis.value());
     if (!recovered) {
+        if (recovered.error().error == Error::Corrupt) {
+            diag.torn_page = true;
+        }
         return std::unexpected(recovered.error());
     }
     return inner;
+}
+
+std::expected<void, ErrorState> DbInner::rebuild_from_log(
+    const std::string& path, const Options& options,
+    const WalAnalysis& analysis) {
+    const std::string rebuild_path = path + ".rebuild";
+    // A leftover .rebuild file from an interrupted earlier
+    // attempt is garbage by definition (it was never renamed
+    // over the original): discard it before starting.
+    {
+        std::error_code ec;
+        std::filesystem::remove(rebuild_path, ec);
+    }
+    auto rebuild_file = File::open(rebuild_path, O_RDWR | O_CREAT | O_TRUNC);
+    if (!rebuild_file) {
+        return std::unexpected(rebuild_file.error());
+    }
+    auto wal_file = File::open(path + ".wal", O_RDWR);
+    if (!wal_file) {
+        return std::unexpected(wal_file.error());
+    }
+
+    // Initialize the fresh file exactly as the create path does
+    // (meta page + empty root leaf). The meta's next_tx_id is
+    // seeded past the WAL's maximum: the rebuilt database's
+    // history is the WAL's, so its IDs continue from there (the
+    // open that follows re-derives the same seed from the scan).
+    MetaPage meta;
+    meta.root_page_id = kInitialRootPageId;
+    meta.page_count = kInitialRootPageId + 1;  // meta page + root leaf
+    meta.next_tx_id = analysis.max_tx_id + 1;
+    meta.created_with_version = kCreatedWithVersion;
+
+    PageImage meta_image;
+    encode_meta_page(meta, meta_image);
+    auto meta_written = rebuild_file.value().write_at(0, meta_image);
+    if (!meta_written) {
+        return std::unexpected(meta_written.error());
+    }
+    PageImage root_image;
+    TreePage::init(root_image, PageType::kLeaf, /*level=*/0,
+                   std::span<const std::byte>{});
+    TreePage(root_image).seal_checksum();
+    auto root_written = rebuild_file.value().write_at(
+        kInitialRootPageId * kPageSize, root_image);
+    if (!root_written) {
+        return std::unexpected(root_written.error());
+    }
+    auto synced = rebuild_file.value().sync();
+    if (!synced) {
+        return std::unexpected(synced.error());
+    }
+
+    // Replay over a temporary DbInner whose DB file is the fresh
+    // file and whose log manager starts at valid_log_end against
+    // the SAME WAL. Page LSN rule (05 section 7): replay stamps
+    // pages with the applied records' end offsets (≤
+    // valid_log_end), exactly as recovery's redo does, so every
+    // rebuilt page's LSN is already covered by the durable
+    // prefix — the WAL rule accepts the pages for write-back
+    // with no flush, and appends continue at valid_log_end into
+    // the same, never-truncated WAL.
+    DiskManager disk_manager(std::move(rebuild_file).value(),
+                             std::move(wal_file).value(),
+                             analysis.valid_log_end);
+    auto inner = std::make_shared<DbInner>(
+        std::move(disk_manager), options.frame_count, meta, path,
+        analysis.valid_log_end, analysis.max_tx_id + 1);
+    auto replayed = replay_committed(*inner, analysis);
+    if (!replayed) {
+        inner.reset();  // destructor: benign close of the temp file
+        return std::unexpected(replayed.error());
+    }
+    auto flushed = inner->pool.flush_all();
+    if (!flushed) {
+        inner.reset();
+        return std::unexpected(flushed.error());
+    }
+    auto db_synced = inner->disk.sync_db();
+    if (!db_synced) {
+        inner.reset();
+        return std::unexpected(db_synced.error());
+    }
+    // Release both files before the rename. Destroying the temp
+    // inner runs the close protocol over the rebuild file —
+    // a flush of an already-clean pool and a WAL flush up to
+    // valid_log_end, both no-ops in effect.
+    inner.reset();
+
+    // The atomic swap, then a directory sync so the swap itself
+    // is durable. A crash before the rename leaves the original
+    // file untouched and the next open retries the rebuild.
+    std::error_code ec;
+    std::filesystem::rename(rebuild_path, path, ec);
+    if (ec) {
+        return std::unexpected(ErrorState{Error::Io, ec});
+    }
+    const std::filesystem::path parent =
+        std::filesystem::path(path).parent_path();
+    const std::string dir = parent.empty() ? "." : parent.string();
+    const int dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dir_fd < 0) {
+        return std::unexpected(ErrorState{
+            Error::Io, {errno, std::generic_category()}});
+    }
+    const int sync_rc = ::fsync(dir_fd);
+    const int sync_errno = errno;
+    ::close(dir_fd);
+    if (sync_rc != 0) {
+        return std::unexpected(ErrorState{
+            Error::Io, {sync_errno, std::generic_category()}});
+    }
+    return {};
+}
+
+std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
+    const std::string& path, const Options& options) {
+    OpenDiagnostics diag;
+    auto inner = open_existing_once(path, options, diag);
+    if (inner) return inner;
+    if (inner.error().error != Error::Corrupt || !diag.torn_page) {
+        return inner;
+    }
+    // D8(b) torn-page fallback (05 section 7). The gate: the WAL
+    // must certify a non-empty valid prefix. With valid_log_end
+    // == 0 the log attests no committed state at all, and a
+    // rebuild could only fabricate an empty database over a file
+    // whose corruption says it may have held data — refuse, and
+    // the original Corrupt stands.
+    if (!diag.have_analysis || diag.analysis.valid_log_end == 0) {
+        return inner;
+    }
+    auto rebuilt = rebuild_from_log(path, options, diag.analysis);
+    if (!rebuilt) {
+        // The original file stands untouched; the rebuild's own
+        // error is the more specific failure.
+        return std::unexpected(rebuilt.error());
+    }
+    // Open the rebuilt file normally — full recovery runs over
+    // it (idempotent redo; the per-key undo is a no-op in effect
+    // on a file losers never wrote). A failure here is final:
+    // no second rebuild.
+    OpenDiagnostics diag2;
+    return open_existing_once(path, options, diag2);
 }
 
 std::expected<void, ErrorState> DbInner::write_meta_locked() {

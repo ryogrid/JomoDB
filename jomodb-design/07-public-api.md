@@ -30,8 +30,18 @@ class Db {
   if it does not (R18). The WAL file is `filepath + ".wal"`.
 - On failure it returns an error result: `Error::Io` (files cannot be
   created/opened) or `Error::Corrupt` (exactly one of the two files
-  exists, bad meta magic/version, or a torn page found during
-  recovery).
+  exists, or the files are inconsistent in a way the rebuild below
+  does not cover). One failure is repaired instead of reported: if
+  recovery detects a torn DB page (a meta page that fails to
+  decode, a root page that fails its checksum, or an
+  `Error::Corrupt` out of recovery's redo/undo), `open` automatically
+  rebuilds the DB file by replaying the WAL's valid prefix into a
+  fresh file and atomically swapping it in, then opens the rebuilt
+  file (decision D8(b); the full procedure and its bounds are
+  `05-wal-and-recovery.md` section 7). The rebuild is refused —
+  and `Error::Corrupt` returned — when the WAL certifies no
+  committed state (an empty valid prefix), so `open` never
+  fabricates an empty database over a corrupt file.
 - `Db::close` (an addition to the required API, needed by any real
   program — decision D3): force-rolls-back any still-active
   transactions, writes back all dirty pages, syncs the DB file,

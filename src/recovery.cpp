@@ -101,27 +101,37 @@ std::expected<WalAnalysis, ErrorState> analyze_wal(const File& wal, std::uint64_
     return analysis;
 }
 
-std::expected<void, ErrorState> run_recovery(DbInner& inner, const WalAnalysis& analysis) {
+namespace {
+
+// The undo facts the redo pass collects for run_recovery's
+// phase 3: the set of keys a committed transaction wrote, and —
+// for keys a loser wrote — the before-image of the first update
+// to the key.
+struct RedoFacts {
+    std::unordered_set<std::string> committed_keys;
+    std::unordered_map<std::string,
+                       std::optional<std::vector<std::byte>>>
+        loser_first_before;
+};
+
+// Phase 2 — redo (forward): replay committed transactions'
+// after-images in log order. After-images are absolute, so redo
+// is idempotent over whatever page state the DB file holds, and
+// when it finishes, every key any committed transaction wrote
+// holds that key's final committed value (for same-key writes,
+// SS2PL makes log order agree with commit order). When `facts`
+// is non-null the pass also collects the undo facts above; the
+// D8(b) rebuild (replay_committed) passes null — it applies the
+// redo to a fresh tree losers never touched, so it needs no
+// undo facts.
+std::expected<void, ErrorState> redo_pass(DbInner& inner, const WalAnalysis& analysis,
+                       RedoFacts* facts) {
     const std::uint64_t wal_size = analysis.valid_log_end;
     WalReadFn read = [&inner](std::uint64_t offset,
                               std::span<std::byte> out) {
         return inner.disk.wal_read_at(offset, out);
     };
     Tree tree(inner);
-
-    // Phase 2 — redo (forward): replay committed transactions'
-    // after-images in log order. After-images are absolute, so
-    // redo is idempotent over whatever page state the crash left,
-    // and when it finishes, every key any committed transaction
-    // wrote holds that key's final committed value (for same-key
-    // writes, SS2PL makes log order agree with commit order).
-    // The pass also collects the undo facts: the set of keys a
-    // committed transaction wrote, and — for keys a loser wrote —
-    // the before-image of the first update to the key.
-    std::unordered_set<std::string> committed_keys;
-    std::unordered_map<std::string,
-                       std::optional<std::vector<std::byte>>>
-        loser_first_before;
     std::uint64_t offset = 0;
     while (offset < wal_size) {
         auto record = read_record_at(read, wal_size, offset);
@@ -136,22 +146,45 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner, const WalAnalysis& 
         const DecodedRecord& decoded = *record.value();
         const LogRecord& rec = decoded.record;
         if (rec.type == LogRecordType::kUpdate) {
-            const std::string key(key_view(rec.key));
             if (analysis.committed.count(rec.tx_id)) {
-                committed_keys.insert(key);
+                if (facts) {
+                    facts->committed_keys.insert(
+                        std::string(key_view(rec.key)));
+                }
                 // Pages are stamped with the record's end offset,
                 // the same convention as runtime application
                 // (Tree::put).
                 auto applied = apply_image(tree, rec, rec.after,
                                            offset + decoded.total_length);
                 if (!applied) return applied;
-            } else if (analysis.losers.count(rec.tx_id) &&
-                       !loser_first_before.count(key)) {
-                loser_first_before[key] = rec.before;
+            } else if (facts && analysis.losers.count(rec.tx_id)) {
+                const std::string key(key_view(rec.key));
+                if (!facts->loser_first_before.count(key)) {
+                    facts->loser_first_before[key] = rec.before;
+                }
             }
         }
         offset += decoded.total_length;
     }
+    return {};
+}
+
+}  // namespace
+
+std::expected<void, ErrorState> replay_committed(DbInner& inner,
+                              const WalAnalysis& analysis) {
+    return redo_pass(inner, analysis, nullptr);
+}
+
+std::expected<void, ErrorState> run_recovery(DbInner& inner, const WalAnalysis& analysis) {
+    const std::uint64_t wal_size = analysis.valid_log_end;
+    Tree tree(inner);
+
+    RedoFacts facts;
+    auto redone = redo_pass(inner, analysis, &facts);
+    if (!redone) return redone;
+    const auto& committed_keys = facts.committed_keys;
+    const auto& loser_first_before = facts.loser_first_before;
 
     // Phase 3 — undo, per key: for each key no committed
     // transaction ever wrote, restore the before-image of the

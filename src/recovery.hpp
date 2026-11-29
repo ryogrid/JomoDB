@@ -52,8 +52,18 @@ std::expected<WalAnalysis, ErrorState> analyze_wal(const File& wal, std::uint64_
 // stale for any key a later transaction committed, so walking
 // prev-LSN chains after redo would clobber committed values —
 // see 05 section 5's order note.)
-// A page checksum failure during replay is Error::Corrupt
-// (05 section 7: torn DB pages are detected, not repaired).
+// A page checksum failure during replay is Error::Corrupt; the
+// open path treats that as a torn DB page and falls back to the
+// D8(b) rebuild (05 section 7) instead of failing the open.
 std::expected<void, ErrorState> run_recovery(DbInner& inner, const WalAnalysis& analysis);
+
+// Phase 2 alone (redo), against a DbInner over a FRESH DB file:
+// the D8(b) torn-page rebuild (05 section 7). Only committed
+// transactions' after-images are applied, in log order; losers
+// are never applied to the fresh tree, so no undo phase exists
+// here — the rebuilt file's logical content is exactly the
+// committed state of the analyzed prefix.
+std::expected<void, ErrorState> replay_committed(DbInner& inner,
+                              const WalAnalysis& analysis);
 
 }  // namespace jomodb

@@ -313,9 +313,10 @@ throughout the design:
   `Tx` object is dead; further calls on it return `TxNotActive`.
 - **Io / Corrupt**: storage-level failures. A transaction that hits an
   I/O error mid-operation is aborted and rolled back on a best-effort
-  basis; a `Corrupt` result at open time means recovery found the DB
-  file unusable (see `05-wal-and-recovery.md` section 7 for the
-  torn-page limitation).
+  basis; a `Corrupt` result at open time means the DB file was
+  unusable in a way the torn-page rebuild does not cover (see
+  `05-wal-and-recovery.md` section 7 for the rebuild and its
+  bounds).
 
 ## 6. C++ standard library mapping
 

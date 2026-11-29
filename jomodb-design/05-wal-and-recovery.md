@@ -411,24 +411,123 @@ on an already-recovered database is harmless by idempotence.
   Checkpoint records are present; the record is a marker for
   readers of the log, not an input to recovery.
 
-## 7. Known limitation — torn DB pages
+## 7. Torn DB pages — the rebuild fallback (D8(b))
 
 A 4 KiB page write interrupted by an OS crash or power loss can leave a
-torn page (part old, part new). The page checksum detects this on read,
-but the logical WAL cannot reconstruct the page's exact lost content: the
-records that built the page may belong to many transactions, and the
-page may also have contained data whose only copy was on that page
-(committed long ago, its WAL records still present — in fact, since the
-log is never truncated, **all** records are still present, so in
-principle the page's content could be rebuilt by replaying the entire
-log onto an empty tree). JomoDB does not implement that rebuild: if a
-checksum fails during normal operation, the operation returns
-`Error::Corrupt`; if it fails during recovery's redo/undo (which read
-pages through the tree), `Db::open` returns an error result
-(`Error::Corrupt`).
-Rebuilding the whole tree from the
-log as a fallback is possible future work and is noted as decision D8
-in `10-open-decisions.md`. On commodity filesystems with 4 KiB block
-sizes, single-page writes are in practice rarely torn; the design
-accepts the risk rather than adding a double-write buffer, in keeping
-with the simplicity mandate.
+torn page (part old, part new). The page checksum detects this on read.
+The torn page cannot be repaired in place: the records that built it
+may belong to many transactions, and its exact lost content is no
+single record's image. But since the log is never truncated, **all**
+records are still present, so the page's content — and the whole
+database's — can be rebuilt by replaying the entire log onto an empty
+tree. Since Phase 7 (decision D8, option (b), the owner's direction
+2026-11-29) `Db::open` does exactly that, automatically.
+
+**Trigger.** The fallback engages only inside `Db::open`, when the
+open attempt detects a corrupt DB page:
+
+- the meta page fails to decode (checksum, magic, or version), or
+- the root page fails its checksum pre-check, or
+- recovery returns `Error::Corrupt` — in practice a page checksum
+  failure inside redo/undo, but any `Error::Corrupt` out of the
+  replay engages the fallback: the rebuild yields exactly the
+  committed state regardless of which Corrupt fired.
+
+A checksum failure during normal operation — after a successful
+open — is unchanged: the operation returns `Error::Corrupt` and no
+rebuild is attempted (a later reopen is what rebuilds). Failures
+that are not torn pages do not engage the fallback either: file
+geometry (a DB file whose size is not a whole number of pages) and
+structural inconsistency in a checksum-valid meta page (a root ID
+outside the page range) return `Error::Corrupt` directly.
+Detection is limited to the pages the open actually reads — the
+meta page, the root page, and the pages the replay touches; a torn
+page the open never reads is not detected at open and surfaces as
+`Error::Corrupt` at its first runtime access.
+
+**Gate.** The rebuild replays the WAL, so the WAL must certify the
+state it rebuilds to: analysis must have produced a non-empty valid
+prefix (`valid_log_end > 0`). If the valid prefix is empty — an
+emptied WAL, or corruption at offset 0 — the log attests no
+committed state at all, and a rebuild could only fabricate an empty
+database over a file whose corruption says it may have held data.
+The open refuses and the original `Error::Corrupt` stands. (A
+missing WAL file never reaches this point: exactly one of the two
+files existing is `Error::Corrupt` before the open attempt,
+`02-files-and-pages.md` section 1.)
+
+**Procedure.** The rebuild itself never modifies the original DB
+file in place.
+
+1. A fresh DB file is built at `<filepath>.rebuild` — any leftover
+   from an interrupted earlier attempt is discarded first —
+   initialized exactly as at creation (meta page, empty root
+   leaf), with the meta's `next_tx_id` seeded past the WAL's
+   maximum.
+2. The WAL's valid prefix is replayed from offset 0: the redo pass
+   of section 5, applying only committed transactions'
+   after-images in log order through the tree. Losers are never
+   applied to the fresh tree, so there is no undo phase: the
+   rebuilt file's logical content is exactly the committed state
+   of the valid prefix. No new WAL records are written.
+3. All dirty pages of the rebuilt file are written back and the
+   file is synced.
+4. The fresh file is atomically renamed over the original and the
+   containing directory is synced.
+5. The open then proceeds normally against the rebuilt file: the
+   full recovery of section 5 runs over it (redo is idempotent,
+   and the per-key undo is a no-op in effect on a file losers
+   never wrote). The rebuilt meta's `next_tx_id` is seeded at the
+   WAL scan's maximum + 1: every transaction ID that ever wrote a
+   record is therefore never reused. (A normal open seeds
+   `max(meta.next_tx_id, wal_max + 1)`; the rebuilt file has no
+   meta history to preserve, and an ID used solely by a pre-crash
+   read-only transaction — which leaves no WAL trace — may be
+   reissued, which is safe because such a transaction wrote
+   nothing.)
+
+**What a failed attempt may already have written.** The rebuild
+procedure never writes the original file, but the failed open
+attempt that triggered it may have: when the trigger is a Corrupt
+out of recovery, the attempt's `DbInner` is destroyed before the
+rebuild starts, and its close flushes the pages recovery had
+already redone into the original file — the same flush-on-close
+protocol as any close. Those pages are valid, checksummed
+committed after-images, and recovery is idempotent over the
+resulting mix, so this is progress, not damage: the torn page
+itself is never loaded and stays torn. A crash before the rename
+therefore leaves the original file either untouched or advanced
+by valid recovery output; in both cases the next open detects the
+same torn page and the rebuild is retried. A crash after the
+rename leaves the complete rebuilt file (and if the directory
+sync after a successful rename fails, the open returns
+`Error::Io` with the rebuilt file already in place). If the
+rebuild itself fails (disk full during replay, an I/O error on
+the fresh file), the open returns the rebuild's error and the
+partial `.rebuild` file is left for the next attempt to discard.
+Only one rebuild is attempted per open: if the rebuilt file
+itself fails the subsequent open, that error is returned as-is.
+
+**Page LSNs.** Rebuilt pages are stamped exactly as recovery's
+redo stamps them — with the end offset of the record applied to
+them (the undo phase's `valid_log_end` stamp has no counterpart
+here; there is no undo). Every rebuilt page's LSN is therefore at
+most `valid_log_end` and already covered by the durable prefix, so
+the WAL rule admits the pages for write-back with no flush, and
+appends continue at `valid_log_end` into the same WAL. The WAL is
+neither rotated nor truncated: the never-truncate invariant the
+fallback itself rests on is preserved, and Checkpoint records keep
+their section 2 meaning across a rebuild.
+
+**Bound.** The rebuilt database is the committed state of the
+WAL's valid prefix — the same bound normal recovery guarantees. A
+torn WAL tail costs exactly what it costs any recovery: the
+transactions whose records fell in the tail. What the fallback
+removes is only the DB file's veto: previously one torn page made
+the whole log's worth of committed data unreachable.
+
+On commodity filesystems with 4 KiB block sizes, single-page
+writes are in practice rarely torn; the design still declines a
+double-write buffer, in keeping with the simplicity mandate — the
+rebuild is the cheaper insurance, paid only when a page is
+actually lost.
