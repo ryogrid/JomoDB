@@ -346,7 +346,7 @@ void check_tree_after_reopen(
         }
         check_scan_equals_model(flat, model, where);
     }
-    CHECK(inner.value()->close().has_value());
+    CHECK(inner.value()->shutdown().has_value());
 }
 
 // ------------------------------------------------------------------
@@ -684,7 +684,7 @@ void scenario_stress() {
         }
         CHECK(tx.rollback().has_value());
     }
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
     check_tree_after_reopen(path, model, "stress reopened");
     cleanup(path);
 }
@@ -850,7 +850,7 @@ void scenario_contention() {
     CHECK(window_commits[0].load() > 0);
     CHECK(window_commits[1].load() > 0);
     check_live_scan(db, history, "contention");
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
     cleanup(path);
 }
 
@@ -923,7 +923,7 @@ void scenario_storm() {
         }
         CHECK(tx.rollback().has_value());
     }
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
     check_tree_after_reopen(path, model, "storm reopened");
     cleanup(path);
 }

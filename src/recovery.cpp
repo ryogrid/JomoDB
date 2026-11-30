@@ -85,6 +85,12 @@ std::expected<WalAnalysis, ErrorState> analyze_wal(const File& wal, std::uint64_
         const DecodedRecord& decoded = *record.value();
         const LogRecord& rec = decoded.record;
         analysis.max_tx_id = std::max(analysis.max_tx_id, rec.tx_id);
+        if (rec.type == LogRecordType::kCheckpoint) {
+            // The scan offset is the record's own LSN (its
+            // payload field carries the same value by
+            // construction, 05 section 2).
+            analysis.last_checkpoint_lsn = offset;
+        }
         if (rec.type == LogRecordType::kCommit) {
             analysis.committed.insert(rec.tx_id);
         } else if (rec.type == LogRecordType::kUpdate) {
@@ -115,24 +121,25 @@ struct RedoFacts {
 };
 
 // Phase 2 — redo (forward): replay committed transactions'
-// after-images in log order. After-images are absolute, so redo
-// is idempotent over whatever page state the DB file holds, and
-// when it finishes, every key any committed transaction wrote
-// holds that key's final committed value (for same-key writes,
-// SS2PL makes log order agree with commit order). When `facts`
-// is non-null the pass also collects the undo facts above; the
-// D8(b) rebuild (replay_committed) passes null — it applies the
-// redo to a fresh tree losers never touched, so it needs no
-// undo facts.
+// after-images in log order, starting at `replay_start`;
+// records before it are not read at all. After-images are
+// absolute, so redo is idempotent over whatever page state the
+// DB file holds, and when it finishes, every key any committed
+// transaction wrote at or after `replay_start` holds that key's
+// final committed value (for same-key writes, SS2PL makes log
+// order agree with commit order). When `facts` is non-null the
+// pass also collects the undo facts above; the D8(b) rebuild
+// (replay_committed) passes null — it applies the redo to a
+// fresh tree losers never touched, so it needs no undo facts.
 std::expected<void, ErrorState> redo_pass(DbInner& inner, const WalAnalysis& analysis,
-                       RedoFacts* facts) {
+                       RedoFacts* facts, std::uint64_t replay_start) {
     const std::uint64_t wal_size = analysis.valid_log_end;
     WalReadFn read = [&inner](std::uint64_t offset,
                               std::span<std::byte> out) {
         return inner.disk.wal_read_at(offset, out);
     };
     Tree tree(inner);
-    std::uint64_t offset = 0;
+    std::uint64_t offset = replay_start;
     while (offset < wal_size) {
         auto record = read_record_at(read, wal_size, offset);
         if (!record) {
@@ -173,22 +180,43 @@ std::expected<void, ErrorState> redo_pass(DbInner& inner, const WalAnalysis& ana
 
 std::expected<void, ErrorState> replay_committed(DbInner& inner,
                               const WalAnalysis& analysis) {
-    return redo_pass(inner, analysis, nullptr);
+    // The rebuild always replays the full prefix (D18): the
+    // fresh DB file holds none of the pre-checkpoint state, so
+    // no part of the log may be skipped here.
+    return redo_pass(inner, analysis, nullptr, 0);
 }
 
 std::expected<void, ErrorState> run_recovery(DbInner& inner, const WalAnalysis& analysis) {
     const std::uint64_t wal_size = analysis.valid_log_end;
     Tree tree(inner);
 
+    // Replay starts at the last Checkpoint record (D18). The
+    // start is sound because of what a Checkpoint certifies
+    // (05 sections 2 and 5): it is appended only by shutdown,
+    // after every active transaction was aborted — their Abort
+    // records precede it — and the DB file was synced through
+    // the record's own LSN. No transaction therefore spans a
+    // checkpoint, the transaction table is empty at that point,
+    // and every pre-checkpoint effect (committed values, and
+    // the runtime undo of aborted transactions) is already
+    // durable in the DB file. Undo facts are collected over the
+    // same post-checkpoint segment: a post-checkpoint loser's
+    // first before-image for a key reflects exactly the
+    // checkpointed state or a post-checkpoint writer, so the
+    // per-key argument of 05 section 5 applies unchanged within
+    // the segment. The Checkpoint record itself is a no-op when
+    // the pass steps over it.
     RedoFacts facts;
-    auto redone = redo_pass(inner, analysis, &facts);
+    auto redone = redo_pass(inner, analysis, &facts,
+                            analysis.last_checkpoint_lsn);
     if (!redone) return redone;
     const auto& committed_keys = facts.committed_keys;
     const auto& loser_first_before = facts.loser_first_before;
 
     // Phase 3 — undo, per key: for each key no committed
-    // transaction ever wrote, restore the before-image of the
-    // first update to it (the key's pre-history state). Keys with
+    // transaction ever wrote (within the replayed segment),
+    // restore the before-image of the first update to it (the
+    // key's state at the segment's start). Keys with
     // a committed writer are already final after redo and must
     // not be touched: a loser's before-image for such a key is
     // stale whenever a committed transaction wrote the key after

@@ -193,8 +193,8 @@ RunResult bench_disjoint(int threads, bool read_only, long txs_per_thread) {
                 }
             }
         });
-    auto closed = db.close();
-    if (!closed) std::fprintf(stderr, "close failed\n");
+    auto shut = db.shutdown();
+    if (!shut) std::fprintf(stderr, "shutdown failed\n");
     cleanup(path);
     return r;
 }
@@ -232,8 +232,8 @@ RunResult bench_shared(int threads, long commits_per_thread) {
                 }
             }
         });
-    auto closed = db.close();
-    if (!closed) std::fprintf(stderr, "close failed\n");
+    auto shut = db.shutdown();
+    if (!shut) std::fprintf(stderr, "shutdown failed\n");
     cleanup(path);
     return r;
 }

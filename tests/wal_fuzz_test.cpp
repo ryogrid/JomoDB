@@ -102,7 +102,8 @@ struct Script {
 Script build_script(std::mt19937_64& rng, int tx_count,
                     const std::vector<std::string>& key_pool,
                     std::map<std::string, std::string> committed,
-                    TxId first_tx_id, int value_counter_base) {
+                    TxId first_tx_id, int value_counter_base,
+                    bool insert_checkpoints = true) {
     Script script;
     script.committed_model = committed;
     TxId next_tx = first_tx_id;
@@ -185,7 +186,18 @@ Script build_script(std::mt19937_64& rng, int tx_count,
         // record is appended manually here. Analysis, the codec
         // fuzz, and the recovered-state model must all step over
         // it without bookkeeping.
-        if (rng() % 3 == 0) {
+        // Suppressed for the Part B recovery rounds
+        // (insert_checkpoints == false): a Checkpoint record
+        // certifies that the DB file was synced through its LSN
+        // (05 section 2), and recovery now starts its replay at
+        // the last one (D18) — but a round's DB file is the
+        // frozen baseline, which no mid-script shutdown ever
+        // synced, so a script checkpoint there would be a false
+        // certificate no real execution can produce. The rounds
+        // still exercise checkpoint-start replay at the one
+        // checkpoint a real WAL can hold against that file: the
+        // baseline's own, written by make_baseline's shutdown.
+        if (insert_checkpoints && rng() % 3 == 0) {
             LogRecord rec;
             rec.type = LogRecordType::kCheckpoint;
             rec.checkpoint_lsn = offset;
@@ -554,7 +566,7 @@ Baseline make_baseline(const char* name,
         }
         CHECK(tx.value().commit().has_value());
     }
-    CHECK(db.value().close().has_value());
+    CHECK(db.value().shutdown().has_value());
     baseline.db_bytes = read_whole_file(baseline.base);
     baseline.wal_bytes = read_whole_file(baseline.base + ".wal");
     return baseline;
@@ -595,12 +607,12 @@ void recovery_round(const Baseline& baseline, const Script& script,
     const std::string post_key = std::string("post-") + tag;
     commit_kv(db.value(), post_key, "after");
     with_post[post_key] = "after";
-    CHECK(db.value().close().has_value());
+    CHECK(db.value().shutdown().has_value());
     auto db2 = Db::open(baseline.base);
     CHECK(db2.has_value());
     if (db2) {
         CHECK(scan_all(db2.value()) == with_post);
-        CHECK(db2.value().close().has_value());
+        CHECK(db2.value().shutdown().has_value());
     }
 }
 
@@ -660,7 +672,7 @@ void recovery_fuzz() {
             CHECK(db.has_value());
             if (!db) return;
             CHECK(scan_all(db.value()) == want);
-            CHECK(db.value().close().has_value());
+            CHECK(db.value().shutdown().has_value());
             (void)tag;
         };
         std::vector<std::byte> full = baseline.wal_bytes;
@@ -777,7 +789,7 @@ void recovery_fuzz() {
             CHECK(state == want);
             const auto it = state.find("c");
             CHECK(it != state.end() && it->second == "W1");
-            CHECK(db.value().close().has_value());
+            CHECK(db.value().shutdown().has_value());
         }
     }
 
@@ -787,7 +799,8 @@ void recovery_fuzz() {
         Script script = build_script(rng,
                                      1 + static_cast<int>(rng() % 4),
                                      keys, baseline.model, 10000,
-                                     static_cast<int>(seed * 100));
+                                     static_cast<int>(seed * 100),
+                                     /*insert_checkpoints=*/false);
         const int mode = static_cast<int>(rng() % 5);
         char tag[32];
         std::snprintf(tag, sizeof(tag), "r%llu",

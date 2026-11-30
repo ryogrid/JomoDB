@@ -154,16 +154,15 @@ def shutdownAbortsActiveTx (h : Harness) : IO Unit := do
     checkErr h (← tx.commit) .DbClosed "sd-abort: commit"
     checkErr h (← tx.rollback) .DbClosed "sd-abort: rollback"
   checkErrAny h (← db.begin) .DbClosed "sd-abort: begin"
-  checkOk h (← db.close) "sd-abort: close"
   let db2 ← reopen h "abort"
   check h ((← scanAll h db2) == [("k1", "v1"), ("keep", "safe")])
     "sd-abort: committed state intact, aborted writes absent"
-  checkOk h (← db2.close) "sd-abort: close 2"
+  checkOk h (← db2.shutdown) "sd-abort: shutdown 2"
   cleanup (← scratchPath "abort")
 
 -- ------------------------------------------------------------------
 -- After a successful shutdown the DB file stands alone: empty
--- the WAL of the closed database and everything committed must
+-- the WAL of the shut-down database and everything committed must
 -- still be there (see the C++ file header for why this is the
 -- honest form of the check).
 -- ------------------------------------------------------------------
@@ -186,7 +185,6 @@ def shutdownFlushesDbFile (h : Harness) : IO Unit := do
       checkOk h (← tx.commit) "sd-flush: commit delete"
     model := [("a", "1b"), ("c", "3")]
     checkOk h (← db.shutdown) "sd-flush: shutdown"
-    checkOk h (← db.close) "sd-flush: close"
   writeWholeFile h (base ++ ".wal") ByteArray.empty
   match ← Db.open base with
   | .error e => check h false s!"sd-flush: reopen ({e.error})"
@@ -197,44 +195,78 @@ def shutdownFlushesDbFile (h : Harness) : IO Unit := do
     -- The database keeps working on the emptied log.
     commitKv h db "d" "4"
     model := model ++ [("d", "4")]
-    checkOk h (← db.close) "sd-flush: close 2"
+    checkOk h (← db.shutdown) "sd-flush: shutdown 2"
     match ← Db.open base with
     | .error e => check h false s!"sd-flush: reopen 2 ({e.error})"
     | .ok db2 =>
       check h true "sd-flush: reopen 2"
       check h ((← scanAll h db2) == model)
         "sd-flush: state after more work"
-      checkOk h (← db2.close) "sd-flush: close 3"
+      checkOk h (← db2.shutdown) "sd-flush: shutdown 3"
   cleanup base
 
 -- ------------------------------------------------------------------
--- The documented shutdown/close matrix: a successful shutdown
--- is idempotent — including across a later close — while a
--- shutdown that arrives only after a close it never preceded is
--- refused with DbClosed.
+-- Shutdown is the only public termination (D17): a successful
+-- shutdown is idempotent, begin() afterwards is DbClosed, and
+-- shutdown releases the files itself — the same path reopens
+-- cleanly while the shut-down handle is still alive. In Lean
+-- this last point is a real pin, not a formality: there is no
+-- destructor to release the handles behind the scenes, so if
+-- shutdown did not close the files, the reopened Db would be
+-- working against descriptors the old handle still owns (and
+-- the test process would leak them). (The pre-D17 matrix also
+-- pinned shutdown-after-close returning DbClosed; with no
+-- public close, that ordering no longer exists.)
 -- ------------------------------------------------------------------
-def closeShutdownMatrix (h : Harness) : IO Unit := do
+def shutdownIdempotentAndReleasing (h : Harness) : IO Unit := do
   let db ← openFresh h "matrix"
   commitKv h db "k" "v"
   checkOk h (← db.shutdown) "matrix: shutdown"
   checkOk h (← db.shutdown) "matrix: shutdown idempotent"
-  checkOk h (← db.close) "matrix: close"
-  checkOk h (← db.close) "matrix: close idempotent"
-  checkOk h (← db.shutdown) "matrix: shutdown after close ok"
-  let db2 ← openFresh h "matrix2"
-  commitKv h db2 "k" "v"
-  checkOk h (← db2.close) "matrix2: close"
-  checkErr h (← db2.shutdown) .DbClosed
-    "matrix2: shutdown after close is DbClosed"
+  checkOk h (← db.shutdown) "matrix: shutdown idempotent 2"
+  checkErrAny h (← db.begin) .DbClosed "matrix: begin after shutdown"
   let want : List (String × String) := [("k", "v")]
-  let db3 ← reopen h "matrix"
-  check h ((← scanAll h db3) == want) "matrix: state"
-  checkOk h (← db3.close) "matrix: close reopened"
-  let db4 ← reopen h "matrix2"
-  check h ((← scanAll h db4) == want) "matrix2: state"
-  checkOk h (← db4.close) "matrix2: close reopened"
+  let db2 ← reopen h "matrix"
+  check h ((← scanAll h db2) == want) "matrix: state"
+  checkOk h (← db2.shutdown) "matrix: shutdown reopened"
   cleanup (← scratchPath "matrix")
-  cleanup (← scratchPath "matrix2")
+
+/-- Number of open file descriptors of this process, counted
+from /proc/self/fd (Linux). The directory read occupies one
+descriptor itself while counting, identically in every
+measurement, so deltas are exact. -/
+private def openFdCount : IO Nat := do
+  let entries ← System.FilePath.readDir "/proc/self/fd"
+  return entries.size
+
+-- ------------------------------------------------------------------
+-- D17's headline behavior, observed directly: a successful
+-- shutdown releases the database's file descriptors while the
+-- Db value is still alive. Reopening (the check above) cannot
+-- pin this — it works either way on Linux — and in Lean there
+-- is no destructor that could be releasing the descriptors
+-- behind the scenes, so the count dropping back to baseline
+-- can only be shutdown's own step 4 (Tx.lean) doing it.
+-- ------------------------------------------------------------------
+def shutdownReleasesFileDescriptors (h : Harness) : IO Unit := do
+  let base ← scratchPath "fds"
+  cleanup base
+  let before ← openFdCount
+  match ← Db.open base with
+  | .error e => check h false s!"fds: open ({e.error})"
+  | .ok db =>
+    check h true "fds: open"
+    commitKv h db "k" "v"
+    let whileOpen ← openFdCount
+    check h (whileOpen > before) "fds: open Db holds descriptors"
+    checkOk h (← db.shutdown) "fds: shutdown"
+    -- The Db value is still alive here; only shutdown ran.
+    let after ← openFdCount
+    check h (after < whileOpen)
+      "fds: shutdown releases descriptors"
+    checkEq h after before
+      "fds: descriptor count back to baseline"
+  cleanup base
 
 -- ------------------------------------------------------------------
 -- Tx handles after shutdown: finished and still-active alike,
@@ -266,7 +298,6 @@ def txHandlesAfterShutdown (h : Harness) : IO Unit := do
         .DbClosed "handles: reader scan"
       checkErr h (← reader.rollback) .DbClosed
         "handles: reader rollback"
-  checkOk h (← db.close) "handles: close"
   cleanup (← scratchPath "handles")
 
 -- ------------------------------------------------------------------
@@ -285,14 +316,15 @@ def checkpointRecordInWal (h : Harness) : IO Unit := do
     commitKv h db "a" "1"
     commitKv h db "b" "2"
     checkOk h (← db.shutdown) "ckpt: shutdown"
-    checkOk h (← db.close) "ckpt: close"
   let wal ← readWholeFile h (base ++ ".wal")
   check h (!wal.isEmpty) "ckpt: wal non-empty"
   let records ← walkWalImage h wal
   let mut checkpoints := 0
+  let mut ckptOffset : UInt64 := 0
   for (offset, decoded) in records do
     if decoded.record.type == .Checkpoint then
       checkpoints := checkpoints + 1
+      ckptOffset := offset
       checkEq h decoded.record.txId 0 "ckpt: tx id 0"
       checkEq h decoded.record.prevLsn 0 "ckpt: prev lsn 0"
       checkEq h decoded.record.checkpointLsn offset
@@ -301,7 +333,8 @@ def checkpointRecordInWal (h : Harness) : IO Unit := do
         wal.size.toUInt64 "ckpt: checkpoint is last"
   checkEq h checkpoints 1 "ckpt: exactly one checkpoint"
   -- The project's own analysis path accepts the WAL unchanged:
-  -- the record enters neither the committed nor the loser set.
+  -- the record enters neither the committed nor the loser set,
+  -- and analysis reports it as the replay start (D18).
   match ← File.open (base ++ ".wal") oRdOnly with
   | .error _ => check h false "ckpt: analysis open"
   | .ok f =>
@@ -313,6 +346,8 @@ def checkpointRecordInWal (h : Harness) : IO Unit := do
         "ckpt: analysis end is file size"
       checkEq h analysis.committed.size 2 "ckpt: two committed"
       check h analysis.losers.isEmpty "ckpt: no losers"
+      checkEq h analysis.lastCheckpointLsn ckptOffset
+        "ckpt: analysis replay start is the checkpoint"
     f.close
   cleanup base
 
@@ -336,7 +371,6 @@ def checkpointThenMoreWorkSurvivesCrashState (h : Harness) :
     commitKv h db "a" "1"
     model := [("a", "1")]
     checkOk h (← db.shutdown) "ckcrash: shutdown"
-    checkOk h (← db.close) "ckcrash: close"
   match ← Db.open base with
   | .error e => check h false s!"ckcrash: reopen ({e.error})"
   | .ok db =>
@@ -347,12 +381,12 @@ def checkpointThenMoreWorkSurvivesCrashState (h : Harness) :
     -- Freeze the crash state: copies of both files while the
     -- session is live. The copies are what a crash leaves —
     -- WAL complete through the last commit, DB file possibly
-    -- behind. Closing the original afterwards does not touch
-    -- the copies.
+    -- behind. Shutting the original down afterwards does not
+    -- touch the copies.
     writeWholeFile h copy (← readWholeFile h base)
     writeWholeFile h (copy ++ ".wal")
       (← readWholeFile h (base ++ ".wal"))
-    checkOk h (← db.close) "ckcrash: close 2"
+    checkOk h (← db.shutdown) "ckcrash: shutdown 2"
   -- The checkpoint is mid-log in the copied WAL: records
   -- follow it.
   let copyWal ← readWholeFile h (copy ++ ".wal")
@@ -371,7 +405,7 @@ def checkpointThenMoreWorkSurvivesCrashState (h : Harness) :
     check h true "ckcrash: open copy"
     check h ((← scanAll h db) == model)
       "ckcrash: copy recovers to full committed state"
-    checkOk h (← db.close) "ckcrash: close copy"
+    checkOk h (← db.shutdown) "ckcrash: shutdown copy"
   cleanup base
   cleanup copy
 
@@ -390,7 +424,7 @@ def poisonedDbShutdownReportsError (h : Harness) : IO Unit := do
   | .ok db =>
     check h true "sd-poison: open"
     commitKv h db "base" "1"
-    checkOk h (← db.close) "sd-poison: close setup"
+    checkOk h (← db.shutdown) "sd-poison: shutdown setup"
   match ← Db.open base with
   | .error e => check h false s!"sd-poison: reopen ({e.error})"
   | .ok db =>
@@ -410,13 +444,16 @@ def poisonedDbShutdownReportsError (h : Harness) : IO Unit := do
     checkErr h (← db.shutdown) .Io "sd-poison: shutdown answers Io"
     checkErr h (← db.shutdown) .Io
       "sd-poison: shutdown retry answers Io"
-    let _ ← db.close
+    -- No public escape hatch remains (D17): the failed shutdown
+    -- leaves the files open for a retry; the handle is simply
+    -- dropped here (the test process's exit releases them).
   cleanup base
 
 def run (h : Harness) : IO Unit := do
   shutdownAbortsActiveTx h
   shutdownFlushesDbFile h
-  closeShutdownMatrix h
+  shutdownIdempotentAndReleasing h
+  shutdownReleasesFileDescriptors h
   txHandlesAfterShutdown h
   checkpointRecordInWal h
   checkpointThenMoreWorkSurvivesCrashState h

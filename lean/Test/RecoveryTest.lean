@@ -11,6 +11,7 @@ import JomoDB.File
 import JomoDB.LogRecord
 import JomoDB.Db
 import JomoDB.Tx
+import JomoDB.Recovery
 import JomoDB.Open
 import Test.Harness
 import Test.TxTest
@@ -63,7 +64,43 @@ def walSize (h : Harness) (base : String) : IO UInt64 := do
       f.close
       return 0
 
-/-- Builds a database with two committed keys, closed cleanly. -/
+def readWholeFile (h : Harness) (path : String) : IO ByteArray := do
+  match ← File.open path oRdOnly with
+  | .error _ =>
+    check h false "read whole: open"
+    return ByteArray.empty
+  | .ok f =>
+    match ← f.size with
+    | .error _ =>
+      check h false "read whole: size"
+      f.close
+      return ByteArray.empty
+    | .ok sz =>
+      if sz == 0 then
+        f.close
+        return ByteArray.empty
+      match ← f.readAt 0 sz.toNat with
+      | .error _ =>
+        check h false "read whole: read"
+        f.close
+        return ByteArray.empty
+      | .ok bytes =>
+        f.close
+        return bytes
+
+def writeWholeFile (h : Harness) (path : String)
+    (bytes : ByteArray) : IO Unit := do
+  match ← File.open path (oRdWr ||| oCreat ||| oTrunc) with
+  | .error _ => check h false "write whole: open"
+  | .ok f =>
+    if !bytes.isEmpty then
+      match ← f.writeAt 0 bytes with
+      | .error _ => check h false "write whole: write"
+      | .ok () => check h true "write whole: write"
+    f.close
+
+/-- Builds a database with two committed keys, shut down
+cleanly (its WAL therefore ends with a Checkpoint record). -/
 def makeDb (h : Harness) (name : String) : IO String := do
   let base ← scratchPath name
   cleanup base
@@ -73,7 +110,7 @@ def makeDb (h : Harness) (name : String) : IO String := do
     check h true s!"make_db {name}: open"
     commitKv h db "alpha" "1"
     commitKv h db "beta" "2"
-    checkOk h (← db.close) "make_db: close"
+    checkOk h (← db.shutdown) "make_db: shutdown"
   return base
 
 def checkTwoKeys (h : Harness) (base : String) : IO Unit := do
@@ -85,7 +122,7 @@ def checkTwoKeys (h : Harness) (base : String) : IO Unit := do
       "two keys: alpha is 1"
     check h ((← committedGet h db "beta") == some "2")
       "two keys: beta is 2"
-    checkOk h (← db.close) "two keys: close"
+    checkOk h (← db.shutdown) "two keys: shutdown"
 
 -- ------------------------------------------------------------------
 -- A torn tail (partial record, then garbage) is ignored; the
@@ -108,7 +145,7 @@ def tornTailIsIgnored (h : Harness) : IO Unit := do
   | .ok db =>
     check h true "torn: open 2"
     commitKv h db "gamma" "3"
-    checkOk h (← db.close) "torn: close 2"
+    checkOk h (← db.shutdown) "torn: shutdown 2"
   match ← Db.open base with
   | .error e => check h false s!"torn: open 3 ({e.error})"
   | .ok db =>
@@ -117,7 +154,7 @@ def tornTailIsIgnored (h : Harness) : IO Unit := do
       "torn: gamma is 3"
     check h ((← committedGet h db "alpha") == some "1")
       "torn: alpha is 1"
-    checkOk h (← db.close) "torn: close 3"
+    checkOk h (← db.shutdown) "torn: shutdown 3"
   cleanup base
 
 -- ------------------------------------------------------------------
@@ -145,7 +182,7 @@ def badCrcStopsTheScan (h : Harness) : IO Unit := do
       check h true s!"badcrc {round}: open"
       check h ((← committedGet h db "alpha") == some "1")
         s!"badcrc {round}: alpha still 1 (not 99/7)"
-      checkOk h (← db.close) s!"badcrc {round}: close"
+      checkOk h (← db.shutdown) s!"badcrc {round}: shutdown"
   cleanup base
 
 -- ------------------------------------------------------------------
@@ -164,7 +201,7 @@ def craftedCommittedRedoAndLoserUndo (h : Harness) : IO Unit := do
   | .ok db =>
     check h true "crafted: open"
     commitKv h db "k" "committed"
-    checkOk h (← db.close) "crafted: close"
+    checkOk h (← db.shutdown) "crafted: shutdown"
   let win : LogRecord :=
     { type := .Update, txId := 100, key := bytesOf "k",
       before := some (bytesOf "committed"),
@@ -189,7 +226,7 @@ def craftedCommittedRedoAndLoserUndo (h : Harness) : IO Unit := do
       check h true s!"crafted {round}: open"
       check h ((← committedGet h db "k") == some "win")
         s!"crafted {round}: k is win"
-      checkOk h (← db.close) s!"crafted {round}: close"
+      checkOk h (← db.shutdown) s!"crafted {round}: shutdown"
   cleanup base
 
 -- ------------------------------------------------------------------
@@ -205,7 +242,7 @@ def txIdsNotReused (h : Harness) : IO Unit := do
   | .ok db =>
     check h true "txids: open"
     commitKv h db "k" "v1"
-    checkOk h (← db.close) "txids: close"
+    checkOk h (← db.shutdown) "txids: shutdown"
   let upd : LogRecord :=
     { type := .Update, txId := 1000000, key := bytesOf "k",
       before := some (bytesOf "v1"), after := some (bytesOf "v2") }
@@ -224,20 +261,21 @@ def txIdsNotReused (h : Harness) : IO Unit := do
       checkOk h (← tx.put (bytesOf "k") (bytesOf "v3"))
         "txids: put v3"
       checkOk h (← tx.rollback) "txids: rollback"
-    checkOk h (← db.close) "txids: close 2"
+    checkOk h (← db.shutdown) "txids: shutdown 2"
   match ← Db.open base with
   | .error e => check h false s!"txids: reopen 2 ({e.error})"
   | .ok db =>
     check h true "txids: reopen 2"
     check h ((← committedGet h db "k") == some "v2")
       "txids: k still v2 (rollback stayed rolled back)"
-    checkOk h (← db.close) "txids: close 3"
+    checkOk h (← db.shutdown) "txids: shutdown 3"
   cleanup base
 
 -- ------------------------------------------------------------------
 -- An aborted-at-runtime transaction whose undo pages reached the
--- DB file (forced by a tiny buffer pool and a flush at close)
--- stays aborted after reopen: recovery undoes it from the WAL.
+-- DB file (forced by a tiny buffer pool and the flush at
+-- shutdown) stays aborted after reopen: recovery undoes it from
+-- the WAL.
 -- ------------------------------------------------------------------
 def runtimeAbortSurvivesReopen (h : Harness) : IO Unit := do
   let base ← scratchPath "abortreopen"
@@ -257,7 +295,7 @@ def runtimeAbortSurvivesReopen (h : Harness) : IO Unit := do
         checkOk h (← tx.put (bytesOf key) (bytesOf "f"))
           s!"abortreopen: put {key}"
       checkOk h (← tx.rollback) "abortreopen: rollback"
-    checkOk h (← db.close) "abortreopen: close"
+    checkOk h (← db.shutdown) "abortreopen: shutdown"
   match ← Db.open base with
   | .error e => check h false s!"abortreopen: reopen ({e.error})"
   | .ok db =>
@@ -266,12 +304,147 @@ def runtimeAbortSurvivesReopen (h : Harness) : IO Unit := do
       "abortreopen: k is orig"
     check h ((← committedGet h db "filler000") == none)
       "abortreopen: filler000 absent"
-    checkOk h (← db.close) "abortreopen: close 2"
+    checkOk h (← db.shutdown) "abortreopen: shutdown 2"
   cleanup base
 where
   pad3 (n : Nat) : String :=
     let s := toString n
     String.ofList (List.replicate (3 - s.length) '0') ++ s
+
+-- ------------------------------------------------------------------
+-- Checkpoint-start recovery (D18), the end-to-end form: session
+-- 1 commits data and shuts down cleanly, so the WAL holds a
+-- Checkpoint record and the DB file is durable through it.
+-- Session 2 adds a committed write and an uncommitted one, then
+-- "crashes" — the crash state is frozen by copying both files
+-- mid-session (the ShutdownTest technique). Reopening the
+-- copies must show the pre-checkpoint data intact, the
+-- post-checkpoint commit present, and the uncommitted write
+-- absent.
+-- ------------------------------------------------------------------
+def checkpointStartRecoversPostCheckpointWork (h : Harness) :
+    IO Unit := do
+  let base ← scratchPath "ckptstart"
+  let copy ← scratchPath "ckptstart-copy"
+  cleanup base
+  cleanup copy
+  match ← Db.open base with
+  | .error e => check h false s!"ckptstart: open ({e.error})"
+  | .ok db =>
+    check h true "ckptstart: open"
+    commitKv h db "pre" "old"
+    commitKv h db "keep" "1"
+    checkOk h (← db.shutdown) "ckptstart: shutdown"
+  match ← Db.open base with
+  | .error e => check h false s!"ckptstart: reopen ({e.error})"
+  | .ok db =>
+    check h true "ckptstart: reopen"
+    match ← db.begin with
+    | .error e => check h false s!"ckptstart: begin ghost ({e.error})"
+    | .ok ghost =>
+      checkOk h (← ghost.put (bytesOf "ghost") (bytesOf "x"))
+        "ckptstart: ghost put"
+      -- A commit after the ghost's put: its flush carries the
+      -- ghost's Update record into the file copy below, so the
+      -- loser is genuinely present in the crash state's WAL.
+      commitKv h db "post" "new"
+      writeWholeFile h copy (← readWholeFile h base)
+      writeWholeFile h (copy ++ ".wal")
+        (← readWholeFile h (base ++ ".wal"))
+      -- The session value is dropped without shutdown — for
+      -- the copies, this is the crash.
+  -- The frozen WAL really has a checkpoint to start from, with
+  -- records after it.
+  match ← File.open (copy ++ ".wal") oRdOnly with
+  | .error _ => check h false "ckptstart: analysis open"
+  | .ok f =>
+    match ← f.size with
+    | .error _ => check h false "ckptstart: analysis size"
+    | .ok sz =>
+      match ← analyzeWal f sz with
+      | .error e => check h false s!"ckptstart: analysis ({e.error})"
+      | .ok analysis =>
+        check h true "ckptstart: analysis"
+        check h (analysis.lastCheckpointLsn > 0)
+          "ckptstart: checkpoint present"
+        check h (analysis.lastCheckpointLsn < analysis.validLogEnd)
+          "ckptstart: records follow the checkpoint"
+    f.close
+  match ← Db.open copy with
+  | .error e => check h false s!"ckptstart: open copy ({e.error})"
+  | .ok db =>
+    check h true "ckptstart: open copy"
+    check h ((← committedGet h db "pre") == some "old")
+      "ckptstart: pre-checkpoint data intact"
+    check h ((← committedGet h db "keep") == some "1")
+      "ckptstart: keep intact"
+    check h ((← committedGet h db "post") == some "new")
+      "ckptstart: post-checkpoint commit present"
+    check h ((← committedGet h db "ghost") == none)
+      "ckptstart: uncommitted write absent"
+    checkOk h (← db.shutdown) "ckptstart: shutdown copy"
+  cleanup base
+  cleanup copy
+
+-- ------------------------------------------------------------------
+-- Checkpoint-start recovery (D18), the discriminating form:
+-- pre-checkpoint records are NOT replayed. The DB file holds
+-- "victim" at its checkpointed value; the WAL is then replaced
+-- wholesale with a crafted one holding a committed PUT of
+-- "victim" to a STALE value BEFORE a Checkpoint record, and
+-- nothing after it. Opening must yield the checkpointed value:
+-- full replay would wrongly resurrect the stale one. (The
+-- crafted checkpoint's payload is its own offset, exactly as
+-- shutdown writes it.)
+-- ------------------------------------------------------------------
+def checkpointStartSkipsStaleReplay (h : Harness) : IO Unit := do
+  let base ← scratchPath "ckptstale"
+  cleanup base
+  match ← Db.open base with
+  | .error e => check h false s!"ckptstale: open ({e.error})"
+  | .ok db =>
+    check h true "ckptstale: open"
+    commitKv h db "victim" "good"
+    commitKv h db "other" "x"
+    checkOk h (← db.shutdown) "ckptstale: shutdown"
+  -- The crafted WAL: [Update tx7 victim=stale][Commit tx7]
+  -- [Checkpoint]. It certifies nothing about "other" — that
+  -- key's value comes from the DB file alone.
+  let upd : LogRecord :=
+    { type := .Update, txId := 7, key := bytesOf "victim",
+      after := some (bytesOf "stale") }
+  let updEnc := encodeLogRecord upd
+  let commit : LogRecord := { type := .Commit, txId := 7 }
+  let commitEnc := encodeLogRecord commit
+  let ckpt : LogRecord :=
+    { type := .Checkpoint,
+      checkpointLsn := (updEnc.size + commitEnc.size).toUInt64 }
+  let ckptEnc := encodeLogRecord ckpt
+  let crafted := updEnc ++ commitEnc ++ ckptEnc
+  writeWholeFile h (base ++ ".wal") crafted
+  -- Analysis sees the crafted checkpoint as the replay start.
+  match ← File.open (base ++ ".wal") oRdOnly with
+  | .error _ => check h false "ckptstale: analysis open"
+  | .ok f =>
+    match ← analyzeWal f crafted.size.toUInt64 with
+    | .error e => check h false s!"ckptstale: analysis ({e.error})"
+    | .ok analysis =>
+      check h true "ckptstale: analysis"
+      checkEq h analysis.lastCheckpointLsn ckpt.checkpointLsn
+        "ckptstale: replay start is the crafted checkpoint"
+      checkEq h analysis.validLogEnd crafted.size.toUInt64
+        "ckptstale: valid end is the crafted size"
+    f.close
+  match ← Db.open base with
+  | .error e => check h false s!"ckptstale: reopen ({e.error})"
+  | .ok db =>
+    check h true "ckptstale: reopen"
+    check h ((← committedGet h db "victim") == some "good")
+      "ckptstale: checkpointed value survives (no stale replay)"
+    check h ((← committedGet h db "other") == some "x")
+      "ckptstale: other key from the DB file"
+    checkOk h (← db.shutdown) "ckptstale: shutdown"
+  cleanup base
 
 def run (h : Harness) : IO Unit := do
   tornTailIsIgnored h
@@ -279,5 +452,7 @@ def run (h : Harness) : IO Unit := do
   craftedCommittedRedoAndLoserUndo h
   txIdsNotReused h
   runtimeAbortSurvivesReopen h
+  checkpointStartRecoversPostCheckpointWork h
+  checkpointStartSkipsStaleReplay h
 
 end Test.RecoveryTest

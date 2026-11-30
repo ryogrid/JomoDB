@@ -55,12 +55,14 @@ DbInner::DbInner(DiskManager&& disk_manager, std::size_t frame_count,
       next_tx_id_(tx_id_seed) {}
 
 DbInner::~DbInner() {
-    // Best-effort attempt at the close protocol; a destructor
-    // cannot report errors, so the result is discarded (07
-    // section 1). close() is idempotent, so this is unconditional:
-    // after a shutdown() the closing state is already set, but the
-    // file-closing half of the protocol is still owed, and only
-    // close() performs it.
+    // Best-effort attempt at the internal close protocol; a
+    // destructor cannot report errors, so the result is
+    // discarded (07 section 1). close() is idempotent, so this
+    // is unconditional: after a successful shutdown(),
+    // close_attempted_ is already set and this is a no-op;
+    // after a failed shutdown — or none — the flush-and-release
+    // half of termination is still owed, and only close()
+    // performs it.
     auto result = close();
     (void)result;
 }
@@ -479,6 +481,10 @@ std::uint64_t DbInner::page_count() const {
     return meta_.page_count;
 }
 
+// The internal close protocol (07 section 1): no longer part
+// of the public API since D17 — Db::shutdown is the only public
+// termination — but still the destructor's fallback and the
+// open paths' cleanup.
 std::expected<void, ErrorState> DbInner::close() {
     std::lock_guard<std::mutex> lock(close_mutex_);
     if (close_attempted_) return {};
@@ -510,9 +516,12 @@ std::expected<void, ErrorState> DbInner::shutdown() {
     std::lock_guard<std::mutex> lock(close_mutex_);
     if (shutdown_done_) return {};
     if (close_attempted_) {
-        // close() already ran its protocol and closed the files:
-        // the verified protocol below — and in particular its
-        // Checkpoint record — can no longer be performed.
+        // The internal close() already ran its protocol and
+        // closed the files (reachable only from the destructor
+        // or an open-path cleanup racing this call — the public
+        // API has no close since D17): the verified protocol
+        // below — and in particular its Checkpoint record — can
+        // no longer be performed.
         return std::unexpected(ErrorState{Error::DbClosed});
     }
 
@@ -584,8 +593,10 @@ std::expected<void, ErrorState> DbInner::shutdown() {
     // state was set and the last active transaction aborted).
     // Written only when step 2 succeeded: a certificate for a
     // flush that failed would be a durable falsehood, while a
-    // missing certificate is always safe — recovery ignores the
-    // record and replays the log in full (05 section 5).
+    // missing certificate is always safe — recovery then simply
+    // starts its replay at the previous Checkpoint record, or
+    // at offset 0 when there is none, and reaches the same
+    // state (05 section 5).
     if (flushed && synced) {
         LogRecord record;
         record.type = LogRecordType::kCheckpoint;
@@ -607,6 +618,18 @@ std::expected<void, ErrorState> DbInner::shutdown() {
     }
 
     if (!first_error) return first_error;
+
+    // Step 4: the protocol is complete and its certificate is
+    // durable — release the files, exactly as the internal
+    // close() would. This is what makes shutdown() the only
+    // public termination operation (D17): a successful shutdown
+    // leaves nothing open. close_attempted_ is set so the
+    // destructor's internal close() becomes a no-op — it must
+    // never flush to already-closed files. A FAILED shutdown
+    // does not reach this step: it returns above with the files
+    // still open, so it may be retried, exactly as before.
+    disk.close_files();
+    close_attempted_ = true;
     shutdown_done_ = true;
     return {};
 }

@@ -434,17 +434,17 @@ released.
   latch is held while the caller (or the scan loop between leaves)
   does other work. This matches the cursor discipline of
   `03-b-link-tree.md` section 8.
-- **`Db::close` is explicit; the destructor is the safety net.**
-  `close()` performs the full flush-and-close protocol and is
-  idempotent (`07-public-api.md` section 1). If a `Db` handle is
-  destroyed without `close`, the `DbInner` destructor (run when the
-  last `shared_ptr` goes away) makes a best-effort attempt at the same
-  protocol and discards errors — durability guarantees are only
-  promised through `close` and through commit-time WAL syncs, never
-  through destruction. `Db::shutdown` is the strict graceful variant
-  of the same protocol: it enters the closing state before aborting,
-  verifies that no transaction remains active before flushing, and
-  certifies the flushed recovery point with a Checkpoint record in
-  the WAL (`05-wal-and-recovery.md` section 2), for programs that
-  want the flush confirmed and on record while the files stay open
-  until `close`.
+- **`Db::shutdown` is the only public termination; the destructor
+  is the safety net.** `shutdown()` performs the strict graceful
+  protocol and is idempotent on success (`07-public-api.md`
+  section 1; decision D17): it enters the closing state before
+  aborting, verifies that no transaction remains active before
+  flushing, certifies the flushed recovery point with a Checkpoint
+  record in the WAL (`05-wal-and-recovery.md` section 2), and then
+  closes the files. If a `Db` handle is destroyed without
+  `shutdown`, the `DbInner` destructor (run when the last
+  `shared_ptr` goes away) makes a best-effort attempt at the
+  internal close protocol — force-roll-back, flush, sync, file
+  release — and discards errors: durability guarantees are only
+  promised through `shutdown` and through commit-time WAL syncs,
+  never through destruction.

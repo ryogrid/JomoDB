@@ -160,7 +160,8 @@ def sbCheckpoint (sb : ScriptBuilder) : ScriptBuilder :=
 def buildScript (rng : Rng) (txCount : Nat)
     (keyPool : List String)
     (committed : List (String × String)) (firstTxId : TxId)
-    (valueCounterBase : Nat) : IO Script := do
+    (valueCounterBase : Nat) (insertCheckpoints : Bool := true) :
+    IO Script := do
   let mut sb : ScriptBuilder := {}
   let mut committedModel := committed
   let mut nextTx := firstTxId
@@ -207,7 +208,19 @@ def buildScript (rng : Rng) (txCount : Nat)
       let (sb', _) := sbAppend sb { type := .Abort } tx prev
       sb := sb'
     -- Otherwise the transaction is a silent loser.
-    if (← rng.below 3) == 0 then
+    -- With probability 1/3, a Checkpoint record between
+    -- transactions. Suppressed for the recovery rounds
+    -- (insertCheckpoints == false): a Checkpoint record
+    -- certifies that the DB file was synced through its LSN
+    -- (05 section 2), and recovery now starts its replay at
+    -- the last one (D18) — but a round's DB file is the frozen
+    -- baseline, which no mid-script shutdown ever synced, so a
+    -- script checkpoint there would be a false certificate no
+    -- real execution can produce. The rounds still exercise
+    -- checkpoint-start replay at the one checkpoint a real WAL
+    -- can hold against that file: the baseline's own, written
+    -- by makeBaseline's shutdown.
+    if insertCheckpoints && (← rng.below 3) == 0 then
       sb := sbCheckpoint sb
   return { records := sb.records, ends := sb.ends, bytes := sb.bytes,
            committedModel }
@@ -546,7 +559,7 @@ def makeBaseline (h : Harness) (name : String)
             | .error e =>
               check h false s!"fuzz baseline: put ({e.error})"
         checkOk h (← tx.commit) "fuzz baseline: commit"
-    checkOk h (← db.close) "fuzz baseline: close"
+    checkOk h (← db.shutdown) "fuzz baseline: shutdown"
   let dbBytes ← readWholeFile h base
   let walBytes ← readWholeFile h (base ++ ".wal")
   return { base, model, dbBytes, walBytes }
@@ -579,7 +592,7 @@ def recoveryRound (h : Harness) (baseline : Baseline)
     let postKey := s!"post-{tag}"
     commitKv h db postKey "after"
     let withPost := assocSet expected postKey (some "after")
-    checkOk h (← db.close) s!"fuzz round {tag}: close"
+    checkOk h (← db.shutdown) s!"fuzz round {tag}: shutdown"
     match ← Db.open baseline.base with
     | .error e =>
       check h false s!"fuzz round {tag}: reopen ({e.error})"
@@ -587,7 +600,7 @@ def recoveryRound (h : Harness) (baseline : Baseline)
       check h true s!"fuzz round {tag}: reopen"
       checkModel h db2 withPost
         s!"fuzz round {tag}: state after post commit"
-      checkOk h (← db2.close) s!"fuzz round {tag}: close 2"
+      checkOk h (← db2.shutdown) s!"fuzz round {tag}: shutdown 2"
 
 def recoveryFuzz (h : Harness) : IO Unit := do
   let keys := ["aa", "ab", "b", "c", "dd", "e"]
@@ -631,7 +644,7 @@ def recoveryFuzz (h : Harness) : IO Unit := do
     | .ok db =>
       check h true s!"fuzz structured {tag}: open"
       checkModel h db want s!"fuzz structured {tag}: state"
-      checkOk h (← db.close) s!"fuzz structured {tag}: close"
+      checkOk h (← db.shutdown) s!"fuzz structured {tag}: shutdown"
   let full := baseline.walBytes ++ script.bytes
   -- Case 0: whole appended region torn away.
   runCase baseline.walBytes baseline.model "s0"
@@ -690,13 +703,13 @@ def recoveryFuzz (h : Harness) : IO Unit := do
     check h (modelEq visible want) "fuzz case5: state == model"
     check h (assocLookup visible "c" == some "W1")
       "fuzz case5: c holds the committed value W1"
-    checkOk h (← db.close) "fuzz case5: close"
+    checkOk h (← db.shutdown) "fuzz case5: shutdown"
   -- Random rounds.
   for seed in [1:61] do
     let rng ← Rng.new seed.toUInt64
     let txCount := 1 + (← rng.below 4)
     let script ← buildScript rng txCount keys baseline.model 10000
-      (seed * 100)
+      (seed * 100) false
     let mode ← rng.below 5
     recoveryRound h baseline script rng mode s!"r{seed}"
     if (← h.failures.get) > 20 then

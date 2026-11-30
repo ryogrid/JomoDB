@@ -142,13 +142,13 @@ def basicCommitAndReopen (h : Harness) : IO Unit := do
     "basic: apple is red"
   check h ((← committedGet h db "missing") == none)
     "basic: missing is absent"
-  checkOk h (← db.close) "basic: close"
+  checkOk h (← db.shutdown) "basic: shutdown"
   let db2 ← reopen h "basic"
   check h ((← committedGet h db2 "apple") == some "red")
     "basic: apple survives reopen"
   check h ((← committedGet h db2 "banana") == some "yellow")
     "basic: banana survives reopen"
-  checkOk h (← db2.close) "basic: close 2"
+  checkOk h (← db2.shutdown) "basic: shutdown 2"
   cleanup base
 
 def ownWritesVisibleAndEmptyValue (h : Harness) : IO Unit := do
@@ -167,7 +167,7 @@ def ownWritesVisibleAndEmptyValue (h : Harness) : IO Unit := do
     | .ok v => check h v.isEmpty "own: empty value is empty"
     | .error _ => check h false "own: empty value is empty"
     checkOk h (← tx.commit) "own: commit"
-  checkOk h (← db.close) "own: close"
+  checkOk h (← db.shutdown) "own: shutdown"
 
 def interleavedConflicts (h : Harness) : IO Unit := do
   let db ← openFresh h "conflicts"
@@ -229,7 +229,7 @@ def interleavedConflicts (h : Harness) : IO Unit := do
     checkOk h (← a.commit) "conflicts: a commit"
     checkOk h (← b.commit) "conflicts: b commit"
   | _, _ => check h false "conflicts: begins 5"
-  checkOk h (← db.close) "conflicts: close"
+  checkOk h (← db.shutdown) "conflicts: shutdown"
 
 def forcedAbortRollsBackEarlierWrites (h : Harness) : IO Unit := do
   let db ← openFresh h "forcedabort"
@@ -254,7 +254,7 @@ def forcedAbortRollsBackEarlierWrites (h : Harness) : IO Unit := do
       checkOk h (← other.rollback) "forced: other rollback"
       check h ((← committedGet h db "held") == some "by-other")
         "forced: held restored"
-  checkOk h (← db.close) "forced: close"
+  checkOk h (← db.shutdown) "forced: shutdown"
 
 def rollbackCorrectness (h : Harness) : IO Unit := do
   let db ← openFresh h "rollback"
@@ -303,7 +303,7 @@ def rollbackCorrectness (h : Harness) : IO Unit := do
       "rb: gone restored"
     check h ((← committedGet h db "extra") == none)
       "rb: extra rolled back"
-  checkOk h (← db.close) "rb: close"
+  checkOk h (← db.shutdown) "rb: shutdown"
 
 def finishedTxIsInert (h : Harness) : IO Unit := do
   let db ← openFresh h "inert"
@@ -331,12 +331,12 @@ def finishedTxIsInert (h : Harness) : IO Unit := do
       "inert: rollback after rollback"
     checkErr h (← tx2.commit) .TxNotActive
       "inert: commit after rollback"
-  checkOk h (← db.close) "inert: close"
+  checkOk h (← db.shutdown) "inert: shutdown"
 
 /-- Adaptation of the C++ `destructor_rolls_back`: Lean has no
 Tx destructor (PORTING.md P3), so the still-active transaction
-is abandoned WITHOUT an explicit rollback and `Db.close`'s
-force-rollback is what aborts it — the same observable end
+is abandoned WITHOUT an explicit rollback and `Db.shutdown`'s
+abort pass is what aborts it — the same observable end
 state the C++ destructor path produces. -/
 def destructorRollsBack (h : Harness) : IO Unit := do
   let db ← openFresh h "dtor"
@@ -348,13 +348,13 @@ def destructorRollsBack (h : Harness) : IO Unit := do
       "dtor: put stable"
     checkOk h (← tx.put (bytesOf "temp") (bytesOf "t")) "dtor: put temp"
     -- No commit, no rollback: the handle is simply dropped here.
-  -- close() force-rolls-back the abandoned transaction.
-  checkOk h (← db.close) "dtor: close"
+  -- shutdown() aborts the abandoned transaction.
+  checkOk h (← db.shutdown) "dtor: shutdown"
   let db2 ← reopen h "dtor"
   check h ((← committedGet h db2 "stable") == some "s")
     "dtor: stable unchanged"
   check h ((← committedGet h db2 "temp") == none) "dtor: temp absent"
-  checkOk h (← db2.close) "dtor: close 2"
+  checkOk h (← db2.shutdown) "dtor: shutdown 2"
 
 def notfoundLeavesTxActive (h : Harness) : IO Unit := do
   let db ← openFresh h "notfound"
@@ -371,7 +371,7 @@ def notfoundLeavesTxActive (h : Harness) : IO Unit := do
     checkOk h (← tx.commit) "notfound: commit"
     check h ((← committedGet h db "nope") == some "now")
       "notfound: value committed"
-  checkOk h (← db.close) "notfound: close"
+  checkOk h (← db.shutdown) "notfound: shutdown"
 
 def validationLeavesTxActive (h : Harness) : IO Unit := do
   let db ← openFresh h "validation"
@@ -400,7 +400,7 @@ def validationLeavesTxActive (h : Harness) : IO Unit := do
     checkOk h (← tx.commit) "validation: commit"
     check h ((← committedGet h db "k") == some "fine")
       "validation: value committed"
-  checkOk h (← db.close) "validation: close"
+  checkOk h (← db.shutdown) "validation: shutdown"
 
 def scanRangeSemantics (h : Harness) : IO Unit := do
   let db ← openFresh h "scan"
@@ -457,7 +457,7 @@ def scanRangeSemantics (h : Harness) : IO Unit := do
         (← scanner.scanRange ByteArray.empty ByteArray.empty)
         .TxAborted "scan: scan over held key aborts"
       checkOk h (← holder.rollback) "scan: holder rollback"
-  checkOk h (← db.close) "scan: close"
+  checkOk h (← db.shutdown) "scan: shutdown"
 
 def readOnlyCommitWritesNoWal (h : Harness) : IO Unit := do
   let base ← scratchPath "readonly"
@@ -472,7 +472,7 @@ def readOnlyCommitWritesNoWal (h : Harness) : IO Unit := do
     checkOk h (← tx.commit) "readonly: commit"
   checkEq h (← walFileSize h base) before
     "readonly: wal size unchanged"
-  checkOk h (← db.close) "readonly: close"
+  checkOk h (← db.shutdown) "readonly: shutdown"
   cleanup base
 
 def closedDbAnswers (h : Harness) : IO Unit := do
@@ -482,18 +482,18 @@ def closedDbAnswers (h : Harness) : IO Unit := do
   | .error e => check h false s!"closed: begin ({e.error})"
   | .ok tx =>
     checkOk h (← tx.put (bytesOf "k") (bytesOf "v")) "closed: put"
-    -- close() force-rolls-back the still-active transaction.
-    checkOk h (← db.close) "closed: close"
+    -- shutdown() aborts the still-active transaction.
+    checkOk h (← db.shutdown) "closed: shutdown"
     checkErrAny h (← tx.get (bytesOf "k")) .DbClosed
-      "closed: get after close"
-    checkErr h (← tx.commit) .DbClosed "closed: commit after close"
-    checkErrAny h (← db.begin) .DbClosed "closed: begin after close"
-    checkOk h (← db.close) "closed: close idempotent"
+      "closed: get after shutdown"
+    checkErr h (← tx.commit) .DbClosed "closed: commit after shutdown"
+    checkErrAny h (← db.begin) .DbClosed "closed: begin after shutdown"
+    checkOk h (← db.shutdown) "closed: shutdown idempotent"
     -- The uncommitted write did not survive.
     let db2 ← reopen h "closed"
     check h ((← committedGet h db2 "k") == none)
       "closed: uncommitted write absent"
-    checkOk h (← db2.close) "closed: close 2"
+    checkOk h (← db2.shutdown) "closed: shutdown 2"
   cleanup base
 
 /-- A WAL I/O failure during commit poisons the Db (07
@@ -513,7 +513,7 @@ def walFailurePoisonsDb (h : Harness) : IO Unit := do
   cleanup base
   let db0 ← openFresh h "poison"
   commitKv h db0 "base" "1"
-  checkOk h (← db0.close) "poison: close setup"
+  checkOk h (← db0.shutdown) "poison: shutdown setup"
   let db ← reopen h "poison"
   let walBytes ← walFileSize h base
   check h (walBytes > 0) "poison: wal non-empty"
@@ -546,9 +546,10 @@ def walFailurePoisonsDb (h : Harness) : IO Unit := do
     checkErr h (← bystander.put (bytesOf "x") (bytesOf "y")) .Io
       "poison: bystander put"
     checkErr h (← bystander.commit) .Io "poison: bystander commit"
-    -- Close still runs (and reports the WAL failure); reopening
+    -- Shutdown still runs its protocol and honestly reports the
+    -- WAL failure (Error.Io, pinned in ShutdownTest); reopening
     -- is the documented way back, not exercised here.
-    let _ ← db.close
+    let _ ← db.shutdown
   cleanup base
 
 /-- Larger-scale sanity through the public API: many keys,
@@ -574,13 +575,13 @@ def manyKeysWithSmallPool (h : Harness) : IO Unit := do
     | .error e => check h false s!"many: scan ok ({e.error})"
     | .ok all => checkEq h all.size count "many: scan size"
     checkOk h (← tx.commit) "many: commit 2"
-  checkOk h (← db.close) "many: close"
+  checkOk h (← db.shutdown) "many: shutdown"
   let db2 ← reopen h "many"
   check h ((← committedGet h db2 "key0000") == some "val0")
     "many: key0000 after reopen"
   check h ((← committedGet h db2 "key0599") == some "val599")
     "many: key0599 after reopen"
-  checkOk h (← db2.close) "many: close 2"
+  checkOk h (← db2.shutdown) "many: shutdown 2"
   cleanup (← scratchPath "many")
 
 def run (h : Harness) : IO Unit := do

@@ -219,13 +219,13 @@ def run (h : Harness) : IO Unit := do
     checkEq h hist.size total
       "concurrency: history records every successful commit"
     verifyFinal h db hist "concurrency"
-    checkOk h (← db.close) "concurrency: close"
+    checkOk h (← db.shutdown) "concurrency: shutdown"
     match ← Db.open base with
     | .error e => check h false s!"concurrency: reopen ({e.error})"
     | .ok db2 =>
       check h true "concurrency: reopen"
       verifyFinal h db2 hist "concurrency (reopened)"
-      checkOk h (← db2.close) "concurrency: close after reopen"
+      checkOk h (← db2.shutdown) "concurrency: shutdown after reopen"
   cleanup base
 
 end Test.ConcurrencyTest

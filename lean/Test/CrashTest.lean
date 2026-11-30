@@ -50,7 +50,8 @@ steal_mode holds its Db as a local variable, so when
 steal_mode returns — before main's ::_exit — the Db is
 destroyed and ~DbInner runs the close protocol (force-roll-back
 of the still-active tx B, flush of every dirty page). The
-scenario therefore ends with Db.close here, not with
+scenario therefore ends with the internal close protocol
+(DbInner.close) here, not with
 abandonment: B's pages were genuinely stolen into the DB file
 during its puts (that is what the scenario exercises), the
 runtime roll-back then undoes them, and the reopen checks the
@@ -294,7 +295,7 @@ def checkSeedPoint (h : Harness) (seed : UInt64)
     let visible ← scanAll h db
     check h (modelEqScan model visible)
       s!"crash {tag}: visible state == committed-prefix model"
-    checkOk h (← db.close) s!"crash {tag}: close"
+    checkOk h (← db.shutdown) s!"crash {tag}: shutdown"
   cleanup base
 
 def checkSeed (h : Harness) (seed : UInt64) : IO Unit := do
@@ -320,7 +321,8 @@ def checkSeed (h : Harness) (seed : UInt64) : IO Unit := do
 -- (never finished) overwrites the base key and adds its own
 -- filler — with a tiny buffer pool B's dirty pages are written
 -- back (stolen) during its puts. The scenario then ends the way
--- the C++ helper does: Db.close force-rolls B back and flushes,
+-- the C++ helper does: the internal close protocol (the
+-- helper's Db destruction) force-rolls B back and flushes,
 -- and the reopen verifies none of B's stolen writes survive.
 -- ------------------------------------------------------------------
 def checkSteal (h : Harness) : IO Unit := do
@@ -362,7 +364,7 @@ def checkSteal (h : Harness) : IO Unit := do
       -- steal_mode returns, running the close protocol
       -- (force-roll-back of B + flush) before ::_exit; mirror
       -- that ending exactly (see the module header).
-    checkOk h (← db.close) "steal: close (helper destruction)"
+    checkOk h (← db.inner.close) "steal: internal close (helper destruction)"
   match ← Db.open base with
   | .error e => check h false s!"steal: reopen ({e.error})"
   | .ok db =>
@@ -381,7 +383,7 @@ def checkSteal (h : Harness) : IO Unit := do
       let key := s!"bfill{pad2 i}"
       check h (modelLookup visible key).isNone
         s!"steal: {key} absent (undone)"
-    checkOk h (← db.close) "steal: close"
+    checkOk h (← db.shutdown) "steal: shutdown"
   cleanup base
 where
   pad2 (n : Nat) : String :=

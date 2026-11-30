@@ -79,7 +79,7 @@ struct Fixture {
         return f;
     }
     void reopen(std::size_t frames) {
-        CHECK(inner->close().has_value());
+        CHECK(inner->shutdown().has_value());
         inner.reset();
         auto r = DbInner::open_existing(path, Options{.frame_count = frames});
         CHECK(r.has_value());
@@ -87,7 +87,7 @@ struct Fixture {
     }
     void dispose() {
         if (inner) {
-            CHECK(inner->close().has_value());
+            CHECK(inner->shutdown().has_value());
             inner.reset();
         }
         cleanup(path);

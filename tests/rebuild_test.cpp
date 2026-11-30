@@ -167,8 +167,14 @@ void append_to_wal(const std::string& base,
     wal.value().close();
 }
 
-// Builds a small database with three committed keys and closes
-// it cleanly.
+// Builds a small database with three committed keys and ends
+// the session by handle destruction: the internal close
+// protocol flushes everything and — unlike shutdown() — writes
+// no Checkpoint record. These scenarios predate checkpoints,
+// and their WALs must stay checkpoint-free so the open-time
+// detection and replay they exercise are the ones 05 section 7
+// originally specified; the checkpoint-present rebuild has its
+// own scenario (torn_page_with_checkpoint_rebuilds below).
 std::string make_small_db(const char* name) {
     const std::string base = scratch_path(name);
     cleanup(base);
@@ -178,7 +184,6 @@ std::string make_small_db(const char* name) {
         commit_kv(db.value(), "alpha", "1");
         commit_kv(db.value(), "beta", "2");
         commit_kv(db.value(), "gamma", "3");
-        CHECK(db.value().close().has_value());
     }
     return base;
 }
@@ -202,14 +207,14 @@ void torn_data_page_rebuilds() {
     CHECK(!file_exists(base + ".rebuild"));
     // Keeps working: a new commit, then another reopen.
     commit_kv(db.value(), "delta", "4");
-    CHECK(db.value().close().has_value());
+    CHECK(db.value().shutdown().has_value());
     auto db2 = Db::open(base);
     CHECK(db2.has_value());
     if (db2) {
         auto model = kSmallModel;
         model["delta"] = "4";
         CHECK(scan_all(db2.value()) == model);
-        CHECK(db2.value().close().has_value());
+        CHECK(db2.value().shutdown().has_value());
     }
     cleanup(base);
 }
@@ -227,7 +232,7 @@ void torn_meta_page_rebuilds() {
     if (!db) return;
     CHECK(scan_all(db.value()) == kSmallModel);
     commit_kv(db.value(), "delta", "4");
-    CHECK(db.value().close().has_value());
+    CHECK(db.value().shutdown().has_value());
     cleanup(base);
 }
 
@@ -259,7 +264,9 @@ void torn_internal_and_leaf_pages_rebuild() {
             }
             CHECK(tx.value().commit().has_value());
         }
-        CHECK(db.value().close().has_value());
+        // Session ends by destruction (no Checkpoint record):
+        // the reopens below must replay the whole log, which is
+        // what reads — and so detects — the torn pages.
     }
     // The root page (from the meta page) must be internal: the
     // tree really is multi-level, so corrupting it is case (c).
@@ -287,7 +294,11 @@ void torn_internal_and_leaf_pages_rebuild() {
         CHECK(db.has_value());
         if (!db) return;
         CHECK(scan_all(db.value()) == model);
-        CHECK(db.value().close().has_value());
+        // Destruction again, not shutdown(): a Checkpoint here
+        // would move the next open's replay start past every
+        // record, and the torn page below would go unread — and
+        // undetected — at open (05 section 7's narrowed
+        // detection coverage under D18).
     }
     // A torn non-root page (the file's last page) rebuilds too.
     const std::uint64_t pages = db_file_size(base) / kPageSize;
@@ -298,7 +309,7 @@ void torn_internal_and_leaf_pages_rebuild() {
         CHECK(db.has_value());
         if (!db) return;
         CHECK(scan_all(db.value()) == model);
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     cleanup(base);
 }
@@ -319,7 +330,7 @@ void stale_rebuild_file_is_ignored() {
         CHECK(db.has_value());
         if (!db) return;
         CHECK(scan_all(db.value()) == kSmallModel);
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     // Now with a torn page as well: the leftover must not break
     // the rebuild (it is removed/truncated before replay).
@@ -332,7 +343,7 @@ void stale_rebuild_file_is_ignored() {
     if (!db) return;
     CHECK(scan_all(db.value()) == kSmallModel);
     CHECK(!file_exists(base + ".rebuild"));
-    CHECK(db.value().close().has_value());
+    CHECK(db.value().shutdown().has_value());
     cleanup(base);
 }
 
@@ -361,13 +372,13 @@ void torn_page_and_torn_tail() {
     CHECK(scan_all(db.value()) == kSmallModel);
     // The tail is overwritten by the next append, as usual.
     commit_kv(db.value(), "delta", "4");
-    CHECK(db.value().close().has_value());
+    CHECK(db.value().shutdown().has_value());
     auto db2 = Db::open(base);
     CHECK(db2.has_value());
     if (db2) {
         CHECK(committed_get(db2.value(), "delta") == "4");
         CHECK(committed_get(db2.value(), "alpha") == "1");
-        CHECK(db2.value().close().has_value());
+        CHECK(db2.value().shutdown().has_value());
     }
     cleanup(base);
 }
@@ -427,7 +438,8 @@ void tx_ids_fresh_after_rebuild() {
         CHECK(db.has_value());
         if (!db) return;
         commit_kv(db.value(), "k", "v1");
-        CHECK(db.value().close().has_value());
+        // Destruction, not shutdown(): the crafted records
+        // below must directly follow this session's own.
     }
     // Hand-append a committed transaction with a huge ID.
     LogRecord upd;
@@ -453,13 +465,13 @@ void tx_ids_fresh_after_rebuild() {
         CHECK(tx.has_value());
         CHECK(tx.value().put("k", bytes_of("v3")).has_value());
         CHECK(tx.value().rollback().has_value());
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     auto db = Db::open(base);
     CHECK(db.has_value());
     if (db) {
         CHECK(committed_get(db.value(), "k") == "v2");
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     cleanup(base);
 }
@@ -501,7 +513,6 @@ void checkpoint_after_rebuild() {
         if (!db) return;
         CHECK(scan_all(db.value()) == kSmallModel);
         CHECK(db.value().shutdown().has_value());
-        CHECK(db.value().close().has_value());
     }
     const auto wal = read_whole_file(base + ".wal");
     CHECK(!wal.empty());
@@ -520,8 +531,43 @@ void checkpoint_after_rebuild() {
     CHECK(db.has_value());
     if (db) {
         CHECK(scan_all(db.value()) == kSmallModel);
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
+    cleanup(base);
+}
+
+// ----------------------------------------------------------------
+// (h) A torn page with a Checkpoint record in the WAL (D18):
+// the session below commits its data and shuts down cleanly,
+// so the WAL ends with a Checkpoint and the DB file holds the
+// full committed state. Tearing the root leaf is detected by
+// the open's root pre-check — a trigger that does not depend
+// on replay — and the rebuild recovers the PRE-checkpoint
+// committed data. That is the discriminating point: the
+// rebuild always replays the full log from offset 0, so the
+// data is there; a rebuild that (wrongly) started at the
+// checkpoint like normal recovery would produce an empty
+// database, because no post-checkpoint records exist.
+// ----------------------------------------------------------------
+void torn_page_with_checkpoint_rebuilds() {
+    const std::string base = scratch_path("ckpttorn");
+    cleanup(base);
+    {
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        commit_kv(db.value(), "alpha", "1");
+        commit_kv(db.value(), "beta", "2");
+        commit_kv(db.value(), "gamma", "3");
+        CHECK(db.value().shutdown().has_value());
+    }
+    flip_db_byte(base, kPageSize + 128);  // page 1: the root leaf
+    auto db = Db::open(base);
+    CHECK(db.has_value());
+    if (!db) return;
+    CHECK(scan_all(db.value()) == kSmallModel);
+    CHECK(!file_exists(base + ".rebuild"));
+    CHECK(db.value().shutdown().has_value());
     cleanup(base);
 }
 
@@ -536,6 +582,7 @@ int main() {
     no_wal_evidence_no_rebuild();
     tx_ids_fresh_after_rebuild();
     checkpoint_after_rebuild();
+    torn_page_with_checkpoint_rebuilds();
     if (failures == 0) {
         std::printf("rebuild_test: all checks passed\n");
         return 0;

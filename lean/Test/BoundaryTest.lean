@@ -128,7 +128,7 @@ def maxKeyAndGuaranteedValue (h : Harness) : IO Unit := do
     let key := bytesOf s!"f{pad i 3}"
     commitPut h db key (patternValue 64 i)
   commitPut h db keyB valueB
-  checkOk h (← db.close) "maxkey: close"
+  checkOk h (← db.shutdown) "maxkey: shutdown"
   let db2 ← reopen h "maxkey"
   match ← committedGet h db2 keyA with
   | some v => checkBytes h v valueA "maxkey: value A round-trips"
@@ -138,7 +138,7 @@ def maxKeyAndGuaranteedValue (h : Harness) : IO Unit := do
   | none => check h false "maxkey: value B present"
   let all ← scanAll h db2
   checkEq h all.length 122 "maxkey: 122 entries"
-  checkOk h (← db2.close) "maxkey: close 2"
+  checkOk h (← db2.shutdown) "maxkey: shutdown 2"
   cleanup (← scratchPath "maxkey")
 
 -- ------------------------------------------------------------------
@@ -155,24 +155,24 @@ def perOperationCeiling (h : Harness) : IO Unit := do
   let db ← openFresh h "ceil1"
   let value := patternValue absoluteMaxValueSize 3
   commitPut h db (bytesOf "x") value
-  checkOk h (← db.close) "ceil1: close"
+  checkOk h (← db.shutdown) "ceil1: shutdown"
   let db2 ← reopen h "ceil1"
   match ← committedGet h db2 (bytesOf "x") with
   | some v => checkBytes h v value "ceil1: value round-trips"
   | none => check h false "ceil1: value present"
-  checkOk h (← db2.close) "ceil1: close 2"
+  checkOk h (← db2.shutdown) "ceil1: shutdown 2"
   cleanup (← scratchPath "ceil1")
   -- Maximum key: limit exactly 3,002.
   let db ← openFresh h "ceil2"
   let key := filled maxKeySize 'K'.toNat.toUInt8
   let value := patternValue 3002 4
   commitPut h db key value
-  checkOk h (← db.close) "ceil2: close"
+  checkOk h (← db.shutdown) "ceil2: shutdown"
   let db2 ← reopen h "ceil2"
   match ← committedGet h db2 key with
   | some v => checkBytes h v value "ceil2: value round-trips"
   | none => check h false "ceil2: value present"
-  checkOk h (← db2.close) "ceil2: close 2"
+  checkOk h (← db2.shutdown) "ceil2: shutdown 2"
   cleanup (← scratchPath "ceil2")
   -- One byte over either limit: ValueTooLarge, tx stays active.
   let db ← openFresh h "ceil3"
@@ -188,7 +188,7 @@ def perOperationCeiling (h : Harness) : IO Unit := do
     checkOk h (← tx.put (bytesOf "ok") (bytesOf "fine"))
       "ceil3: tx still active, put ok"
     checkOk h (← tx.commit) "ceil3: commit"
-  checkOk h (← db.close) "ceil3: close"
+  checkOk h (← db.shutdown) "ceil3: shutdown"
   let db2 ← reopen h "ceil3"
   let key := filled maxKeySize 'K'.toNat.toUInt8
   check h ((← committedGet h db2 key).isNone)
@@ -196,7 +196,7 @@ def perOperationCeiling (h : Harness) : IO Unit := do
   match ← committedGet h db2 (bytesOf "ok") with
   | some v => check h (stringOf v == "fine") "ceil3: ok is fine"
   | none => check h false "ceil3: ok present"
-  checkOk h (← db2.close) "ceil3: close 2"
+  checkOk h (← db2.shutdown) "ceil3: shutdown 2"
   cleanup (← scratchPath "ceil3")
 
 -- ------------------------------------------------------------------
@@ -207,7 +207,7 @@ def emptyValuePersists (h : Harness) : IO Unit := do
   let db ← openFresh h "emptyval"
   commitPut h db (bytesOf "e") ByteArray.empty
   commitPut h db (bytesOf "f") (bytesOf "x")
-  checkOk h (← db.close) "emptyval: close"
+  checkOk h (← db.shutdown) "emptyval: shutdown"
   let db2 ← reopen h "emptyval"
   match ← committedGet h db2 (bytesOf "e") with
   | some v => check h v.isEmpty "emptyval: e is the empty value"
@@ -221,14 +221,14 @@ def emptyValuePersists (h : Harness) : IO Unit := do
   | .ok tx =>
     checkOk h (← tx.delete_ (bytesOf "e")) "emptyval: delete e"
     checkOk h (← tx.commit) "emptyval: commit delete"
-  checkOk h (← db2.close) "emptyval: close 2"
+  checkOk h (← db2.shutdown) "emptyval: shutdown 2"
   let db3 ← reopen h "emptyval"
   check h ((← committedGet h db3 (bytesOf "e")).isNone)
     "emptyval: e is NotFound after delete"
   match ← committedGet h db3 (bytesOf "f") with
   | some v => check h (stringOf v == "x") "emptyval: f is x"
   | none => check h false "emptyval: f present"
-  checkOk h (← db3.close) "emptyval: close 3"
+  checkOk h (← db3.shutdown) "emptyval: shutdown 3"
   cleanup (← scratchPath "emptyval")
 
 -- ------------------------------------------------------------------
@@ -249,7 +249,7 @@ def singleEntryDatabase (h : Harness) : IO Unit := do
       check h entries.isEmpty "single: scan a-z empty"
     checkOk h (← tx.commit) "single: commit"
   commitPut h db (bytesOf "only") (bytesOf "one")
-  checkOk h (← db.close) "single: close"
+  checkOk h (← db.shutdown) "single: shutdown"
   let db2 ← reopen h "single"
   let all ← scanAll h db2
   checkEq h all.length 1 "single: 1 entry"
@@ -274,7 +274,7 @@ def singleEntryDatabase (h : Harness) : IO Unit := do
     checkOk h (← tx.delete_ (bytesOf "only")) "single: delete only"
     checkOk h (← tx.commit) "single: commit delete"
   check h ((← scanAll h db2).isEmpty) "single: empty after delete"
-  checkOk h (← db2.close) "single: close 2"
+  checkOk h (← db2.shutdown) "single: shutdown 2"
   let db3 ← reopen h "single"
   check h ((← committedGet h db3 (bytesOf "only")).isNone)
     "single: only absent after reopen"
@@ -283,7 +283,7 @@ def singleEntryDatabase (h : Harness) : IO Unit := do
   match ← committedGet h db3 (bytesOf "again") with
   | some v => check h (stringOf v == "two") "single: again is two"
   | none => check h false "single: again present"
-  checkOk h (← db3.close) "single: close 3"
+  checkOk h (← db3.shutdown) "single: shutdown 3"
   cleanup (← scratchPath "single")
 
 -- ------------------------------------------------------------------
@@ -310,7 +310,7 @@ def threeLevelGrowthViaApi (h : Harness) : IO Unit := do
         | .error e => check h false s!"growth: put ({e.error})"
       checkOk h (← tx.commit) "growth: commit"
   check h (pairsEq (← scanAll h db) model) "growth: scan == model"
-  checkOk h (← db.close) "growth: close"
+  checkOk h (← db.shutdown) "growth: shutdown"
   let db2 ← reopen h "growth"
   check h (pairsEq (← scanAll h db2) model)
     "growth: scan == model after reopen"
@@ -335,7 +335,7 @@ def threeLevelGrowthViaApi (h : Harness) : IO Unit := do
         check h (stringOf entries[entries.size - 1]!.key == "k01999")
           "growth: range back is k01999"
     checkOk h (← tx.commit) "growth: commit 2"
-  checkOk h (← db2.close) "growth: close 2"
+  checkOk h (← db2.shutdown) "growth: shutdown 2"
   cleanup (← scratchPath "growth")
 
 -- ------------------------------------------------------------------
@@ -384,7 +384,7 @@ def scanEdgeCases (h : Harness) : IO Unit := do
     check h ((← scanKeys "0" "a1").isEmpty)
       "scanedge: range before all keys"
     checkOk h (← tx.commit) "scanedge: commit"
-  checkOk h (← db.close) "scanedge: close"
+  checkOk h (← db.shutdown) "scanedge: shutdown"
   cleanup (← scratchPath "scanedge")
 
 def run (h : Harness) : IO Unit := do

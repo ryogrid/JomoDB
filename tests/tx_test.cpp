@@ -121,7 +121,7 @@ void basic_commit_and_reopen() {
         commit_kv(db.value(), "banana", "yellow");
         CHECK(committed_get(db.value(), "apple") == "red");
         CHECK(committed_get(db.value(), "missing") == std::nullopt);
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     {
         auto db = Db::open(base);
@@ -129,7 +129,7 @@ void basic_commit_and_reopen() {
         if (!db) return;
         CHECK(committed_get(db.value(), "apple") == "red");
         CHECK(committed_get(db.value(), "banana") == "yellow");
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     cleanup(base);
 }
@@ -148,7 +148,7 @@ void own_writes_visible_and_empty_value() {
     auto empty = tx.value().get("empty");
     CHECK(empty.has_value() && empty.value().empty());
     CHECK(tx.value().commit().has_value());
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
 }
 
 void interleaved_conflicts() {
@@ -212,7 +212,7 @@ void interleaved_conflicts() {
         CHECK(a.value().commit().has_value());
         CHECK(b.value().commit().has_value());
     }
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
 }
 
 void forced_abort_rolls_back_earlier_writes() {
@@ -233,7 +233,7 @@ void forced_abort_rolls_back_earlier_writes() {
     CHECK(committed_get(db, "fresh") == std::nullopt);
     CHECK(other.value().rollback().has_value());
     CHECK(committed_get(db, "held") == "by-other");
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
 }
 
 void rollback_correctness() {
@@ -277,7 +277,7 @@ void rollback_correctness() {
         CHECK(committed_get(db, "gone") == "here");
         CHECK(committed_get(db, "extra") == std::nullopt);
     }
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
 }
 
 void finished_tx_is_inert() {
@@ -298,7 +298,7 @@ void finished_tx_is_inert() {
     CHECK(tx2.value().rollback().has_value());
     CHECK_ERR(tx2.value().rollback(), Error::TxNotActive);
     CHECK_ERR(tx2.value().commit(), Error::TxNotActive);
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
 }
 
 void destructor_rolls_back() {
@@ -313,7 +313,7 @@ void destructor_rolls_back() {
     }
     CHECK(committed_get(db, "stable") == "s");
     CHECK(committed_get(db, "temp") == std::nullopt);
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
 }
 
 void notfound_leaves_tx_active() {
@@ -326,7 +326,7 @@ void notfound_leaves_tx_active() {
     CHECK(tx.value().put("nope", bytes_of("now")).has_value());
     CHECK(tx.value().commit().has_value());
     CHECK(committed_get(db, "nope") == "now");
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
 }
 
 void validation_leaves_tx_active() {
@@ -351,7 +351,7 @@ void validation_leaves_tx_active() {
     CHECK(tx.value().put("k", bytes_of("fine")).has_value());
     CHECK(tx.value().commit().has_value());
     CHECK(committed_get(db, "k") == "fine");
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
 }
 
 void scan_range_semantics() {
@@ -399,7 +399,7 @@ void scan_range_semantics() {
     CHECK(scanner.has_value());
     CHECK_ERR(scanner.value().scan_range("", ""), Error::TxAborted);
     CHECK(holder.value().rollback().has_value());
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
 }
 
 void read_only_commit_writes_no_wal() {
@@ -424,7 +424,7 @@ void read_only_commit_writes_no_wal() {
     CHECK(get_opt(tx.value(), "k") == "v");
     CHECK(tx.value().commit().has_value());
     CHECK(wal_size() == before);  // read-only txs are invisible
-    CHECK(db.value().close().has_value());
+    CHECK(db.value().shutdown().has_value());
     cleanup(base);
 }
 
@@ -433,19 +433,19 @@ void closed_db_answers() {
     auto tx = db.begin();
     CHECK(tx.has_value());
     CHECK(tx.value().put("k", bytes_of("v")).has_value());
-    // close() force-rolls-back the still-active transaction.
-    CHECK(db.close().has_value());
+    // shutdown() aborts the still-active transaction.
+    CHECK(db.shutdown().has_value());
     CHECK_ERR(tx.value().get("k"), Error::DbClosed);
     CHECK_ERR(tx.value().commit(), Error::DbClosed);
     CHECK_ERR(db.begin(), Error::DbClosed);
-    CHECK(db.close().has_value());  // idempotent
+    CHECK(db.shutdown().has_value());  // idempotent
     // The uncommitted write did not survive.
     const std::string base = scratch_path("closed");
     auto reopened = Db::open(base);
     CHECK(reopened.has_value());
     if (reopened) {
         CHECK(committed_get(reopened.value(), "k") == std::nullopt);
-        CHECK(reopened.value().close().has_value());
+        CHECK(reopened.value().shutdown().has_value());
     }
     cleanup(base);
 }
@@ -468,7 +468,7 @@ void wal_failure_poisons_db() {
         CHECK(db.has_value());
         if (!db) return;
         commit_kv(db.value(), "base", "1");
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     auto db = Db::open(base);
     CHECK(db.has_value());
@@ -508,9 +508,10 @@ void wal_failure_poisons_db() {
     CHECK_ERR(bystander.value().get("base"), Error::Io);
     CHECK_ERR(bystander.value().put("x", bytes_of("y")), Error::Io);
     CHECK_ERR(bystander.value().commit(), Error::Io);
-    // Close still runs (and reports the WAL failure); reopening
-    // is the documented way back, not exercised here.
-    (void)db.value().close();
+    // Shutdown still runs its protocol and honestly reports the
+    // WAL failure (Error::Io, pinned in shutdown_test.cpp);
+    // reopening is the documented way back, not exercised here.
+    (void)db.value().shutdown();
     cleanup(base);
 }
 
@@ -540,7 +541,7 @@ void many_keys_with_small_pool() {
               all.value().size() == static_cast<std::size_t>(kCount));
         CHECK(tx.value().commit().has_value());
     }
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
     // Reopen (recovery runs over the WAL) and spot-check.
     const std::string base = scratch_path("many");
     auto reopened = Db::open(base);
@@ -548,7 +549,7 @@ void many_keys_with_small_pool() {
     if (reopened) {
         CHECK(committed_get(reopened.value(), "key0000") == "val0");
         CHECK(committed_get(reopened.value(), "key0599") == "val599");
-        CHECK(reopened.value().close().has_value());
+        CHECK(reopened.value().shutdown().has_value());
     }
     cleanup(base);
 }

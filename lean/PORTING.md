@@ -250,3 +250,28 @@ file handles without flushing. The end states converge — the
 rebuild replays committed transactions from the WAL and redo
 is idempotent — so this is an outcome-equivalent difference in
 intermediate file contents only, recorded here for completeness.
+
+## Addendum (2026-11-30): D17 / D18 applied to both implementations
+
+After the port was completed, the owner directed two changes to
+the C++ original and this port together (decisions D17 and D18 in
+`jomodb-design/10-open-decisions.md`):
+
+- **D17** — `shutdown` is the only public termination operation.
+  The public `Db.close` is removed (the P2-era mentions above are
+  superseded); `DbInner.close` remains as the internal protocol
+  used by open-failure cleanup. A successful `Db.shutdown` now
+  also closes the File handles as its final step; a failed one
+  leaves them open and stays retryable, mirroring the C++.
+- **D18** — recovery starts its replay at the last Checkpoint
+  record: `analyzeWal` records `lastCheckpointLsn`, `runRecovery`
+  passes it to the shared redo pass, and the rebuild path
+  (`replayCommitted`) always passes 0. The soundness argument and
+  the narrowed torn-page detection are in design doc 05.
+
+Both suites gained the same tests (checkpoint-start correctness,
+a crafted-WAL stale-replay discriminator, torn page + checkpoint
+rebuild). Verified after the change: `lake build` green, full
+suite 1,281,104 checks / 0 failures, and the cross-implementation
+CLI check (identical output; byte-identical files for a
+shutdown-terminated session) still passes.

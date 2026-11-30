@@ -2,7 +2,7 @@
 // (09 Phase 6). The internal layers have their own boundary
 // coverage (tree_test's boundary_sizes and three_level_growth
 // work on the raw Tree); what is pinned here is the contract a
-// library user observes, with persistence across close/reopen:
+// library user observes, with persistence across shutdown/reopen:
 // the size limits of 02 section 5 (maximum key, the guaranteed
 // value size, and per-operation values up to the absolute
 // ceiling), the empty value, a single-entry database, multi-level
@@ -163,7 +163,7 @@ void max_key_and_guaranteed_value() {
         commit_put(db, buf, pattern_value(64, static_cast<unsigned>(i)));
     }
     commit_put(db, key_b, value_b);
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
 
     Db db2 = reopen("maxkey");
     auto got_a = committed_get(db2, key_a);
@@ -172,7 +172,7 @@ void max_key_and_guaranteed_value() {
     CHECK(got_b.has_value() && *got_b == value_b);
     const auto all = scan_all(db2);
     CHECK(all.size() == 122);
-    CHECK(db2.close().has_value());
+    CHECK(db2.shutdown().has_value());
     cleanup(scratch_path("maxkey"));
 }
 
@@ -190,11 +190,11 @@ void per_operation_ceiling() {
         Db db = open_fresh("ceil1");
         const auto value = pattern_value(kAbsoluteMaxValueSize, 3);
         commit_put(db, "x", value);
-        CHECK(db.close().has_value());
+        CHECK(db.shutdown().has_value());
         Db db2 = reopen("ceil1");
         auto got = committed_get(db2, "x");
         CHECK(got.has_value() && *got == value);
-        CHECK(db2.close().has_value());
+        CHECK(db2.shutdown().has_value());
         cleanup(scratch_path("ceil1"));
     }
     {
@@ -202,11 +202,11 @@ void per_operation_ceiling() {
         const std::string key(kMaxKeySize, 'K');
         const auto value = pattern_value(3002, 4);
         commit_put(db, key, value);
-        CHECK(db.close().has_value());
+        CHECK(db.shutdown().has_value());
         Db db2 = reopen("ceil2");
         auto got = committed_get(db2, key);
         CHECK(got.has_value() && *got == value);
-        CHECK(db2.close().has_value());
+        CHECK(db2.shutdown().has_value());
         cleanup(scratch_path("ceil2"));
     }
     {
@@ -223,12 +223,12 @@ void per_operation_ceiling() {
         // Both rejections leave the transaction active.
         CHECK(tx.value().put("ok", bytes_of("fine")).has_value());
         CHECK(tx.value().commit().has_value());
-        CHECK(db.close().has_value());
+        CHECK(db.shutdown().has_value());
         Db db2 = reopen("ceil3");
         CHECK(committed_get(db2, key) == std::nullopt);
         auto got = committed_get(db2, "ok");
         CHECK(got.has_value() && string_of(*got) == "fine");
-        CHECK(db2.close().has_value());
+        CHECK(db2.shutdown().has_value());
         cleanup(scratch_path("ceil3"));
     }
 }
@@ -241,7 +241,7 @@ void empty_value_persists() {
     Db db = open_fresh("emptyval");
     commit_put(db, "e", std::span<const std::byte>{});
     commit_put(db, "f", bytes_of("x"));
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
 
     Db db2 = reopen("emptyval");
     auto got = committed_get(db2, "e");
@@ -256,12 +256,12 @@ void empty_value_persists() {
         CHECK(tx.value().delete_("e").has_value());
         CHECK(tx.value().commit().has_value());
     }
-    CHECK(db2.close().has_value());
+    CHECK(db2.shutdown().has_value());
     Db db3 = reopen("emptyval");
     CHECK(committed_get(db3, "e") == std::nullopt);
     auto f = committed_get(db3, "f");
     CHECK(f.has_value() && string_of(*f) == "x");
-    CHECK(db3.close().has_value());
+    CHECK(db3.shutdown().has_value());
     cleanup(scratch_path("emptyval"));
 }
 
@@ -282,7 +282,7 @@ void single_entry_database() {
         CHECK(tx.value().commit().has_value());
     }
     commit_put(db, "only", bytes_of("one"));
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
 
     Db db2 = reopen("single");
     const auto all = scan_all(db2);
@@ -303,7 +303,7 @@ void single_entry_database() {
         CHECK(tx.value().commit().has_value());
     }
     CHECK(scan_all(db2).empty());
-    CHECK(db2.close().has_value());
+    CHECK(db2.shutdown().has_value());
 
     Db db3 = reopen("single");
     CHECK(committed_get(db3, "only") == std::nullopt);
@@ -311,7 +311,7 @@ void single_entry_database() {
     commit_put(db3, "again", bytes_of("two"));
     auto got = committed_get(db3, "again");
     CHECK(got.has_value() && string_of(*got) == "two");
-    CHECK(db3.close().has_value());
+    CHECK(db3.shutdown().has_value());
     cleanup(scratch_path("single"));
 }
 
@@ -340,7 +340,7 @@ void three_level_growth_via_api() {
         CHECK(tx.value().commit().has_value());
     }
     CHECK(scan_all(db) == model);
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
 
     Db db2 = reopen("growth");
     CHECK(scan_all(db2) == model);
@@ -360,7 +360,7 @@ void three_level_growth_via_api() {
         }
         CHECK(tx.value().commit().has_value());
     }
-    CHECK(db2.close().has_value());
+    CHECK(db2.shutdown().has_value());
     cleanup(scratch_path("growth"));
 }
 
@@ -400,7 +400,7 @@ void scan_edge_cases() {
     CHECK(scan("b", "b1").empty());         // end == key, start prefix
     CHECK(scan("0", "a1").empty());         // range before all keys
     CHECK(tx.value().commit().has_value());
-    CHECK(db.close().has_value());
+    CHECK(db.shutdown().has_value());
     cleanup(scratch_path("scanedge"));
 }
 

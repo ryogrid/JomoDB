@@ -26,7 +26,7 @@ progress is tracked in [`TODO.md`](TODO.md).
   in the git history).
 - Phase 1 (the storage layer) is implemented: page format with
   checksums and compaction, the disk manager, the Clock buffer pool,
-  the page allocator and meta page, and `Db::open` / `Db::close`.
+  the page allocator and meta page, and `Db::open` / `Db::shutdown`.
 - Phase 2 (the B-link tree) is implemented as the internal,
   transaction-less layer: descent with move-right and latch
   coupling, insert with splits and separator posting by re-descent,
@@ -140,12 +140,12 @@ the full contract is
   `Options` carries `frame_count` (buffer pool size).
 - `Db::begin()` — start a transaction. `Db` is a copyable
   handle, safe to share across threads. `Db::shutdown()` is the
-  graceful stop: it refuses new transactions, aborts the active
-  ones, verifies none remain, flushes all dirty pages, syncs
-  the DB file, and appends a CHECKPOINT record to the WAL
-  certifying the recovery point (idempotent on success; the
-  files stay open). `Db::close()` flushes and closes
-  (idempotent).
+  only public termination operation and the graceful stop: it
+  refuses new transactions, aborts the active ones, verifies
+  none remain, flushes all dirty pages, syncs the DB file,
+  appends a CHECKPOINT record to the WAL certifying the
+  recovery point, and closes the files (idempotent on success;
+  a failed shutdown leaves the files open and may be retried).
 - `Tx::put(key, value)` / `Tx::get(key)` / `Tx::delete_(key)` /
   `Tx::scan_range(start, end)` — the operations. `scan_range`
   returns all entries with `start <= key < end` in ascending

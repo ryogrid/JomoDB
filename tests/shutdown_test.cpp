@@ -7,7 +7,7 @@
 //     absent after reopen, previously committed data is intact,
 //     and its handle answers Error::DbClosed to everything.
 //   - shutdown makes the DB file sufficient on its own: after a
-//     successful shutdown + close, the test empties the WAL file
+//     successful shutdown, the test empties the WAL file
 //     and the reopened database must still hold the full
 //     committed state. Emptying the WAL is a test-harness action
 //     on a CLOSED database, not a system operation: the
@@ -17,12 +17,13 @@
 //     complete, no longer needs the log. (It also discards the
 //     transaction-ID history the WAL carries; harmless here
 //     because nothing else survives to be confused by it.)
-//   - begin() after shutdown fails with Error::DbClosed; the
-//     shutdown/close ordering matrix behaves as documented
-//     (a completed shutdown stays idempotently successful even
-//     across a later close; close after shutdown is the plain
-//     release; shutdown after a close it never preceded is
-//     DbClosed).
+//   - begin() after shutdown fails with Error::DbClosed, and a
+//     successful shutdown is idempotent (D17: shutdown is the
+//     only public termination — it releases the files itself,
+//     so the pre-D17 shutdown/close ordering matrix no longer
+//     exists). The release itself is pinned by counting
+//     /proc/self/fd around a shutdown whose handle stays alive
+//     (shutdown_releases_file_descriptors, Linux only).
 //   - a poisoned Db (sticky WAL I/O error) gets an honest
 //     Error::Io from shutdown, never a claimed success.
 //   - the CHECKPOINT record is really in the WAL after shutdown
@@ -40,6 +41,7 @@
 #include <utility>
 #include <vector>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -213,13 +215,12 @@ void shutdown_aborts_active_tx() {
         CHECK_ERR(tx.value().rollback(), Error::DbClosed);
     }
     CHECK_ERR(db.begin(), Error::DbClosed);
-    CHECK(db.close().has_value());
 
     Db db2 = reopen("abort");
     const std::map<std::string, std::string> want{{"k1", "v1"},
                                                   {"keep", "safe"}};
     CHECK(scan_all(db2) == want);
-    CHECK(db2.close().has_value());
+    CHECK(db2.shutdown().has_value());
     cleanup(scratch_path("abort"));
 }
 
@@ -248,7 +249,6 @@ void shutdown_flushes_db_file() {
         CHECK(tx.value().commit().has_value());
         model = {{"a", "1b"}, {"c", "3"}};
         CHECK(db.value().shutdown().has_value());
-        CHECK(db.value().close().has_value());
     }
     write_whole_file(base + ".wal", {});
     auto db = Db::open(base);
@@ -258,48 +258,78 @@ void shutdown_flushes_db_file() {
     // The database keeps working on the emptied log.
     commit_kv(db.value(), "d", "4");
     model["d"] = "4";
-    CHECK(db.value().close().has_value());
+    CHECK(db.value().shutdown().has_value());
     auto db2 = Db::open(base);
     CHECK(db2.has_value());
     if (db2) {
         CHECK(scan_all(db2.value()) == model);
-        CHECK(db2.value().close().has_value());
+        CHECK(db2.value().shutdown().has_value());
     }
     cleanup(base);
 }
 
 // ----------------------------------------------------------------
-// The documented shutdown/close matrix: a successful shutdown
-// is idempotent — including across a later close, which is the
-// plain (itself idempotent) release — while a shutdown that
-// arrives only after a close it never preceded is refused with
-// DbClosed, because the files are already gone.
+// Shutdown is the only public termination (D17): a successful
+// shutdown is idempotent, begin() afterwards is DbClosed, and
+// shutdown releases the files itself — the same path reopens
+// cleanly while the shut-down handle is still alive. (The
+// pre-D17 matrix also pinned shutdown-after-close returning
+// DbClosed; with no public close, that ordering no longer
+// exists. That shutdown really closes the descriptors is not
+// observable through reopening — reopening works either way
+// on Linux — so it is pinned by descriptor counting in
+// shutdown_releases_file_descriptors below.)
 // ----------------------------------------------------------------
-void close_shutdown_matrix() {
-    {
-        Db db = open_fresh("matrix");
-        commit_kv(db, "k", "v");
-        CHECK(db.shutdown().has_value());
-        CHECK(db.shutdown().has_value());
-        CHECK(db.close().has_value());
-        CHECK(db.close().has_value());
-        CHECK(db.shutdown().has_value());
-    }
-    {
-        Db db = open_fresh("matrix2");
-        commit_kv(db, "k", "v");
-        CHECK(db.close().has_value());
-        CHECK_ERR(db.shutdown(), Error::DbClosed);
-    }
+void shutdown_idempotent_and_releasing() {
+    Db db = open_fresh("matrix");
+    commit_kv(db, "k", "v");
+    CHECK(db.shutdown().has_value());
+    CHECK(db.shutdown().has_value());
+    CHECK(db.shutdown().has_value());
+    CHECK_ERR(db.begin(), Error::DbClosed);
     const std::map<std::string, std::string> want{{"k", "v"}};
-    Db db = reopen("matrix");
-    CHECK(scan_all(db) == want);
-    CHECK(db.close().has_value());
-    Db db2 = reopen("matrix2");
+    Db db2 = reopen("matrix");
     CHECK(scan_all(db2) == want);
-    CHECK(db2.close().has_value());
+    CHECK(db2.shutdown().has_value());
     cleanup(scratch_path("matrix"));
-    cleanup(scratch_path("matrix2"));
+}
+
+// ----------------------------------------------------------------
+// D17's headline behavior, observed directly: a successful
+// shutdown releases the database's file descriptors while the
+// Db handle is still alive — nothing has been destroyed, so no
+// destructor can be doing the work. Linux only: the count is
+// read from /proc/self/fd. The directory stream used for the
+// listing occupies one descriptor itself while counting, but
+// it does so identically in every measurement, so the deltas
+// are exact.
+// ----------------------------------------------------------------
+long count_open_fds() {
+    DIR* dir = ::opendir("/proc/self/fd");
+    if (dir == nullptr) return -1;
+    long n = 0;
+    while (const dirent* e = ::readdir(dir)) {
+        if (e->d_name[0] != '.') ++n;
+    }
+    ::closedir(dir);
+    return n;
+}
+
+void shutdown_releases_file_descriptors() {
+#if defined(__linux__)
+    const long before = count_open_fds();
+    CHECK(before >= 0);
+    Db db = open_fresh("fds");
+    commit_kv(db, "k", "v");
+    const long while_open = count_open_fds();
+    CHECK(while_open > before);
+    CHECK(db.shutdown().has_value());
+    // `db` is still in scope and alive; only shutdown ran.
+    const long after = count_open_fds();
+    CHECK(after < while_open);
+    CHECK(after == before);
+    cleanup(scratch_path("fds"));
+#endif
 }
 
 // ----------------------------------------------------------------
@@ -328,7 +358,6 @@ void tx_handles_after_shutdown() {
     CHECK_ERR(reader.value().rollback(), Error::DbClosed);
     // `done` and `reader` are destroyed after shutdown when this
     // function returns; that must be safe.
-    CHECK(db.close().has_value());
     cleanup(scratch_path("handles"));
 }
 
@@ -348,17 +377,18 @@ void checkpoint_record_in_wal() {
         commit_kv(db.value(), "a", "1");
         commit_kv(db.value(), "b", "2");
         CHECK(db.value().shutdown().has_value());
-        CHECK(db.value().close().has_value());
     }
     const auto wal = read_whole_file(base + ".wal");
     CHECK(!wal.empty());
     const auto records = walk_wal_image(wal);
     int checkpoints = 0;
+    std::uint64_t checkpoint_offset = 0;
     for (const auto& [offset, decoded] : records) {
         if (decoded.record.type != LogRecordType::kCheckpoint) {
             continue;
         }
         ++checkpoints;
+        checkpoint_offset = offset;
         CHECK(decoded.record.tx_id == 0);
         CHECK(decoded.record.prev_lsn == 0);
         CHECK(decoded.record.checkpoint_lsn == offset);
@@ -366,7 +396,8 @@ void checkpoint_record_in_wal() {
     }
     CHECK(checkpoints == 1);
     // The project's own analysis path accepts the WAL unchanged:
-    // the record enters neither the committed nor the loser set.
+    // the record enters neither the committed nor the loser set,
+    // and analysis reports it as the replay start (D18).
     auto file = File::open(base + ".wal", O_RDONLY);
     CHECK(file.has_value());
     if (file) {
@@ -376,6 +407,8 @@ void checkpoint_record_in_wal() {
             CHECK(analysis.value().valid_log_end == wal.size());
             CHECK(analysis.value().committed.size() == 2);
             CHECK(analysis.value().losers.empty());
+            CHECK(analysis.value().last_checkpoint_lsn ==
+                  checkpoint_offset);
         }
         file.value().close();
     }
@@ -401,7 +434,6 @@ void checkpoint_then_more_work_survives_crash_state() {
         commit_kv(db.value(), "a", "1");
         model["a"] = "1";
         CHECK(db.value().shutdown().has_value());
-        CHECK(db.value().close().has_value());
     }
     {
         auto db = Db::open(base);
@@ -418,7 +450,7 @@ void checkpoint_then_more_work_survives_crash_state() {
         // the copies.
         write_whole_file(copy, read_whole_file(base));
         write_whole_file(copy + ".wal", read_whole_file(base + ".wal"));
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     // The checkpoint is mid-log in the copied WAL: records
     // follow it.
@@ -438,7 +470,7 @@ void checkpoint_then_more_work_survives_crash_state() {
     CHECK(db.has_value());
     if (db) {
         CHECK(scan_all(db.value()) == model);
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     cleanup(base);
     cleanup(copy);
@@ -459,7 +491,7 @@ void poisoned_db_shutdown_reports_error() {
         CHECK(db.has_value());
         if (!db) return;
         commit_kv(db.value(), "base", "1");
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     auto db = Db::open(base);
     CHECK(db.has_value());
@@ -485,7 +517,10 @@ void poisoned_db_shutdown_reports_error() {
     }
     CHECK_ERR(db.value().shutdown(), Error::Io);
     CHECK_ERR(db.value().shutdown(), Error::Io);
-    (void)db.value().close();
+    // No public escape hatch remains (D17): the failed shutdown
+    // leaves the files open for a retry, and destroying the
+    // handle at scope exit runs the internal close protocol
+    // best-effort to release them.
     cleanup(base);
 }
 
@@ -494,7 +529,8 @@ void poisoned_db_shutdown_reports_error() {
 int main() {
     shutdown_aborts_active_tx();
     shutdown_flushes_db_file();
-    close_shutdown_matrix();
+    shutdown_idempotent_and_releasing();
+    shutdown_releases_file_descriptors();
     tx_handles_after_shutdown();
     checkpoint_record_in_wal();
     checkpoint_then_more_work_survives_crash_state();

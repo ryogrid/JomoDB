@@ -23,7 +23,8 @@ jomodb-cli <dbfile>
 
 Opens (or creates) the database at `<dbfile>` via `Db::open`, prints a
 one-line banner with the path and whether the database was created or
-recovered, and enters the REPL. On exit it closes the `Db` cleanly.
+recovered, and enters the REPL. On exit it shuts the `Db` down
+cleanly (`Db::shutdown`).
 
 ## 3. Commands
 
@@ -42,7 +43,7 @@ contain spaces: for `put`, everything after the key is the value.
 | `commit` | `tx.commit()` |
 | `rollback` | `tx.rollback()` |
 | `help` | print the command list |
-| `quit` / `exit` | roll back any active transaction, close the DB, exit |
+| `quit` / `exit` | roll back any active transaction, shut the DB down, exit |
 
 Behaviour rules:
 

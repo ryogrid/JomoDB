@@ -75,11 +75,6 @@ std::expected<Db, ErrorState> Db::open_with_options(std::string_view filepath,
     return Db(std::move(inner).value());
 }
 
-std::expected<void, ErrorState> Db::close() const {
-    if (!inner_) return std::unexpected(ErrorState{Error::DbClosed});
-    return inner_->close();
-}
-
 std::expected<void, ErrorState> Db::shutdown() const {
     if (!inner_) return std::unexpected(ErrorState{Error::DbClosed});
     return inner_->shutdown();

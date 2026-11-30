@@ -1,7 +1,7 @@
 // Phase 3 tests: recovery (05 section 5) — torn WAL tails,
 // hand-crafted WAL scenarios (committed survives, loser undone),
 // transaction-ID non-reuse across crashes, and reopening after a
-// clean close as a no-op verification pass. The kill -9 scenarios
+// clean shutdown as a no-op verification pass. The kill -9 scenarios
 // live in crash_test.cpp; the in-process scenarios here corrupt or
 // extend the WAL file directly between two opens. Plain main() +
 // checks, in the style of the other suites.
@@ -18,6 +18,7 @@
 #include "file.hpp"
 #include "jomodb/jomodb.hpp"
 #include "log_record.hpp"
+#include "recovery.hpp"
 
 namespace {
 
@@ -88,6 +89,31 @@ void append_to_wal(const std::string& base,
     wal.value().close();
 }
 
+std::vector<std::byte> read_whole_file(const std::string& path) {
+    auto file = File::open(path, O_RDONLY);
+    CHECK(file.has_value());
+    if (!file) return {};
+    auto size = file.value().size();
+    CHECK(size.has_value());
+    std::vector<std::byte> bytes(size ? size.value() : 0);
+    if (!bytes.empty()) {
+        CHECK(file.value().read_at(0, bytes).has_value());
+    }
+    file.value().close();
+    return bytes;
+}
+
+void write_whole_file(const std::string& path,
+                      std::span<const std::byte> bytes) {
+    auto file = File::open(path, O_RDWR | O_CREAT | O_TRUNC);
+    CHECK(file.has_value());
+    if (!file) return;
+    if (!bytes.empty()) {
+        CHECK(file.value().write_at(0, bytes).has_value());
+    }
+    file.value().close();
+}
+
 std::uint64_t wal_size(const std::string& base) {
     auto wal = File::open(base + ".wal", O_RDONLY);
     CHECK(wal.has_value());
@@ -96,7 +122,8 @@ std::uint64_t wal_size(const std::string& base) {
     return size ? size.value() : 0;
 }
 
-// Builds a database with two committed keys and closes it cleanly.
+// Builds a database with two committed keys and shuts it down
+// cleanly (its WAL therefore ends with a Checkpoint record).
 std::string make_db(const char* name) {
     const std::string base = scratch_path(name);
     cleanup(base);
@@ -105,7 +132,7 @@ std::string make_db(const char* name) {
     if (db) {
         commit_kv(db.value(), "alpha", "1");
         commit_kv(db.value(), "beta", "2");
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     return base;
 }
@@ -116,7 +143,7 @@ void check_two_keys(const std::string& base) {
     if (!db) return;
     CHECK(committed_get(db.value(), "alpha") == "1");
     CHECK(committed_get(db.value(), "beta") == "2");
-    CHECK(db.value().close().has_value());
+    CHECK(db.value().shutdown().has_value());
 }
 
 // A torn tail (partial record, then garbage) is ignored; the
@@ -144,7 +171,7 @@ void torn_tail_is_ignored() {
         CHECK(db.has_value());
         if (db) {
             commit_kv(db.value(), "gamma", "3");
-            CHECK(db.value().close().has_value());
+            CHECK(db.value().shutdown().has_value());
         }
     }
     auto db = Db::open(base);
@@ -152,7 +179,7 @@ void torn_tail_is_ignored() {
     if (db) {
         CHECK(committed_get(db.value(), "gamma") == "3");
         CHECK(committed_get(db.value(), "alpha") == "1");
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     cleanup(base);
 }
@@ -192,7 +219,7 @@ void bad_crc_stops_the_scan() {
     CHECK(db.has_value());
     if (db) {
         CHECK(committed_get(db.value(), "alpha") == "1");  // not 99/7
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     // The scan still stops at the same record on the next open:
     // the value is unchanged (the file itself is never truncated;
@@ -202,7 +229,7 @@ void bad_crc_stops_the_scan() {
     CHECK(db2.has_value());
     if (db2) {
         CHECK(committed_get(db2.value(), "alpha") == "1");
-        CHECK(db2.value().close().has_value());
+        CHECK(db2.value().shutdown().has_value());
     }
     cleanup(base);
 }
@@ -223,7 +250,7 @@ void crafted_committed_redo_and_loser_undo() {
         CHECK(db.has_value());
         if (!db) return;
         commit_kv(db.value(), "k", "committed");
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     // Append, by hand, a second committed transaction (tx 100)
     // that the DB file has never seen, and a loser (tx 101) whose
@@ -262,14 +289,14 @@ void crafted_committed_redo_and_loser_undo() {
         // committed writer, so undo skipped it — the loser's
         // before-image was never applied.
         CHECK(committed_get(db.value(), "k") == "win");
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     // Recovery is idempotent: a second open sees the same state.
     auto db2 = Db::open(base);
     CHECK(db2.has_value());
     if (db2) {
         CHECK(committed_get(db2.value(), "k") == "win");
-        CHECK(db2.value().close().has_value());
+        CHECK(db2.value().shutdown().has_value());
     }
     cleanup(base);
 }
@@ -286,7 +313,7 @@ void tx_ids_not_reused() {
         CHECK(db.has_value());
         if (!db) return;
         commit_kv(db.value(), "k", "v1");
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     // Hand-append a committed tx with a huge ID.
     LogRecord upd;
@@ -312,20 +339,21 @@ void tx_ids_not_reused() {
         CHECK(tx.has_value());
         CHECK(tx.value().put("k", bytes_of("v3")).has_value());
         CHECK(tx.value().rollback().has_value());
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     auto db = Db::open(base);
     CHECK(db.has_value());
     if (db) {
         CHECK(committed_get(db.value(), "k") == "v2");
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     cleanup(base);
 }
 
 // An aborted-at-runtime transaction whose undo pages reached the
-// DB file (forced by a tiny buffer pool and a flush at close)
-// stays aborted after reopen: recovery undoes it from the WAL.
+// DB file (forced by a tiny buffer pool and the flush at
+// shutdown) stays aborted after reopen: recovery undoes it from
+// the WAL.
 void runtime_abort_survives_reopen() {
     const std::string base = scratch_path("abortreopen");
     cleanup(base);
@@ -345,15 +373,158 @@ void runtime_abort_survives_reopen() {
             CHECK(tx.value().put(key, bytes_of("f")).has_value());
         }
         CHECK(tx.value().rollback().has_value());
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
     auto db = Db::open(base);
     CHECK(db.has_value());
     if (db) {
         CHECK(committed_get(db.value(), "k") == "orig");
         CHECK(committed_get(db.value(), "filler000") == std::nullopt);
-        CHECK(db.value().close().has_value());
+        CHECK(db.value().shutdown().has_value());
     }
+    cleanup(base);
+}
+
+// ----------------------------------------------------------------
+// Checkpoint-start recovery (D18), the end-to-end form: session
+// 1 commits data and shuts down cleanly, so the WAL holds a
+// Checkpoint record and the DB file is durable through it.
+// Session 2 adds a committed write and an uncommitted one, then
+// "crashes" — the crash state is frozen by copying both files
+// mid-session, the checkpoint_then_more_work technique of
+// shutdown_test.cpp. Reopening the copies must show the
+// pre-checkpoint data intact, the post-checkpoint commit
+// present, and the uncommitted write absent.
+// ----------------------------------------------------------------
+void checkpoint_start_recovers_post_checkpoint_work() {
+    const std::string base = scratch_path("ckptstart");
+    const std::string copy = scratch_path("ckptstart-copy");
+    cleanup(base);
+    cleanup(copy);
+    {
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        commit_kv(db.value(), "pre", "old");
+        commit_kv(db.value(), "keep", "1");
+        CHECK(db.value().shutdown().has_value());
+    }
+    {
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        auto ghost = db.value().begin();
+        CHECK(ghost.has_value());
+        if (!ghost) return;
+        CHECK(ghost.value().put("ghost", bytes_of("x")).has_value());
+        // A commit after the ghost's put: its flush carries the
+        // ghost's Update record into the file copy below, so the
+        // loser is genuinely present in the crash state's WAL.
+        commit_kv(db.value(), "post", "new");
+        write_whole_file(copy, read_whole_file(base));
+        write_whole_file(copy + ".wal", read_whole_file(base + ".wal"));
+        // The session is destroyed without shutdown — for the
+        // copies, this is the crash.
+    }
+    // The frozen WAL really has a checkpoint to start from, with
+    // records after it.
+    {
+        auto wal = File::open(copy + ".wal", O_RDONLY);
+        CHECK(wal.has_value());
+        if (!wal) return;
+        auto size = wal.value().size();
+        CHECK(size.has_value());
+        auto analysis = analyze_wal(wal.value(), size.value());
+        CHECK(analysis.has_value());
+        if (analysis) {
+            CHECK(analysis.value().last_checkpoint_lsn > 0);
+            CHECK(analysis.value().last_checkpoint_lsn <
+                  analysis.value().valid_log_end);
+        }
+        wal.value().close();
+    }
+    auto db = Db::open(copy);
+    CHECK(db.has_value());
+    if (!db) return;
+    CHECK(committed_get(db.value(), "pre") == "old");
+    CHECK(committed_get(db.value(), "keep") == "1");
+    CHECK(committed_get(db.value(), "post") == "new");
+    CHECK(committed_get(db.value(), "ghost") == std::nullopt);
+    CHECK(db.value().shutdown().has_value());
+    cleanup(base);
+    cleanup(copy);
+}
+
+// ----------------------------------------------------------------
+// Checkpoint-start recovery (D18), the discriminating form:
+// pre-checkpoint records are NOT replayed. The DB file holds
+// "victim" at its checkpointed value; the WAL is then replaced
+// wholesale with a crafted one holding a committed PUT of
+// "victim" to a STALE value BEFORE a Checkpoint record, and
+// nothing after it. Opening must yield the checkpointed value:
+// full replay would wrongly resurrect the stale one. (The
+// crafted checkpoint's payload is its own offset, exactly as
+// shutdown writes it.)
+// ----------------------------------------------------------------
+void checkpoint_start_skips_stale_replay() {
+    const std::string base = scratch_path("ckptstale");
+    cleanup(base);
+    {
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        commit_kv(db.value(), "victim", "good");
+        commit_kv(db.value(), "other", "x");
+        CHECK(db.value().shutdown().has_value());
+    }
+    // The crafted WAL: [Update tx7 victim=stale][Commit tx7]
+    // [Checkpoint]. It certifies nothing about "other" — that
+    // key's value comes from the DB file alone.
+    LogRecord upd;
+    upd.type = LogRecordType::kUpdate;
+    upd.tx_id = 7;
+    upd.key = {std::byte{'v'}, std::byte{'i'}, std::byte{'c'},
+               std::byte{'t'}, std::byte{'i'}, std::byte{'m'}};
+    upd.after = {std::byte{'s'}, std::byte{'t'}, std::byte{'a'},
+                 std::byte{'l'}, std::byte{'e'}};
+    const auto upd_enc = encode_log_record(upd);
+    LogRecord commit;
+    commit.type = LogRecordType::kCommit;
+    commit.tx_id = 7;
+    commit.prev_lsn = 0;  // the update is at offset 0
+    const auto commit_enc = encode_log_record(commit);
+    LogRecord ckpt;
+    ckpt.type = LogRecordType::kCheckpoint;
+    ckpt.tx_id = 0;
+    ckpt.prev_lsn = 0;
+    ckpt.checkpoint_lsn = upd_enc.size() + commit_enc.size();
+    const auto ckpt_enc = encode_log_record(ckpt);
+    std::vector<std::byte> crafted;
+    crafted.insert(crafted.end(), upd_enc.begin(), upd_enc.end());
+    crafted.insert(crafted.end(), commit_enc.begin(),
+                   commit_enc.end());
+    crafted.insert(crafted.end(), ckpt_enc.begin(), ckpt_enc.end());
+    write_whole_file(base + ".wal", crafted);
+    // Analysis sees the crafted checkpoint as the replay start.
+    {
+        auto wal = File::open(base + ".wal", O_RDONLY);
+        CHECK(wal.has_value());
+        if (!wal) return;
+        auto analysis = analyze_wal(wal.value(), crafted.size());
+        CHECK(analysis.has_value());
+        if (analysis) {
+            CHECK(analysis.value().last_checkpoint_lsn ==
+                  ckpt.checkpoint_lsn);
+            CHECK(analysis.value().valid_log_end == crafted.size());
+        }
+        wal.value().close();
+    }
+    auto db = Db::open(base);
+    CHECK(db.has_value());
+    if (!db) return;
+    CHECK(committed_get(db.value(), "victim") == "good");
+    CHECK(committed_get(db.value(), "other") == "x");
+    CHECK(db.value().shutdown().has_value());
     cleanup(base);
 }
 
@@ -365,6 +536,8 @@ int main() {
     crafted_committed_redo_and_loser_undo();
     tx_ids_not_reused();
     runtime_abort_survives_reopen();
+    checkpoint_start_recovers_post_checkpoint_work();
+    checkpoint_start_skips_stale_replay();
     if (failures == 0) {
         std::printf("recovery_test: all checks passed\n");
         return 0;

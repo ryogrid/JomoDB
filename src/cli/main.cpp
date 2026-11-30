@@ -290,15 +290,14 @@ class Repl {
 
     // quit / EOF: explicitly roll back any active transaction, then
     // shut the Db down gracefully (which leaves a CHECKPOINT
-    // record in the WAL) and close it (08 section 3). Neither call
-    // prints anything, so session transcripts are unchanged.
+    // record in the WAL and closes the files, 08 section 3). The
+    // call prints nothing, so session transcripts are unchanged.
     void shutdown() {
         if (tx_) {
             (void)tx_->rollback();
             tx_.reset();
         }
         (void)db_.shutdown();
-        (void)db_.close();
     }
 
     Db db_;

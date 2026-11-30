@@ -128,8 +128,15 @@ def dbFileSize (h : Harness) (base : String) : IO UInt64 := do
       f.close
       return 0
 
-/-- Builds a small database with three committed keys, closed
-cleanly. -/
+/-- Builds a small database with three committed keys, ended
+with the INTERNAL close protocol: it flushes everything and —
+unlike shutdown — writes no Checkpoint record. These scenarios
+predate checkpoints, and their WALs must stay checkpoint-free
+so the open-time detection and replay they exercise are the
+ones 05 section 7 originally specified; the checkpoint-present
+rebuild has its own scenario (tornPageWithCheckpointRebuilds).
+(The C++ test ends these sessions by handle destruction, whose
+internal close this is.) -/
 def makeSmallDb (h : Harness) (name : String) : IO String := do
   let base ← scratchPath name
   cleanup base
@@ -140,7 +147,7 @@ def makeSmallDb (h : Harness) (name : String) : IO String := do
     commitKv h db "alpha" "1"
     commitKv h db "beta" "2"
     commitKv h db "gamma" "3"
-    checkOk h (← db.close) "make_small: close"
+    checkOk h (← db.inner.close) "make_small: internal close"
   return base
 
 def smallModel : List (String × String) :=
@@ -166,7 +173,7 @@ def tornDataPageRebuilds (h : Harness) : IO Unit := do
     check h (!(← pathExists (base ++ ".rebuild")))
       "reb-data: .rebuild consumed by rename"
     commitKv h db "delta" "4"
-    checkOk h (← db.close) "reb-data: close"
+    checkOk h (← db.shutdown) "reb-data: shutdown"
   match ← Db.open base with
   | .error e => check h false s!"reb-data: reopen ({e.error})"
   | .ok db =>
@@ -174,7 +181,7 @@ def tornDataPageRebuilds (h : Harness) : IO Unit := do
     check h ((← scanAll h db) ==
       [("alpha", "1"), ("beta", "2"), ("delta", "4"), ("gamma", "3")])
       "reb-data: model with delta"
-    checkOk h (← db.close) "reb-data: close 2"
+    checkOk h (← db.shutdown) "reb-data: shutdown 2"
   cleanup base
 
 -- ------------------------------------------------------------------
@@ -191,7 +198,7 @@ def tornMetaPageRebuilds (h : Harness) : IO Unit := do
     check h true "reb-meta: open (rebuilt)"
     check h ((← scanAll h db) == smallModel) "reb-meta: model"
     commitKv h db "delta" "4"
-    checkOk h (← db.close) "reb-meta: close"
+    checkOk h (← db.shutdown) "reb-meta: shutdown"
   cleanup base
 
 -- ------------------------------------------------------------------
@@ -224,7 +231,10 @@ def tornInternalAndLeafPagesRebuild (h : Harness) : IO Unit := do
           | .error e =>
             check h false s!"reb-grown: put ({e.error})"
         checkOk h (← tx.commit) "reb-grown: commit"
-    checkOk h (← db.close) "reb-grown: close"
+    -- Internal close, not shutdown (no Checkpoint record): the
+    -- reopens below must replay the whole log, which is what
+    -- reads — and so detects — the torn pages.
+    checkOk h (← db.inner.close) "reb-grown: internal close"
   -- The root page (from the meta page) must be internal.
   let mut rootId : PageId := 0
   match ← File.open base oRdOnly with
@@ -253,7 +263,12 @@ def tornInternalAndLeafPagesRebuild (h : Harness) : IO Unit := do
   | .ok db =>
     check h true "reb-grown: open torn root (rebuilt)"
     check h ((← scanAll h db) == model) "reb-grown: model after root rebuild"
-    checkOk h (← db.close) "reb-grown: close 2"
+    -- Internal close again, not shutdown: a Checkpoint here
+    -- would move the next open's replay start past every
+    -- record, and the torn page below would go unread — and
+    -- undetected — at open (05 section 7's narrowed detection
+    -- coverage under D18).
+    checkOk h (← db.inner.close) "reb-grown: internal close 2"
   let pages := (← dbFileSize h base) / pageSize.toUInt64
   check h (pages > 2) "reb-grown: more than 2 pages"
   flipDbByte h base ((pages - 1) * pageSize.toUInt64 + 42)
@@ -262,7 +277,7 @@ def tornInternalAndLeafPagesRebuild (h : Harness) : IO Unit := do
   | .ok db =>
     check h true "reb-grown: open torn leaf (rebuilt)"
     check h ((← scanAll h db) == model) "reb-grown: model after leaf rebuild"
-    checkOk h (← db.close) "reb-grown: close 3"
+    checkOk h (← db.shutdown) "reb-grown: shutdown"
   cleanup base
 
 -- ------------------------------------------------------------------
@@ -278,7 +293,7 @@ def staleRebuildFileIsIgnored (h : Harness) : IO Unit := do
   | .ok db =>
     check h true "reb-stale: open"
     check h ((← scanAll h db) == smallModel) "reb-stale: model"
-    checkOk h (← db.close) "reb-stale: close"
+    checkOk h (← db.shutdown) "reb-stale: shutdown"
   writeWholeFile h (base ++ ".rebuild") garbage
   flipDbByte h base (pageSize.toUInt64 + 64)
   match ← Db.open base with
@@ -288,7 +303,7 @@ def staleRebuildFileIsIgnored (h : Harness) : IO Unit := do
     check h ((← scanAll h db) == smallModel) "reb-stale: model 2"
     check h (!(← pathExists (base ++ ".rebuild")))
       "reb-stale: .rebuild gone after rebuild"
-    checkOk h (← db.close) "reb-stale: close 2"
+    checkOk h (← db.shutdown) "reb-stale: shutdown 2"
   cleanup base
 
 -- ------------------------------------------------------------------
@@ -312,7 +327,7 @@ def tornPageAndTornTail (h : Harness) : IO Unit := do
     check h true "reb-both: open (rebuilt)"
     check h ((← scanAll h db) == smallModel) "reb-both: model"
     commitKv h db "delta" "4"
-    checkOk h (← db.close) "reb-both: close"
+    checkOk h (← db.shutdown) "reb-both: shutdown"
   match ← Db.open base with
   | .error e => check h false s!"reb-both: reopen ({e.error})"
   | .ok db =>
@@ -321,7 +336,7 @@ def tornPageAndTornTail (h : Harness) : IO Unit := do
       "reb-both: delta is 4"
     check h ((← committedGet h db "alpha") == some "1")
       "reb-both: alpha is 1"
-    checkOk h (← db.close) "reb-both: close 2"
+    checkOk h (← db.shutdown) "reb-both: shutdown 2"
   cleanup base
 
 -- ------------------------------------------------------------------
@@ -372,7 +387,7 @@ def txIdsFreshAfterRebuild (h : Harness) : IO Unit := do
   | .ok db =>
     check h true "reb-txids: open"
     commitKv h db "k" "v1"
-    checkOk h (← db.close) "reb-txids: close"
+    checkOk h (← db.inner.close) "reb-txids: internal close"
   let upd : LogRecord :=
     { type := .Update, txId := 1000000, key := bytesOf "k",
       before := some (bytesOf "v1"), after := some (bytesOf "v2") }
@@ -392,14 +407,14 @@ def txIdsFreshAfterRebuild (h : Harness) : IO Unit := do
       checkOk h (← tx.put (bytesOf "k") (bytesOf "v3"))
         "reb-txids: put v3"
       checkOk h (← tx.rollback) "reb-txids: rollback"
-    checkOk h (← db.close) "reb-txids: close 2"
+    checkOk h (← db.shutdown) "reb-txids: shutdown 2"
   match ← Db.open base with
   | .error e => check h false s!"reb-txids: reopen ({e.error})"
   | .ok db =>
     check h true "reb-txids: reopen"
     check h ((← committedGet h db "k") == some "v2")
       "reb-txids: k still v2"
-    checkOk h (← db.close) "reb-txids: close 3"
+    checkOk h (← db.shutdown) "reb-txids: shutdown 3"
   cleanup base
 
 -- ------------------------------------------------------------------
@@ -417,7 +432,6 @@ def checkpointAfterRebuild (h : Harness) : IO Unit := do
     check h true "reb-ckpt: open (rebuilt)"
     check h ((← scanAll h db) == smallModel) "reb-ckpt: model"
     checkOk h (← db.shutdown) "reb-ckpt: shutdown"
-    checkOk h (← db.close) "reb-ckpt: close"
   let wal ← readWholeFile h (base ++ ".wal")
   check h (!wal.isEmpty) "reb-ckpt: wal non-empty"
   let records ← Test.ShutdownTest.walkWalImage h wal
@@ -435,7 +449,43 @@ def checkpointAfterRebuild (h : Harness) : IO Unit := do
   | .ok db =>
     check h true "reb-ckpt: reopen"
     check h ((← scanAll h db) == smallModel) "reb-ckpt: model 2"
-    checkOk h (← db.close) "reb-ckpt: close 2"
+    checkOk h (← db.shutdown) "reb-ckpt: shutdown 2"
+  cleanup base
+
+-- ------------------------------------------------------------------
+-- (h) A torn page with a Checkpoint record in the WAL (D18):
+-- the session below commits its data and shuts down cleanly,
+-- so the WAL ends with a Checkpoint and the DB file holds the
+-- full committed state. Tearing the root leaf is detected by
+-- the open's root pre-check — a trigger that does not depend
+-- on replay — and the rebuild recovers the PRE-checkpoint
+-- committed data. That is the discriminating point: the
+-- rebuild always replays the full log from offset 0, so the
+-- data is there; a rebuild that (wrongly) started at the
+-- checkpoint like normal recovery would produce an empty
+-- database, because no post-checkpoint records exist.
+-- ------------------------------------------------------------------
+def tornPageWithCheckpointRebuilds (h : Harness) : IO Unit := do
+  let base ← scratchPath "ckpttorn"
+  cleanup base
+  match ← Db.open base with
+  | .error e => check h false s!"reb-ckpttorn: open ({e.error})"
+  | .ok db =>
+    check h true "reb-ckpttorn: open"
+    commitKv h db "alpha" "1"
+    commitKv h db "beta" "2"
+    commitKv h db "gamma" "3"
+    checkOk h (← db.shutdown) "reb-ckpttorn: shutdown"
+  flipDbByte h base (pageSize.toUInt64 + 128)  -- page 1: root leaf
+  match ← Db.open base with
+  | .error e =>
+    check h false s!"reb-ckpttorn: open torn ({e.error})"
+  | .ok db =>
+    check h true "reb-ckpttorn: open torn (rebuilt)"
+    check h ((← scanAll h db) == smallModel) "reb-ckpttorn: model"
+    check h (!(← pathExists (base ++ ".rebuild")))
+      "reb-ckpttorn: .rebuild consumed by rename"
+    checkOk h (← db.shutdown) "reb-ckpttorn: shutdown 2"
   cleanup base
 
 def run (h : Harness) : IO Unit := do
@@ -447,5 +497,6 @@ def run (h : Harness) : IO Unit := do
   noWalEvidenceNoRebuild h
   txIdsFreshAfterRebuild h
   checkpointAfterRebuild h
+  tornPageWithCheckpointRebuilds h
 
 end Test.RebuildTest

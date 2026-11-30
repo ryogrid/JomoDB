@@ -4,11 +4,11 @@ Points the requirements do not fix. Each entry gives the options, the
 trade-off, and the recommended default that the design documents have
 already assumed. Changing a decision means editing the listed sections.
 
-Six entries (D1, D2, D7, D14, D15, D16) are recorded as **resolved**: the
-question is closed by the standard library, by a stated platform
-route, by the owner's standard-library-only constraint, by the
-language itself, or by an owner directive. They are kept here, with
-the reason, rather than silently dropped.
+Eight entries (D1, D2, D7, D14, D15, D16, D17, D18) are recorded as
+**resolved**: the question is closed by the standard library, by a
+stated platform route, by the owner's standard-library-only
+constraint, by the language itself, or by an owner directive. They
+are kept here, with the reason, rather than silently dropped.
 
 ## D1. Thread and synchronization primitives — RESOLVED (by C++ std)
 
@@ -75,6 +75,14 @@ destructor.
 
 **Recommendation:** (a). Flagged here only because it is an addition to
 the specified API surface.
+
+**Amended by D17 (owner directive, 2026-11-30):** the public
+`close()` this entry added no longer exists — `shutdown()` is the
+only public termination operation, and the close protocol survives
+only as an internal operation (destructor, `open` cleanup). The
+concern that motivated (a) over (b) — a failed final flush must be
+reportable — is met by `shutdown()`, which reports its errors and
+is retryable on failure; see D17.
 
 Affects: `07-public-api.md` section 1.
 
@@ -450,3 +458,84 @@ Affects: `00-overview-and-requirements.md` R3 and section 1,
 `02-files-and-pages.md` section 1, README (Requirements),
 `src/file.cpp` / `src/file.hpp`. Verification is the full test
 suite on each platform (Phase 8 of TODO.md).
+
+## D17. Public termination is shutdown() alone — RESOLVED (owner directive, 2026-11-30)
+
+The API originally grew two termination operations (D3): `close()`,
+the plain flush-and-release, and `shutdown()`, the verified graceful
+protocol that appends the Checkpoint record but deliberately left
+the files open for `close()` to release. At the owner's direction
+(2026-11-30) the surface is unified:
+
+- `shutdown()` is the only public termination operation. The public
+  `close()` is removed from `Db` (and from the Lean port's public
+  `Db` API).
+- `shutdown()` gains the file release as its final step, on the
+  clean-success path only: after the Checkpoint record is appended
+  and flushed (or the pre-existing first-error semantics end the
+  protocol), a successful shutdown closes both files and marks the
+  instance fully closed, so the internal state's destructor never
+  flushes to already-closed files. A failed shutdown leaves the
+  files open and stays retryable, exactly as before; a successful
+  one stays idempotent.
+- The close protocol survives as an internal operation — private
+  on the internal state, run by its destructor and by `open`'s
+  failure cleanup (and, in the Lean port, by the same internal
+  paths). The former `shutdown`-after-`close` asymmetry disappears
+  with the public `close`.
+
+Nothing about durability changes: shutdown was already a superset
+of close's flush-and-sync work, and recovery's outcome is the same
+whether the last session ended by shutdown, by destruction, or by
+a crash.
+
+Affects: `07-public-api.md` section 1 (and the D3 entry above),
+`01-architecture.md` section 7, `06-transactions-and-locking.md`
+section 1, `08-client-repl.md` sections 1 and 2, README (the
+example and the repository layout), `include/jomodb/jomodb.hpp`,
+`src/db_inner.*`, the REPL, and the test suite (the
+close/shutdown matrix tests are reworked as shutdown-only tests).
+
+## D18. Recovery starts replay at the last checkpoint — RESOLVED (owner directive, 2026-11-30)
+
+Recovery originally replayed the WAL in full: the analysis scanned
+from offset 0 and so did the redo pass, and Checkpoint records were
+explicitly not an input to recovery (`05-wal-and-recovery.md`
+section 6, pre-amendment). At the owner's direction (2026-11-30)
+the normal recovery path starts its replay at the last checkpoint:
+
+- Analysis still scans the whole valid prefix — `valid_log_end`,
+  the transaction-ID seed, and the committed/loser sets are
+  computed exactly as before — and additionally records
+  `last_checkpoint_lsn`, the offset of the last valid Checkpoint
+  record (0 when there is none).
+- `run_recovery`'s redo pass, and its collection of undo facts,
+  cover only records at LSN >= `last_checkpoint_lsn`. The D8(b)
+  rebuild path (`replay_committed`) always starts at 0: the fresh
+  file it builds holds none of the pre-checkpoint state. Both
+  paths share the one redo-pass implementation, parameterized by
+  the start offset.
+- Soundness: a Checkpoint record is appended only by `shutdown`,
+  after every active transaction was aborted (their Abort records
+  precede it) and the DB file was synced through the record's own
+  LSN. No transaction spans a checkpoint, the transaction table
+  is empty there, and all pre-checkpoint effects are durable in
+  the DB file — so the post-checkpoint segment replays against a
+  certified base, and the recovered state is identical to a full
+  replay's.
+- Documented consequence: open-time torn-page detection narrows.
+  Pages that only pre-checkpoint redo would have read are no
+  longer read at open, so a torn page there surfaces as
+  `Error::Corrupt` at first access rather than triggering the
+  open-time D8(b) rebuild. The rebuild still triggers on meta
+  decode failure, root pre-check failure, and any
+  `Error::Corrupt` out of the (shortened) replay — and always
+  replays the full log, so pre-checkpoint committed data is
+  recovered by it exactly as before.
+
+Affects: `05-wal-and-recovery.md` sections 1, 2, 5, 6, 7,
+`src/recovery.*`, `src/db_inner.cpp` (the shutdown step-3
+comment), the Lean port's `Recovery.lean`, and the test suites of
+both implementations (checkpoint-start correctness, a crafted-WAL
+discriminator that pre-checkpoint records are not replayed, and a
+torn-page-with-checkpoint rebuild test).

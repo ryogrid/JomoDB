@@ -1,6 +1,6 @@
 /-
 Port of `tests/db_test.cpp`: Db.open create path and plain open
-path, create/close/reopen identity of the meta and root pages,
+path, create/shutdown/reopen identity of the meta and root pages,
 corrupt file detection, Options handling, and the page allocator
 via DbInner. Check-for-check correspondence with the C++ file.
 -/
@@ -67,7 +67,7 @@ private def flipByte (h : Harness) (path : String)
       | .ok () => check h true "flip: write"
     f.close
 
-def createCloseReopenIdentity (h : Harness) : IO Unit := do
+def createShutdownReopenIdentity (h : Harness) : IO Unit := do
   let base ← scratchPath "identity"
   cleanup base
   match ← Db.open base with
@@ -76,8 +76,8 @@ def createCloseReopenIdentity (h : Harness) : IO Unit := do
     check h true "identity: open"
     check h (← pathExists base) "identity: db file exists"
     check h (← pathExists (base ++ ".wal")) "identity: wal exists"
-    checkOk h (← db.close) "identity: close"
-    checkOk h (← db.close) "identity: close idempotent"
+    checkOk h (← db.shutdown) "identity: shutdown"
+    checkOk h (← db.shutdown) "identity: shutdown idempotent"
   let metaBefore ← readRawPage h base 0
   let rootBefore ← readRawPage h base 1
   match decodeMetaPage metaBefore with
@@ -93,12 +93,13 @@ def createCloseReopenIdentity (h : Harness) : IO Unit := do
   checkEq h (TreePage.level rootBefore) 0 "identity: root level 0"
   checkEq h (TreePage.cellCount rootBefore) 0
     "identity: root cell count 0"
-  -- Reopen (plain open path) and close again: nothing may change.
+  -- Reopen (plain open path) and shut down again: nothing may
+  -- change.
   match ← Db.open base with
   | .error e => check h false s!"identity: reopen ({e.error})"
   | .ok db =>
     check h true "identity: reopen"
-    checkOk h (← db.close) "identity: close after reopen"
+    checkOk h (← db.shutdown) "identity: shutdown after reopen"
   checkBytes h (← readRawPage h base 0) metaBefore
     "identity: meta unchanged"
   checkBytes h (← readRawPage h base 1) rootBefore
@@ -112,7 +113,7 @@ def exactlyOneFileIsCorrupt (h : Harness) : IO Unit := do
   | .error e => check h false s!"onefile: open ({e.error})"
   | .ok db =>
     check h true "onefile: open"
-    checkOk h (← db.close) "onefile: close"
+    checkOk h (← db.shutdown) "onefile: shutdown"
   removeQuiet (base ++ ".wal")
   match ← Db.open base with
   | .ok _ => check h false "onefile: missing wal is Corrupt"
@@ -122,7 +123,7 @@ def exactlyOneFileIsCorrupt (h : Harness) : IO Unit := do
   | .error e => check h false s!"onefile: open 2 ({e.error})"
   | .ok db =>
     check h true "onefile: open 2"
-    checkOk h (← db.close) "onefile: close 2"
+    checkOk h (← db.shutdown) "onefile: shutdown 2"
   removeQuiet base
   match ← Db.open base with
   | .ok _ => check h false "onefile: missing db is Corrupt"
@@ -132,11 +133,20 @@ def exactlyOneFileIsCorrupt (h : Harness) : IO Unit := do
 def flippedBytesAreCorrupt (h : Harness) : IO Unit := do
   let base ← scratchPath "flip"
   cleanup base
+  -- The setup sessions end with the INTERNAL close protocol,
+  -- NOT shutdown: the scenario's premise is a WAL that
+  -- certifies nothing (empty valid prefix), so the D8(b)
+  -- rebuild gate refuses and the corruption stands. A shutdown
+  -- would append a Checkpoint record — a non-empty valid
+  -- prefix certifying an empty committed state — and the
+  -- rebuild would then legitimately succeed. (The C++ test
+  -- ends these sessions by handle destruction, whose internal
+  -- close this is.)
   match ← Db.open base with
   | .error e => check h false s!"flip: open ({e.error})"
   | .ok db =>
     check h true "flip: open"
-    checkOk h (← db.close) "flip: close"
+    checkOk h (← db.inner.close) "flip: internal close"
   -- A flipped byte in the meta page (inside the reserved area;
   -- the checksum catches it).
   flipByte h base 100
@@ -148,7 +158,7 @@ def flippedBytesAreCorrupt (h : Harness) : IO Unit := do
   | .error e => check h false s!"flip: open 2 ({e.error})"
   | .ok db =>
     check h true "flip: open 2"
-    checkOk h (← db.close) "flip: close 2"
+    checkOk h (← db.inner.close) "flip: internal close 2"
   -- A flipped byte in the root page: the plain open path
   -- verifies the root checksum.
   flipByte h base (pageSize.toUInt64 + 8)
@@ -176,7 +186,7 @@ def optionsAndAllocator (h : Harness) : IO Unit := do
     | .error e => check h false s!"alloc: allocate ({e.error})"
     | .ok id => checkEq h id 2 "alloc: first allocation is 2"
     checkEq h (← inner.pageCount) 3 "alloc: page count 3"
-    checkOk h (← inner.close) "alloc: close"
+    checkOk h (← inner.shutdown) "alloc: shutdown"
   -- The allocation is durable in the meta page.
   match decodeMetaPage (← readRawPage h base 0) with
   | .error _ => check h false "alloc: meta decodes"
@@ -192,11 +202,11 @@ def optionsAndAllocator (h : Harness) : IO Unit := do
     match ← inner.allocatePage with
     | .error e => check h false s!"alloc: allocate 2 ({e.error})"
     | .ok id => checkEq h id 3 "alloc: next allocation is 3"
-    checkOk h (← inner.close) "alloc: close 2"
+    checkOk h (← inner.shutdown) "alloc: shutdown 2"
   cleanup base
 
 def run (h : Harness) : IO Unit := do
-  createCloseReopenIdentity h
+  createShutdownReopenIdentity h
   exactlyOneFileIsCorrupt h
   flippedBytesAreCorrupt h
   optionsAndAllocator h

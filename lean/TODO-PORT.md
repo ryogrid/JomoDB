@@ -46,7 +46,7 @@ cd lean && lake build
   crash_helper's steal_mode returns normally, so its local Db is
   destroyed and ~DbInner runs the close protocol before ::_exit —
   the scenario ends with a graceful close, not a crash. The Lean
-  CrashTest now mirrors that ending (Db.close) and matches the
+  CrashTest now mirrors that ending (DbInner.close) and matches the
   C++ end state exactly (24/24 pages on disk, 61 entries,
   shared=base). A true abandonment can leave a stolen page
   referencing a page that never reached the file (recovery then

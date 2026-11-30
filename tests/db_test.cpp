@@ -1,5 +1,5 @@
 // Phase 1 unit tests: Db::open create path and plain open path,
-// create/close/reopen identity of the meta and root pages, corrupt
+// create/shutdown/reopen identity of the meta and root pages, corrupt
 // file detection, Options handling, and the page allocator via
 // DbInner (09 Phase 1 acceptance). Plain main() + checks.
 
@@ -64,7 +64,7 @@ void flip_byte(const std::string& path, std::uint64_t offset) {
     file.value().close();
 }
 
-void create_close_reopen_identity() {
+void create_shutdown_reopen_identity() {
     const std::string base = scratch_path("identity");
     cleanup(base);
     PageImage meta_before, root_before;
@@ -74,8 +74,8 @@ void create_close_reopen_identity() {
         CHECK(exists(base));
         CHECK(exists(base + ".wal"));
         if (db) {
-            CHECK(db.value().close().has_value());
-            CHECK(db.value().close().has_value());  // idempotent
+            CHECK(db.value().shutdown().has_value());
+            CHECK(db.value().shutdown().has_value());  // idempotent
         }
     }
     meta_before = read_raw_page(base, 0);
@@ -94,11 +94,11 @@ void create_close_reopen_identity() {
         CHECK(root.level() == 0);
         CHECK(root.cell_count() == 0);
     }
-    // Reopen (plain open path) and close again: nothing may change.
+    // Reopen (plain open path) and shut down again: nothing may change.
     {
         auto db = Db::open(base);
         CHECK(db.has_value());
-        if (db) CHECK(db.value().close().has_value());
+        if (db) CHECK(db.value().shutdown().has_value());
     }
     CHECK(read_raw_page(base, 0) == meta_before);
     CHECK(read_raw_page(base, 1) == root_before);
@@ -111,7 +111,7 @@ void exactly_one_file_is_corrupt() {
     {
         auto db = Db::open(base);
         CHECK(db.has_value());
-        if (db) CHECK(db.value().close().has_value());
+        if (db) CHECK(db.value().shutdown().has_value());
     }
     ::unlink((base + ".wal").c_str());
     auto missing_wal = Db::open(base);
@@ -122,7 +122,7 @@ void exactly_one_file_is_corrupt() {
     {
         auto db = Db::open(base);
         CHECK(db.has_value());
-        if (db) CHECK(db.value().close().has_value());
+        if (db) CHECK(db.value().shutdown().has_value());
     }
     ::unlink(base.c_str());
     auto missing_db = Db::open(base);
@@ -134,10 +134,16 @@ void exactly_one_file_is_corrupt() {
 void flipped_bytes_are_corrupt() {
     const std::string base = scratch_path("flip");
     cleanup(base);
+    // The setup sessions end by handle destruction, NOT
+    // shutdown(): the scenario's premise is a WAL that certifies
+    // nothing (empty valid prefix), so the D8(b) rebuild gate
+    // refuses and the corruption stands. A shutdown would append
+    // a Checkpoint record — a non-empty valid prefix certifying
+    // an empty committed state — and the rebuild would then
+    // legitimately succeed.
     {
         auto db = Db::open(base);
         CHECK(db.has_value());
-        if (db) CHECK(db.value().close().has_value());
     }
     // A flipped byte in the meta page (inside the reserved area; the
     // checksum catches it).
@@ -150,7 +156,6 @@ void flipped_bytes_are_corrupt() {
     {
         auto db = Db::open(base);
         CHECK(db.has_value());
-        if (db) CHECK(db.value().close().has_value());
     }
     // A flipped byte in the root page: the plain open path verifies
     // the root checksum.
@@ -181,7 +186,7 @@ void options_and_allocator() {
             CHECK(page.has_value());
             CHECK(page.value() == 2);
             CHECK(db.page_count() == 3);
-            CHECK(db.close().has_value());
+            CHECK(db.shutdown().has_value());
         }
     }
     // The allocation is durable in the meta page.
@@ -200,7 +205,7 @@ void options_and_allocator() {
             auto page = db.allocate_page();
             CHECK(page.has_value());
             CHECK(page.value() == 3);
-            CHECK(db.close().has_value());
+            CHECK(db.shutdown().has_value());
         }
     }
     cleanup(base);
@@ -209,7 +214,7 @@ void options_and_allocator() {
 }  // namespace
 
 int main() {
-    create_close_reopen_identity();
+    create_shutdown_reopen_identity();
     exactly_one_file_is_corrupt();
     flipped_bytes_are_corrupt();
     options_and_allocator();

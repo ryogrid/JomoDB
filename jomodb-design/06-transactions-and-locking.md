@@ -30,9 +30,10 @@ transaction must never leak locks. C++ destruction is deterministic
 unwinding), so this is a guarantee, not a best effort; the only ways a
 `Tx` can escape its destructor are leaking the object (a heap-allocated
 `Tx` that is never deleted) and process abort, and for those
-`Db::close` also force-rolls-back every still-active transaction it
-knows about: `DbInner` keeps a registry of live transaction IDs for
-this purpose.
+`Db::shutdown` (and the internal close protocol behind it) also
+force-rolls-back every still-active transaction it knows about:
+`DbInner` keeps a registry of live transaction IDs for this
+purpose.
 
 ## 2. The lock manager
 

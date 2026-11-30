@@ -30,6 +30,15 @@ struct WalAnalysis {
     // everything from there on is ignored, and new appends start
     // at valid_log_end, overwriting it.
     std::uint64_t valid_log_end = 0;
+    // LSN of the last valid Checkpoint record in the prefix, or
+    // 0 when there is none. Normal recovery starts its replay
+    // here (D18): a Checkpoint is appended only by shutdown,
+    // after every active transaction was aborted and the DB
+    // file was synced through the record's own LSN, so no
+    // transaction spans one and every pre-checkpoint effect is
+    // already durable in the DB file. The D8(b) rebuild ignores
+    // this and always replays from offset 0.
+    std::uint64_t last_checkpoint_lsn = 0;
     std::uint64_t max_tx_id = 0;
     // Transactions with a Commit record.
     std::unordered_set<TxId> committed;
@@ -44,10 +53,14 @@ std::expected<WalAnalysis, ErrorState> analyze_wal(const File& wal, std::uint64_
 
 // Phases 2–3 against a constructed DbInner whose log manager
 // starts at analysis.valid_log_end: redo replays committed
-// transactions' after-images in log order, which establishes the
-// final value of every key any committed transaction wrote; undo
-// then restores, for each key written only by losers, the
-// before-image of the first update to that key. (Undo is per key,
+// transactions' after-images in log order, starting at
+// analysis.last_checkpoint_lsn (offset 0 when the log holds no
+// Checkpoint record), which establishes the final value of
+// every key any committed transaction wrote at or after that
+// point — keys written only before it already hold their final
+// value in the synced DB file; undo then restores, for each key
+// written only by losers, the before-image of the first update
+// to that key at or after the same point. (Undo is per key,
 // not per transaction: a runtime-aborted loser's before-image is
 // stale for any key a later transaction committed, so walking
 // prev-LSN chains after redo would clobber committed values —

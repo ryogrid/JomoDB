@@ -1,6 +1,6 @@
 // Crash-harness helper (Phase 3): a separate process the driver
 // (crash_test.cpp) kills with SIGKILL at random points. It never
-// calls Db::close and always leaves via _exit, so process death
+// calls Db::shutdown and always leaves via _exit, so process death
 // here is indistinguishable from a crash for the database: dirty
 // buffer-pool pages are lost, whatever WAL the log manager wrote
 // (and commit fsynced) remains.
@@ -194,7 +194,7 @@ int main(int argc, char** argv) {
                                 std::atoi(argv[4]),
                                 static_cast<std::size_t>(
                                     std::strtoull(argv[5], nullptr, 10)));
-        ::_exit(rc);  // no Db::close, no destructors: a crash
+        ::_exit(rc);  // no Db::shutdown, no destructors: a crash
     }
     if (argc >= 2 && std::strcmp(argv[1], "steal") == 0 && argc == 4) {
         const int rc = steal_mode(argv[2],

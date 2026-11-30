@@ -8,7 +8,7 @@
 // `TODO.md`.
 //
 // Surface: the error taxonomy and the `std::expected` return
-// type (07-public-api.md section 3), `Db::open` / `Db::close`
+// type (07-public-api.md section 3), `Db::open` / `Db::shutdown`
 // with the `Options` struct (decision D4), and the transaction
 // API (`Db::begin`, `Tx`).
 
@@ -146,21 +146,21 @@ class Db {
     // Error::Io once a WAL failure has poisoned the Db.
     std::expected<Tx, ErrorState> begin() const;
 
-    // Flush and close the database (decision D3). Idempotent: calling
-    // it twice returns success.
-    std::expected<void, ErrorState> close() const;
-
-    // Graceful shutdown (07-public-api.md section 1): enter the
+    // Graceful shutdown (07-public-api.md section 1) — the only
+    // public termination operation (decision D17): enter the
     // closing state so no new transaction can begin, abort every
     // active transaction, verify that none remains active, write
     // back all dirty pages and sync the DB file, then append a
-    // CHECKPOINT record to the WAL and flush the WAL. The files
-    // stay open — close() still releases them. A successful
-    // shutdown is idempotent (and stays so across a later
-    // close()); a failed one reports the error and may be
-    // retried. After shutdown, begin() and every Tx operation
-    // return Error::DbClosed; shutdown() after a close() that no
-    // successful shutdown preceded returns Error::DbClosed too.
+    // CHECKPOINT record to the WAL and flush the WAL, and
+    // finally close both files. A successful shutdown is
+    // idempotent; a failed one reports the first error
+    // encountered, leaves the files open, and may be retried.
+    // After shutdown, begin() and every Tx operation return
+    // Error::DbClosed. If the last handle is destroyed without a
+    // successful shutdown, an internal close protocol runs
+    // best-effort instead (force-roll-back, flush, file release;
+    // its errors are discarded, as a destructor cannot report
+    // them).
     std::expected<void, ErrorState> shutdown() const;
 
   private:

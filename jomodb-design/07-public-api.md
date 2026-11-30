@@ -19,7 +19,6 @@ class Db {
   public:
     static std::expected<Db, ErrorState> open(std::string_view filepath);
     std::expected<void, ErrorState> shutdown() const;
-    std::expected<void, ErrorState> close() const;
     // Db is a copyable handle (shared_ptr inside); all member
     // functions are const and thread-safe (section 4).
 };
@@ -42,59 +41,56 @@ class Db {
   and `Error::Corrupt` returned — when the WAL certifies no
   committed state (an empty valid prefix), so `open` never
   fabricates an empty database over a corrupt file.
-- `Db::close` (an addition to the required API, needed by any real
-  program — decision D3): force-rolls-back any still-active
-  transactions, writes back all dirty pages, syncs the DB file,
-  flushes and syncs the WAL, and closes both files. After `close`,
-  every method on the `Db` and on its `Tx` objects returns
-  `Error::DbClosed`. Calling `close` twice is harmless and returns
-  success.
-- `Db::shutdown` (graceful shutdown; like `close`, an addition to
-  the required API): the strict form of the closing protocol, in
-  this order: (1) the `Db` enters the closing state — from this
-  moment `begin` returns `Error::DbClosed`, no new transaction can
-  start, and every `Tx` operation returns `Error::DbClosed`;
-  (2) every still-active transaction is aborted by the ordinary
-  procedure (Abort record, write-set undo, lock release — the
+- Termination is `Db::shutdown` alone (decision D17, superseding
+  the two-operation surface of decision D3): there is no public
+  `close`. An internal close protocol still exists — it
+  force-rolls-back any still-active transactions, writes back all
+  dirty pages, syncs the DB file, flushes the WAL, and closes both
+  files — but it runs only from the internal state's destructor
+  and from `open`'s failure cleanup, never as a public operation.
+- `Db::shutdown` (graceful shutdown; an addition to the required
+  API): the strict form of the closing protocol, in this order:
+  (1) the `Db` enters the closing state — from this moment `begin`
+  returns `Error::DbClosed`, no new transaction can start, and
+  every `Tx` operation returns `Error::DbClosed`; (2) every
+  still-active transaction is aborted by the ordinary procedure
+  (Abort record, write-set undo, lock release — the
   `Tx::rollback` path); (3) the implementation verifies that no
   active transaction remains — a checked step, not an assumption;
   (4) all dirty pages are written back (the WAL rule applies as
   usual) and the DB file is synced; (5) a Checkpoint record
   (`05-wal-and-recovery.md` section 2) is appended to the WAL and
   the WAL is flushed, certifying the recovery point step 4
-  reached. After a successful `shutdown` the DB file alone holds
-  the full committed state, durable; the files are *not* closed —
-  `close` (or destruction of the last handle) still releases
-  them, and using the database again means a fresh `Db::open`
-  after that. The edge cases are part of the contract:
+  reached; (6) the two files are closed. After a successful
+  `shutdown` the DB file alone holds the full committed state,
+  durable, the files are released, and using the database again
+  means a fresh `Db::open`. The edge cases are part of the
+  contract:
   - Idempotency: once a `shutdown` has succeeded, later calls
-    return success without redoing the protocol — including after
-    a subsequent `close`. A *failed* `shutdown` returns the first
-    error it encountered, leaves the `Db` in the closing state,
-    and may be retried; a retry re-runs the remaining steps and
-    may append a further Checkpoint record.
-  - `shutdown` after `close` returns `Error::DbClosed` when no
-    successful `shutdown` preceded the `close`: the files are
-    already released, so the verified protocol — and its
-    Checkpoint record — can no longer be performed. `close` after
-    `shutdown` is the ordinary harmless release.
+    return success without redoing the protocol. A *failed*
+    `shutdown` returns the first error it encountered, leaves the
+    `Db` in the closing state with the files still open, and may
+    be retried; a retry re-runs the remaining steps and may append
+    a further Checkpoint record. Step 6 belongs to the success
+    path for exactly this reason: releasing the files is what
+    would make a failure unretryable.
   - A `Tx` handle that `shutdown` aborted is finished; calling
     its methods returns `Error::DbClosed` (the closing state is
     reported before the transaction's own phase), and destroying
-    the handle is safe, exactly as after `close`.
+    the handle is safe.
   - On a poisoned `Db` (a latched WAL I/O error, section 2),
     `shutdown` still performs every step it can — the aborts, the
     verification, the flush attempt — and returns the error
     rather than claiming success. No Checkpoint record is written
     unless step 4 succeeded: a certificate for a flush that
-    failed would be false, while a missing certificate costs
-    nothing, because recovery ignores the record.
-- If the last `Db` handle is destroyed without `close`, the internal
-  state's destructor attempts the same protocol on a best-effort
-  basis and discards any error (a destructor cannot report one).
-  Programs that care about the final flush being confirmed call
-  `close` (or `shutdown`, when they also want the verified
-  protocol and its Checkpoint record).
+    failed would be false, while a missing certificate costs only
+    a longer replay at the next open (recovery starts further
+    back, `05-wal-and-recovery.md` section 5).
+- If the last `Db` handle is destroyed without `shutdown`, the
+  internal state's destructor runs the internal close protocol on
+  a best-effort basis and discards any error (a destructor cannot
+  report one). Programs that care about the final flush being
+  confirmed — and about the Checkpoint record — call `shutdown`.
 
 ## 2. Transactions
 
@@ -330,7 +326,7 @@ int main() {
     if (!tx2.delete_("apple")) return 1;
     if (!tx2.rollback()) return 1;              // "apple" survives
 
-    return db.close() ? 0 : 1;
+    return db.shutdown() ? 0 : 1;
 }
 ```
 

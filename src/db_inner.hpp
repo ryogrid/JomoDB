@@ -5,8 +5,9 @@
 // and the lock manager; the page allocator lives here (02
 // section 6), the root latch guards the in-memory root PageId
 // (01 section 4), and a registry tracks live transactions so
-// close() can force-roll-back the ones still active and shutdown()
-// can abort and account for every one of them (06 section 1).
+// the internal close() can force-roll-back the ones still
+// active and shutdown() can abort and account for every one of
+// them (06 section 1).
 
 #include <atomic>
 #include <memory>
@@ -59,28 +60,24 @@ struct DbInner {
             std::uint64_t tx_id_seed);
     DbInner(const DbInner&) = delete;
     DbInner& operator=(const DbInner&) = delete;
-    // Best-effort close if close() was never called (07 section 1).
+    // Best-effort internal close if shutdown() never succeeded
+    // (07 section 1).
     ~DbInner();
 
-    // The close protocol of 07 section 1 / D3: force-roll-back
-    // every still-active transaction, write back all dirty pages,
-    // sync the DB file, flush and sync the WAL, close both files.
-    // Idempotent.
-    std::expected<void, ErrorState> close();
-
-    // The graceful shutdown protocol of 07 section 1, the strict
-    // counterpart of close(): enter the closing state FIRST (so
-    // no new transaction can begin), abort every still-active
-    // transaction, verify that none remains active, write back
-    // all dirty pages and sync the DB file, and only then append
-    // a Checkpoint record to the WAL and flush the WAL — the
-    // record certifies a recovery point that is already true when
-    // it lands (05 section 2). The files are NOT closed; close()
-    // still releases them. A successful shutdown is idempotent; a
-    // failed one returns the first error encountered, leaves the
-    // Db closing, and may be retried. After a close() that no
-    // successful shutdown preceded, the protocol can no longer be
-    // performed and shutdown() returns Error::DbClosed.
+    // The graceful shutdown protocol of 07 section 1 — since
+    // D17 the ONLY public termination operation: enter the
+    // closing state FIRST (so no new transaction can begin),
+    // abort every still-active transaction, verify that none
+    // remains active, write back all dirty pages and sync the
+    // DB file, and only then append a Checkpoint record to the
+    // WAL and flush the WAL — the record certifies a recovery
+    // point that is already true when it lands (05 section 2).
+    // On success the files are then closed and the instance is
+    // fully terminated (the destructor's internal close()
+    // becomes a no-op). A successful shutdown is idempotent; a
+    // failed one returns the first error encountered, leaves
+    // the Db closing WITH THE FILES STILL OPEN, and may be
+    // retried.
     std::expected<void, ErrorState> shutdown();
     bool is_closed() const { return closed_.load(); }
     // The closing state (shutdown semantics, 07 section 1): set
@@ -104,13 +101,14 @@ struct DbInner {
     TxId allocate_tx_id() { return next_tx_id_.fetch_add(1); }
 
     // Live-transaction registry (06 section 1): Db::begin
-    // registers, ~Tx unregisters. close() force-rolls-back every
-    // registered transaction that is still active; shutdown()
-    // aborts them and verifies through active_tx_count() that
-    // none remains active. Registration re-checks the closing /
-    // closed state under the registry mutex: once shutdown() (or
-    // close()) has set it, no registration can slip in behind the
-    // abort pass — a begin() that loses that race fails with
+    // registers, ~Tx unregisters. The internal close()
+    // force-rolls-back every registered transaction that is
+    // still active; shutdown() aborts them and verifies through
+    // active_tx_count() that none remains active. Registration
+    // re-checks the closing / closed state under the registry
+    // mutex: once shutdown() (or the internal close()) has set
+    // it, no registration can slip in behind the abort pass — a
+    // begin() that loses that race fails with
     // Error::DbClosed instead.
     bool try_register_tx(TxState* state);
     void unregister_tx(TxState* state);
@@ -137,6 +135,15 @@ struct DbInner {
     LockManager locks;
 
   private:
+    // The internal close protocol of 07 section 1 (D3, as
+    // amended by D17): force-roll-back every still-active
+    // transaction, write back all dirty pages, sync the DB
+    // file, flush and sync the WAL, close both files.
+    // Idempotent. Not part of the public API: it is the
+    // destructor's best-effort fallback and the open paths'
+    // cleanup; programs terminate a Db with shutdown().
+    std::expected<void, ErrorState> close();
+
     // One open attempt against the files as they stand; fills
     // `diag` with the rebuild decision's inputs. open_existing
     // wraps this with the D8(b) fallback.

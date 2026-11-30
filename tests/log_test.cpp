@@ -275,7 +275,7 @@ void watermark_invariant_under_spills() {
             record_ends.push_back(stream.size());
         }
         if (i % 3 == 0) {
-            // Real callers (commit, the WAL rule, close) always
+            // Real callers (commit, the WAL rule, shutdown) always
             // pass record end offsets; flush to a random one.
             const Lsn target =
                 record_ends[next_rand() % record_ends.size()];

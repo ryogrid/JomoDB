@@ -268,7 +268,7 @@ void check_seed(const std::string& helper, int seed) {
         std::fprintf(stderr, "\n");
         ++failures;
     }
-    CHECK(db.value().close().has_value());
+    CHECK(db.value().shutdown().has_value());
     cleanup(base);
 }
 
@@ -312,7 +312,7 @@ void check_steal(const std::string& helper) {
         std::snprintf(key, sizeof(key), "bfill%02d", i);
         CHECK(visible.count(key) == 0);
     }
-    CHECK(db.value().close().has_value());
+    CHECK(db.value().shutdown().has_value());
     cleanup(base);
 }
 

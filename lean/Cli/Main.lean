@@ -222,7 +222,8 @@ def dispatch (s : Session) (line : String) : IO Bool := do
   return true
 
 /-- main.cpp `Repl::shutdown`: roll back any active transaction,
-then shutdown and close the Db; nothing is printed. -/
+then shut the Db down (which closes its files since D17);
+nothing is printed. -/
 def shutdown (s : Session) : IO Unit := do
   match ← s.txRef.get with
   | some tx =>
@@ -230,7 +231,6 @@ def shutdown (s : Session) : IO Unit := do
     s.txRef.set none
   | none => pure ()
   let _ ← s.db.shutdown
-  let _ ← s.db.close
 
 partial def loop (s : Session) (interactive : Bool) : IO Unit := do
   if interactive then

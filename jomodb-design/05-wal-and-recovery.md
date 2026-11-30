@@ -12,10 +12,13 @@
   recovery replays them through the tree's normal key-based operations.
   No page numbers, no byte ranges, and no structural (split) records
   appear in the log.
-- There are no checkpoints (R9) and the log is never truncated (R8).
-  Recovery therefore always scans the WAL from offset 0. The cost of an
-  open grows with the total history of the database; that is an accepted
-  consequence of the requirements.
+- There are no periodic checkpoints (R9) and the log is never truncated
+  (R8). The only Checkpoint records are the ones `Db::shutdown` appends
+  (section 2). Recovery's analysis always scans the WAL from offset 0,
+  but its replay starts at the last Checkpoint record when one exists
+  (section 5, decision D18). The cost of an open grows with the total
+  history of the database; that is an accepted consequence of the
+  requirements.
 - Because the log is append-only and never truncated, a record's byte
   offset in the WAL file is unique forever and is used as its **LSN**.
 
@@ -59,12 +62,17 @@ ID and prev LSN fields are 0. The body is a single field:
 
 The record is a certificate, and the ordering is the point: shutdown
 appends it only *after* its page flush and DB-file sync have completed
-(section 3), so when the record lands, its claim is already true. A
-crash anywhere before it lands leaves a durable DB file with no
-certificate — the safe direction, because recovery does not use the
-record (section 5) and replays the log in full either way. Written
-before the flush, the same crash could instead leave a durable but
-false certificate in the WAL.
+(section 3), so when the record lands, its claim is already true.
+Recovery trusts the claim: its replay starts at the last Checkpoint
+record in the valid prefix (section 5). A crash anywhere before the
+record lands leaves a durable DB file with an older certificate — or
+none — which is still safe: replay then starts at that earlier point,
+or at offset 0, and reaches the same state, because redo and undo are
+idempotent. Written before the flush, the same crash could instead
+leave a durable but false certificate in the WAL — and a replay that
+starts at a false certificate would skip records whose effects are
+not in the DB file, which is the one outcome the ordering exists to
+prevent.
 
 There is no Begin record: a transaction's first Update record implicitly
 begins it, and a transaction that performs no updates writes nothing to
@@ -320,9 +328,10 @@ transaction whose Commit record is torn away is a loser). Build:
 - `losers`: the remaining transaction IDs that have Update records.
   Undo's per-key facts are collected during the redo pass below,
   not here.
-- Checkpoint records are stepped over like any other record and
-  enter neither set: they belong to no transaction, and analysis
-  records nothing about them.
+- `last_checkpoint_lsn`: the LSN of the last Checkpoint record in
+  the valid prefix (0 when there is none). Checkpoint records are
+  otherwise stepped over like any other record and enter neither
+  set: they belong to no transaction.
 
 Also record `valid_log_end` = offset just past the last valid record. New
 appends after recovery start at `valid_log_end` (the torn tail is simply
@@ -331,27 +340,50 @@ operation, the write position is set to `valid_log_end`; stale bytes
 beyond it are never read because scanning stops at the first invalid
 record, and the first append overwrites from `valid_log_end`).
 
-**Phase 2 — redo (forward).** Replay the log from offset 0 in order.
-For each Update record whose transaction is in `committed`, apply its
-after-image through the tree (`put(key, value)` or `delete(key)` as a
-raw internal operation — no locks, no new WAL records). Skip records of
-other transactions. Because after-images are absolute (the full new
-value, or deletion), redo is idempotent: applying it over a page state
-that already contains the change is a no-op in effect. Applying redo in
-log order reproduces, for every key, the value written by the last
-committed transaction that touched it — write-write order between
-transactions is the order their updates appear in the log, which under
-SS2PL is consistent with commit order for conflicting writes.
+**Phase 2 — redo (forward).** Replay the log in order, starting at
+`last_checkpoint_lsn` — the last Checkpoint record, or offset 0 when
+the log holds none (decision D18). Records before the start point are
+not read at all; the Checkpoint record itself is stepped over as a
+no-op. For each Update record whose transaction is in `committed`,
+apply its after-image through the tree (`put(key, value)` or
+`delete(key)` as a raw internal operation — no locks, no new WAL
+records). Skip records of other transactions. Because after-images
+are absolute (the full new value, or deletion), redo is idempotent:
+applying it over a page state that already contains the change is a
+no-op in effect. Applying redo in log order reproduces, for every
+key, the value written by the last committed transaction that
+touched it — write-write order between transactions is the order
+their updates appear in the log, which under SS2PL is consistent
+with commit order for conflicting writes.
+
+Why the start point is sound: a Checkpoint record is appended only
+by `Db::shutdown`, after every active transaction was aborted (their
+Abort records precede it in the log) and the DB file was synced
+through the record's own LSN (section 2). No transaction therefore
+spans a checkpoint, the transaction table is empty at that point,
+and every pre-checkpoint effect — committed values, and the runtime
+undo of transactions aborted before it — is already durable in the
+DB file. What remains for recovery is exactly the post-checkpoint
+segment, replayed against that certified base state. (The D8(b)
+rebuild of section 7 is the exception: it always replays from
+offset 0, because the fresh file it builds holds none of the
+pre-checkpoint state.)
 
 **Phase 3 — undo (per key).** For each key that no committed
-transaction ever wrote, restore the before-image of the **first**
-Update record for that key in the log (restore the old value, or
-delete the key if the before-image kind is "did not exist"). The
-redo pass collects both facts (the committed-key set, and each
-loser-written key's first before-image) on its way through. Keys
-with a committed writer are already final after phase 2 and are
-not touched here. Undo is idempotent at the logical level:
-before-images are absolute values.
+transaction wrote within the replayed segment, restore the
+before-image of the **first** Update record for that key in the
+replayed segment (restore the old
+value, or delete the key if the before-image kind is "did not
+exist"). The redo pass collects both facts (the committed-key set,
+and each loser-written key's first before-image) on its way through
+the segment. Keys with a committed writer are already final after
+phase 2 and are not touched here. Undo is idempotent at the logical
+level: before-images are absolute values. The per-key argument
+below is stated over the whole log; it applies unchanged within
+the post-checkpoint segment, because the segment starts from a
+state with no active transactions (the soundness note above), so a
+post-checkpoint loser's first before-image for a key reflects
+exactly the checkpointed state or a post-checkpoint writer.
 
 Why per key, and not the textbook prev-LSN chain walk: a loser's
 before-image is the value it saw when it wrote, which is final
@@ -403,13 +435,14 @@ on an already-recovered database is harmless by idempotence.
   write-back after the corresponding log records.
 - It does not reclaim pages allocated by crashed transactions (they are
   unreachable garbage, `02-files-and-pages.md` section 6).
-- It does not use Checkpoint records. A checkpoint certifies a
-  recovery point (section 2), but recovery replays the whole log
-  regardless — no fast path, and above all no truncation: the
-  never-truncated log is what the torn-tail argument above rests
-  on. Redo and undo results are identical whether or not
-  Checkpoint records are present; the record is a marker for
-  readers of the log, not an input to recovery.
+- It does not truncate the log at a Checkpoint record. Recovery
+  starts its replay at the last checkpoint (section 5), but the
+  log itself is never shortened — the never-truncated log is what
+  the torn-tail argument above rests on, and the D8(b) rebuild of
+  section 7 still needs the whole log. Redo and undo results are
+  identical whether replay starts at a checkpoint or at offset 0:
+  the start point skips work whose effects are already durable,
+  it does not change the outcome.
 
 ## 7. Torn DB pages — the rebuild fallback (D8(b))
 
@@ -443,7 +476,15 @@ outside the page range) return `Error::Corrupt` directly.
 Detection is limited to the pages the open actually reads — the
 meta page, the root page, and the pages the replay touches; a torn
 page the open never reads is not detected at open and surfaces as
-`Error::Corrupt` at its first runtime access.
+`Error::Corrupt` at its first runtime access. Checkpoint-start
+replay (section 5, decision D18) narrows this coverage further:
+pages that only pre-checkpoint redo would have read are no longer
+read at open at all, so a torn page among them is not detected at
+open either — it surfaces as `Error::Corrupt` at first access
+rather than triggering the rebuild. The triggers above are
+unaffected: meta failure and root pre-check failure still engage
+the fallback, as does any `Error::Corrupt` out of the (shortened)
+replay, and the rebuild itself always replays the full log.
 
 **Gate.** The rebuild replays the WAL, so the WAL must certify the
 state it rebuilds to: analysis must have produced a non-empty valid
@@ -464,8 +505,11 @@ file in place.
    initialized exactly as at creation (meta page, empty root
    leaf), with the meta's `next_tx_id` seeded past the WAL's
    maximum.
-2. The WAL's valid prefix is replayed from offset 0: the redo pass
-   of section 5, applying only committed transactions'
+2. The WAL's valid prefix is replayed from offset 0 — always,
+   even when the WAL holds Checkpoint records: the fresh file
+   contains none of the pre-checkpoint state, so the checkpoint
+   start point of section 5 does not apply here. The replay is
+   the redo pass of section 5, applying only committed transactions'
    after-images in log order through the tree. Losers are never
    applied to the fresh tree, so there is no undo phase: the
    rebuilt file's logical content is exactly the committed state
@@ -475,7 +519,10 @@ file in place.
 4. The fresh file is atomically renamed over the original and the
    containing directory is synced.
 5. The open then proceeds normally against the rebuilt file: the
-   full recovery of section 5 runs over it (redo is idempotent,
+   recovery of section 5 runs over it, its replay starting at the
+   last Checkpoint record as usual — sound here because the
+   rebuild has just made the file durable through
+   `valid_log_end`, past any checkpoint (redo is idempotent,
    and the per-key undo is a no-op in effect on a file losers
    never wrote). The rebuilt meta's `next_tx_id` is seeded at the
    WAL scan's maximum + 1: every transaction ID that ever wrote a

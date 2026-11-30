@@ -3,7 +3,7 @@ Transaction layer — port of `src/tx.cpp` (06-transactions-and-
 locking.md, 05-wal-and-recovery.md section 3, 07-public-api.md
 section 2): the abort procedure, the `Tx` operations, `Db.begin`,
 and the `DbInner.close` / `DbInner.shutdown` protocols plus the
-`Db` handle's close/shutdown (which need the abort procedure, so
+`Db` handle's shutdown (which need the abort procedure, so
 they live here rather than in `JomoDB.Db` — Lean imports are
 acyclic; see PORTING.md).
 
@@ -44,8 +44,9 @@ namespace JomoDB
 /-- The transaction handle: pairs the shared `DbInner` with the
 per-transaction state reference (the C++ `Tx`'s `shared_ptr` +
 `unique_ptr<TxState>` pair). Lean has no destructor: a dropped
-active `Tx` is NOT rolled back until `Db.close` / `Db.shutdown`
-force-rolls it back — see PORTING.md (P3). -/
+active `Tx` is NOT rolled back until `Db.shutdown` (or the
+internal close protocol) force-rolls it back — see PORTING.md
+(P3). -/
 structure Tx where
   inner : DbInner
   state : IO.Ref TxState
@@ -157,7 +158,7 @@ private partial def undoStep (tree : Tree)
 Abort record (if the transaction wrote anything), undo the write
 set in reverse order stamping the Abort record's LSN, release
 all locks, and mark the state aborted. Used by explicit
-rollback, by every forced abort, and by Db close's
+rollback, by every forced abort, and by the close protocol's
 force-rollback. Returns the first error encountered (rollback
 itself is best-effort: the transaction is released regardless,
 and recovery finishes any incomplete undo from the WAL —
@@ -431,10 +432,13 @@ def forceRollbackAll (inner : DbInner) : IO Unit := do
     if (← sref.get).phase == .Active then
       let _ ← Tx.abortTransaction inner sref
 
-/-- The close protocol of 07 section 1 / D3: force-roll-back
-every still-active transaction, write back all dirty pages, sync
-the DB file, flush and sync the WAL, close both files.
-Idempotent. -/
+/-- The internal close protocol of 07 section 1 (D3, as
+amended by D17): force-roll-back every still-active
+transaction, write back all dirty pages, sync the DB file,
+flush and sync the WAL, close both files. Idempotent. Not part
+of the public API: it is the open paths' cleanup (and the
+tests' stand-in for the C++ destructor's fallback); programs
+terminate a Db with Db.shutdown. -/
 def DbInner.close (inner : DbInner) : IO (Result Unit) := do
   inner.closeMutex.lock
   let r ← try
@@ -470,18 +474,18 @@ def DbInner.close (inner : DbInner) : IO (Result Unit) := do
     finally inner.closeMutex.unlock
   return r
 
-/-- The graceful shutdown protocol of 07 section 1, the strict
-counterpart of close: enter the closing state FIRST (so no new
-transaction can begin), abort every still-active transaction,
-verify that none remains active, write back all dirty pages and
-sync the DB file, and only then append a Checkpoint record to
-the WAL and flush the WAL — the record certifies a recovery
-point that is already true when it lands (05 section 2). The
-files are NOT closed; close still releases them. A successful
-shutdown is idempotent; a failed one returns the first error
-encountered, leaves the Db closing, and may be retried. After a
-close that no successful shutdown preceded, the protocol can no
-longer be performed and shutdown returns DbClosed. -/
+/-- The graceful shutdown protocol of 07 section 1 — since D17
+the ONLY public termination operation: enter the closing state
+FIRST (so no new transaction can begin), abort every
+still-active transaction, verify that none remains active,
+write back all dirty pages and sync the DB file, and only then
+append a Checkpoint record to the WAL and flush the WAL — the
+record certifies a recovery point that is already true when it
+lands (05 section 2). On success the files are then closed and
+the instance is fully terminated (the internal close becomes
+a no-op). A successful shutdown is idempotent; a failed one
+returns the first error encountered, leaves the Db closing
+WITH THE FILES STILL OPEN, and may be retried. -/
 def DbInner.shutdown (inner : DbInner) : IO (Result Unit) := do
   inner.closeMutex.lock
   let r ← try
@@ -489,9 +493,12 @@ def DbInner.shutdown (inner : DbInner) : IO (Result Unit) := do
       if ← inner.shutdownDone.get then
         return .ok ()
       if ← inner.closeAttempted.get then
-        -- close already ran its protocol and closed the files:
-        -- the verified protocol below — and in particular its
-        -- Checkpoint record — can no longer be performed.
+        -- The internal close already ran its protocol and
+        -- closed the files (reachable only from an open-path
+        -- cleanup racing this call — the public API has no
+        -- close since D17): the verified protocol below — and
+        -- in particular its Checkpoint record — can no longer
+        -- be performed.
         return .error (ErrorState.of .DbClosed)
       -- Step 1a: enter the closing state FIRST, before any
       -- abort. From here on Db.begin fails with DbClosed (and
@@ -552,8 +559,10 @@ def DbInner.shutdown (inner : DbInner) : IO (Result Unit) := do
       -- active transaction aborted). Written only when step 2
       -- succeeded: a certificate for a flush that failed would
       -- be a durable falsehood, while a missing certificate is
-      -- always safe — recovery ignores the record and replays
-      -- the log in full (05 section 5).
+      -- always safe — recovery then simply starts its replay
+      -- at the previous Checkpoint record, or at offset 0 when
+      -- there is none, and reaches the same state (05
+      -- section 5).
       if flushed.isOk && synced.isOk then
         let record : LogRecord :=
           { type := .Checkpoint, txId := 0, prevLsn := 0,
@@ -570,13 +579,25 @@ def DbInner.shutdown (inner : DbInner) : IO (Result Unit) := do
       match firstError with
       | some e => return .error e
       | none =>
+        -- Step 4: the protocol is complete and its certificate
+        -- is durable — release the files, exactly as the
+        -- internal close would. This is what makes shutdown
+        -- the only public termination operation (D17): a
+        -- successful shutdown leaves nothing open.
+        -- closeAttempted is set so the internal close (the
+        -- open paths' cleanup) becomes a no-op — it must never
+        -- flush to already-closed files. A FAILED shutdown does
+        -- not reach this step: it returns above with the files
+        -- still open, so it may be retried, exactly as before.
+        inner.disk.closeFiles
+        inner.closeAttempted.set true
         inner.shutdownDone.set true
         return .ok ())
     finally inner.closeMutex.unlock
   return r
 
 -- ------------------------------------------------------------------
--- Db::begin and the Db handle's close / shutdown (jomodb.cpp /
+-- Db::begin and the Db handle's shutdown (jomodb.cpp /
 -- tx.cpp).
 -- ------------------------------------------------------------------
 
@@ -604,11 +625,8 @@ def Db.begin (db : Db) : IO (Result Tx) := do
     return .error (ErrorState.of .DbClosed)
   return .ok { inner := inner, state := sref }
 
-/-- Flush and close the database (decision D3). Idempotent:
-calling it twice returns success. -/
-def Db.close (db : Db) : IO (Result Unit) := db.inner.close
-
-/-- Graceful shutdown (07-public-api.md section 1): see
+/-- Graceful shutdown (07-public-api.md section 1) — the only
+public termination operation (decision D17): see
 `DbInner.shutdown`. -/
 def Db.shutdown (db : Db) : IO (Result Unit) := db.inner.shutdown
 
