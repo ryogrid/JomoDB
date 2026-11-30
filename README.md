@@ -128,6 +128,65 @@ ctest --test-dir build-tsan -R "stress|contention|storm|log_concurrency"
 (ThreadSanitizer needs ASLR disabled for its shadow mapping on
 some kernels — e.g. run the test binaries under `setarch -R`.)
 
+## Formal verification (Lean 4)
+
+The repository also contains a Lean 4 port of the implementation
+under [`lean/JomoDB/`](lean/JomoDB/), written as an executable
+specification: same on-disk formats, same WAL procedures, same
+locking rules. The two implementations produce byte-identical
+database/WAL files and can open each other's databases
+(correspondence record: [`lean/PORTING.md`](lean/PORTING.md)).
+
+On top of the port, the [`lean/Proofs/`](lean/Proofs/) development
+machine-checks the two headline properties of the model, with no
+`sorry` and no axioms beyond Lean's standard three (`propext`,
+`Classical.choice`, `Quot.sound`):
+
+1. **Isolation** — every execution satisfies ANSI REPEATABLE READ:
+   no dirty reads, and re-reading a key a transaction has read
+   returns the same value unless the transaction itself wrote it.
+   Phantoms on range rescans are permitted by the statement — and
+   do occur in the implementation (pinned by a regression test).
+2. **Crash recovery** — after a crash at any point, recovery
+   restores exactly the committed state of the WAL's decodable
+   valid prefix, both for the checkpoint-restart path and for the
+   D8(b) rebuild-from-scratch path.
+
+Both theorems' literal first formulations turned out to be false
+and were refuted by machine-checked counterexamples; what is
+proved is the strongest true form of each (for Theorem A the
+original statement is kept in the source with the strongest true
+form proved alongside it; Theorem B's statement was amended to
+the proved form). The step from the proved model to the IO code
+rests on the port correspondence above; the model↔IO refinement
+layer itself remains open — three items in
+[`lean/TODO-PROOF.md`](lean/TODO-PROOF.md), all standing on the
+missing IO execution semantics for tree operations.
+
+Two parallel lines: `lean/` (summarized above) and `lean-2/`, a
+snapshot of an independently developed proof line (branch
+`openrouter-lene` at commit `4af2056c`, where its development
+continues; it packages the remaining refinement obligations into
+a single explicitly labelled assumption). A comparison of the two
+lines is in [`lean/proof-comparison.md`](lean/proof-comparison.md).
+
+Pointers: Japanese overviews for non-experts —
+[`lean/PROOF_ABSTRACT_JA.md`](lean/PROOF_ABSTRACT_JA.md) and
+[`lean-2/PROOF_ABSTRACT_JA.md`](lean-2/PROOF_ABSTRACT_JA.md);
+proof scale reports —
+[`lean/ProofScaleReport.md`](lean/ProofScaleReport.md)
+(40 proof files, 39,346 lines) and
+[`lean-2/ProofScaleReport.md`](lean-2/ProofScaleReport.md)
+(25 proof files, 33,129 lines); progress and the full audit
+trail — [`lean/TODO-PROOF.md`](lean/TODO-PROOF.md).
+
+```sh
+cd lean        # or: cd lean-2
+lake build                             # lean/: 197 jobs; lean-2/: 167 jobs
+lake env lean Proofs/AxiomAudit.lean   # lean/: 222 theorems; lean-2/: 260 entries — standard axioms only
+lake exe jomodb-test                   # 1,281,142 checks, 0 failures (both lines)
+```
+
 ## API summary
 
 The public header is [`include/jomodb/jomodb.hpp`](include/jomodb/jomodb.hpp);
