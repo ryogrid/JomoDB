@@ -53,8 +53,10 @@ and Ryo decides any that change the meaning of the goals.
    RESOLVED BY EVIDENCE (round 2, 2026-11-30): the phantom is
    real — see the Stage 0 phantom item below for the pinned
    counterexample execution. The ANSI reading is adopted in
-   `Proofs/Model.lean` (`TheoremA`), flagged there and here as
-   **adopted, pending Ryo's confirmation**.
+   `Proofs/Model.lean` (`TheoremA`). CONFIRMED BY RYO
+   (2026-11-30): Ryo explicitly accepted the ANSI REPEATABLE
+   READ reading of Theorem A (phantoms permitted); the
+   round-2 "adopted, pending confirmation" flag is discharged.
 2. **Multithreading semantics.** Exclusion in the implementation
    comes from `Std.Mutex` / `Std.SharedMutex`, whose semantics sit
    outside Lean's proof system (the same situation as the JisakuDB
@@ -91,6 +93,14 @@ Round 2 (2026-11-30): those five helpers in `JomoDB/Page.lean`
 `insertCell`) had `private` dropped for the Stage 1 cell-level
 proofs — again visibility only, verified by diff to be exactly
 those five removals, no body changes.
+
+Round 3 (2026-11-30): no `private` removals in any
+implementation file — all proof work unfolded what Rounds 1–2
+had already de-privatized. (One non-removal recorded in
+`Proofs/LsnWal.lean`'s header: `DbInner.freshMeta` in
+`Open.lean` is `private`, so the D8(b) rebuild seed is stated
+over the expression `maxTxIdOf recs + 1` it is applied to,
+not over `freshMeta` itself.)
 
 ## Environment notes (round 1, for future proof work)
 
@@ -153,8 +163,8 @@ those five removals, no body changes.
       else initial) ∧ `NoNonRepeatableReads` (two reads of one
       key by one tx with no intervening own write agree), under
       the `PlatformMutexAtomicity` antecedent. ANSI reading
-      adopted on the phantom evidence below — **pending Ryo's
-      confirmation**.
+      adopted on the phantom evidence below and confirmed by
+      Ryo on 2026-11-30 (see risk (1)).
 - [x] Phantom investigation: determine whether a phantom-free
       reading can hold under the ScanRange locking discipline;
       if false, land the executable counterexample and record the
@@ -261,10 +271,33 @@ those five removals, no body changes.
       — `insertLeafCell` can return `none`; executable
       counterexample proved as `insertLeafCell_oversize_none`
       (a 5000-byte value into the empty init leaf page).
-- [ ] Page codec: `compact` round trip for general `cellCount`,
+- [x] Page codec: `compact` round trip for general `cellCount`,
       and the compact-first branch of `insertCell` (gap too
       small but `fits` after compaction) — the two scope limits
       of the round-2 cell proofs, owed to Stage 2.
+      Round 3: proved in `Proofs/PageCodec.lean`. (a)
+      `compact_roundtrip` for general `cellCount` under `CellInv`
+      plus the fit condition `slotsBegin img + slotSize *
+      cellCount img + cellPrefix img (cellCount img) ≤ pageSize`
+      (`cellPrefix` = sum of the first k cell sizes; the
+      condition is genuine — `CellInv` does not bound the sum of
+      cell sizes, and without it the write cursor saturates —
+      and it is exactly `fits` for a zero-size cell): cell count
+      and every leaf/internal cell preserved, result satisfies
+      `CellInv` again. The copy loop is characterized by the
+      structural recursion `compactState` with the loop
+      invariant proved as `compactState_write` /
+      `compactState_offsets_get!` / `compactState_scratch_get!`;
+      assembly in `compact_master`. (b) Compact-first branch:
+      `insertCell_compact_first_eq` (result is `insertFinal` on
+      the compacted page) and `insertLeafCell_roundtrip_compact`
+      / `insertInternalCell_roundtrip_compact` in the same
+      shape as the round-2 insert theorems, with preservation
+      stated against the original page; the needed free-space
+      fact on the compacted page is derived from
+      `fits img content.size = true` via
+      `liveContentBytes_eq_cellPrefix` (`fits_compact_facts`),
+      so the branch theorems carry no extra hypothesis.
 - [x] LogRecord codec: exact round-trip characterization
       (`decodeLogRecord (encodeLogRecord r) = .ok ⟨normalize r, _⟩`
       under the per-type well-formedness conditions), where
@@ -294,23 +327,325 @@ those five removals, no body changes.
 
 ## Stage 2 — Storage foundations
 
-- [ ] Page/LSN bookkeeping: page LSNs vs record LSNs, meta page
+- [x] Page/LSN bookkeeping: page LSNs vs record LSNs, meta page
       fields across open/close, `nextTxId` seeding from the WAL
       (`max (meta) (maxTxId + 1)`).
+      Round 3 (discharged at the pure level; the `analyzeWal`
+      IO-loop ↔ fold tie is Stage 5, as recorded there):
+      `Proofs/LsnWal.lean` — `maxTxIdOf` (the exact `max`-fold
+      `analyzeWal`'s loop computes) bounds every WAL txId and is
+      the least such bound; the `openExistingOnce` seed
+      `max meta.nextTxId (maxTxId + 1)` is ≥ the meta counter
+      and ≥ `maxTxId + 1` unconditionally, and strictly greater
+      than every WAL id under the explicit no-overflow
+      hypothesis `(maxTxIdOf recs).toNat + 1 < 2^64`
+      (`txIdSeed_gt_of_no_overflow`, likewise
+      `rebuildSeed_gt_of_no_overflow` for the D8(b) seed;
+      reseed-on-rebuild is stable, create-path seed is 1).
+      FALSIFIED as stated without that hypothesis:
+      `txIdSeed_wrap_counterexample` — a record with id
+      `2^64 - 1` makes `maxTxId + 1` wrap to 0 and the seed 0
+      (per the falsification protocol: the unrestricted claim
+      "the seed is strictly greater than every WAL id" is false
+      for the implementation's UInt64 arithmetic; every
+      reachable execution satisfies the hypothesis since ids
+      are allocated sequentially from 1). Meta side: corollaries
+      of the PageCodec round trip for the three rewrite sites
+      (`writeMetaLocked`/`allocatePage`/`swapRootPageId`) and
+      the open-time `effectiveMeta` page-count adjustment
+      (= max of stored and file page counts, `nextTxId`/root
+      preserved). Page LSN: `pageLsn (setPageLsn img lsn) =
+      lsn`, stamping preserves the other header fields, and for
+      `stampPage` (the pure core of `Tree.stampDirty`) the
+      stamped LSN is exactly `max (old) stamp`, with the
+      bounded form `pageLsn_stampPage_le` (recovery's
+      `validLogEnd` invariant) and the init-page case.
 - [ ] WAL-rule watermark lemmas: a dirty page is written only
       after the WAL is flushed through its page LSN
       (BufferPool/DiskManager/LogManager claim discipline, F1/F5/F6
       as implemented).
+      Round 3, PARTIAL: `Proofs/LsnWal.lean` Sections 4–5 — the
+      pure watermark expressions of `LogManager`
+      (`writtenAdvance`, `flushAdvance`; a flush lands exactly
+      on its goal when the goal is already written), the
+      watermark invariant `flushed ≤ written ≤ next` preserved
+      over the `WmStep` abstraction from `LogManager.new`'s
+      initial state, flush coverage (`target ≤ next` ⇒ flush
+      reaches `flushed ≥ target`), and the WAL rule over the
+      `WbStep`/`WbReach` abstraction of
+      `BufferPool.writeBackFrame` (the only write-back path;
+      hook = `flushUpTo (pageLsn copy)` installed in
+      `DbInner.new`): no step writes from idle, and every
+      reachable flushed/written state certifies
+      `flushedThrough ≥ pageLsn` (`WbReach.covered`,
+      `WbStep.no_direct_write`, combined in
+      `wal_rule_flush_covers`). The enforcement in the code is
+      procedural IO, so these are theorems about the in-file
+      abstractions with line-by-line correspondence arguments
+      in the file header, NOT about IO execution; the transfer
+      is the Stage 5/6 refinement obligation. (Also noted in
+      the file: the Lean sources cite audit findings F1/F3
+      only; there are no F5/F6 identifiers in the Lean port.)
 - [ ] Redo idempotence: applying a committed record's after-image
       twice equals applying it once (absolute images), at page and
       tree level.
+      Round 3: proved at the model/content level in
+      `Proofs/RecoveryFacts.lean` over `Model`'s
+      `contentApplyImage`/`applyCommitted` —
+      `contentApplyImage_idem` (both `some`/`none` images,
+      Content equality), `applyCommitted_idem`, fold duplicate
+      elimination (`foldl_applyCommitted_dup`,
+      `committedStateFrom_append_dup_update`), and the
+      last-image corollary
+      (`lookup_foldl_applyCommitted_last`). NOT discharged:
+      the "at page and tree level" half — `Recovery.applyImage`
+      is IO `Tree.put`/`Tree.erase`, and tree-level idempotence
+      belongs to the tree-invariant items below / the Stage 5
+      refinement; only the content-level bridge
+      `contentErase_of_absent` is proved. The checkbox stays
+      open for the tree-level half.
 - [ ] Per-key undo correctness on the recovery segment: restoring
       first before-images for loser-only keys yields the segment-
       start state; the committed-writer skip is sound.
+      Round 3: proved over the model's `recover` definition in
+      `Proofs/RecoveryFacts.lean`. `recover_eq_undoSeg_redoSeg`
+      (by `rfl`) decomposes `Model.recover` into the segment
+      folds it computes inline (no reconstruction);
+      `undoSeg_redoSeg_cases` / `recover_lookup_cases` give the
+      three-case characterization Stage 5 consumes (committed
+      key → last committed after-image; loser-only key →
+      segment-start value; untouched key → durable value), from
+      (a) `firstBefore_eq_segStart_of_not_committed`,
+      (b) `lookup_undoSeg_of_committedKey` +
+      `undoSeg_redoSeg_committed`, (c) `lookup_applyImage_of_ne`
+      / `lookup_foldl_undoStep_of_ne`. Two qualifications.
+      (i) (a) is proved under the hypothesis `SegConsistent S
+      seg` (segment records carry the before-images the
+      all-images evolution from S held — the discipline of
+      `Tx.put`/`delete_`); discharging `SegConsistent` from
+      executions is a Stage 5/6 obligation. Unconditioned, (a)
+      is FALSE, per the falsification protocol:
+      `firstBefore_not_segStart_without_consistency` — a
+      record's `before` field can carry anything
+      (counterexample record with `before = some ⟨#[9]⟩` over
+      empty start content, where the segment-start value is
+      `none`); the strongest true form is the `SegConsistent`
+      form proved. (ii) Code vs model committedness scope was
+      checked: NO mismatch — both test committedness over the
+      whole valid prefix while collecting over the segment
+      only; the code's arbitrary undo-HashMap iteration order
+      vs the model's first-occurrence order is unobservable by
+      (c). The checkbox stays open pending the `SegConsistent`
+      discharge.
 - [ ] Tree invariants I1–I4 (as checked by the test-suite invariant
       checker) stated as theorems over Tree operations.
+      Round 3, PARTIAL: predicates for I1–I4 delivered
+      (page-local over page images; tree-wide over
+      `AbsTree`/`InTree`, `Proofs/TreeInv.lean`); page-level
+      preservation proved (insert/erase preserve sortedness —
+      `leafSorted_insertLeafCell`, `leafSorted_eraseCell`,
+      `sepSorted_insertInternalCell`; split base-image +
+      header postconditions — `splitBaseImage_*`,
+      `*_insertFinal`); split sequence-level range
+      postconditions proved (`Proofs/TreeCorrect.lean`:
+      `splitLeafSeq_ranges`, `splitInternalSeq_ranges`).
+      Tree-wide preservation over `AbsTree` (abstract
+      insert/delete/split-posting) NOT assembled — see the
+      Cluster A and Cluster F remainder items below; note the
+      mid-split weakening of I3 recorded there (between linking
+      the sibling via rightLink and posting the separator,
+      `TreeInv`'s DFS-successor `i3_link` is not the right
+      intermediate predicate; a chain-level I3 weakening must
+      be defined first). Falsification recorded by the tree
+      worker (auxiliary lemma, not an implementation
+      invariant): unrestricted `absErase_flatten` /
+      `modelErase_append` is FALSE (`modelErase` removes only
+      the first occurrence; counterexample
+      `[[(k,1)],[(k,2)]]`); strongest true forms proved with
+      the key-uniqueness (`Nodup`) hypothesis `ChainInv`
+      supplies. Domain restriction recorded: the `sepSeq`
+      identity for `insertInternalCell` is false at `pos = 0`
+      (slot 0 is the child pointer); the theorems carry
+      `1 ≤ pos`, the only calling pattern. No implementation
+      invariant I1–I4 as coded was falsified.
 - [ ] B-link search/insert/delete correctness against a finite-map
       model (move-right, split posting, no merge on delete).
+      Round 3, PARTIAL: (a) the move-right search lemma is
+      proved over an abstract right-link chain
+      (`moveRight_sound`/`_unique`/`_first`, over an explicit
+      `LinOrder` package); (b) page-level search/insert/delete
+      correctness against the assoc-list model is proved
+      (`pageFind_iff`, `pageInsert_model`, `pageErase_model`);
+      abstract chain insert/delete are proved against the
+      model (`absInsert_flatten`, `absErase_flatten`,
+      `absInsert_chainInv`, `absErase_chainInv`). (c) IO-level
+      `Tree.lean` correctness NOT proved — the boundary is
+      Cluster D below (binary search `leafLowerBound`, the
+      descent loop, the buffer-pool refinement; Stage 5/6);
+      the `compareBytes` instantiation of the order package is
+      Cluster B below; scan/range semantics are Cluster E
+      below (partly proved in `Proofs/TreeCorrectScan.lean`).
+
+### Stage 2 remainder items (Round 3 snapshot, 2026-11-30)
+
+The tree work was split into clusters at the round-3
+checkpoint (full inventory: the checkpoint file REMAINING.md,
+kept with the round's working copies). What is proved is in
+the tree; the unproved statements are recorded here with
+their exact signatures (namespace `JomoDB.Proofs`, over the
+definitions in `Proofs/TreeInv.lean` / `Proofs/TreeCorrect.lean`)
+so nothing is silently dropped. Statements marked SCHEMATIC
+were recorded as `True`-shaped placeholders in the inventory:
+their precise form must be fixed against the code before
+proving, as the inventory notes.
+
+- [ ] Cluster A — tree-wide preservation over `AbsTree`
+      (assembly of item 5). Definitions owed first:
+      `AbsTree.update (t : AbsTree) (id : PageId)
+      (img : PageImage) : AbsTree` (point update of one page
+      image) and `AbsTree.leafChain (t : AbsTree) :
+      List (List (ByteArray × ByteArray))` (the DFS leaf list's
+      cell sequences). Statements:
+      `treeInv_leafChain_chainInv (t : AbsTree) (h : TreeInv t)
+      : ChainInv t.leafChain`;
+      `treeInv_absErase` — SCHEMATIC (erase is located: quantify
+      over the located leaf page and its erased image;
+      `TreeInv` of the updated tree);
+      `treeInv_absInsert_noSplit` — SCHEMATIC (located-leaf
+      insert without split preserves `TreeInv`);
+      `treeInv_split_post` — SCHEMATIC (split posting by
+      re-descent preserves `TreeInv` via a weakened chain-level
+      I3 intermediate invariant, to be defined first — the
+      two-step refinement link-then-post);
+      `treeInv_root_split` — SCHEMATIC (root split, I7,
+      preserves `TreeInv` after installRoot);
+      `treeInv_leafChain_def` — SCHEMATIC (`t.leafChain` is
+      the list of `leafSeq` of the `InTree` leaves in DFS
+      order, and its flatten is the tree's finite-map
+      content). The Cluster A worker produced no output before
+      the round-3 snapshot; all six items are untouched.
+- [ ] Cluster B — `compareBytes` order characterisation (the
+      order debt: everything in `TreeCorrect` is over an
+      abstract `LinOrder`; `TreeInv` uses `KeyLt`/`KeyLe` from
+      `compareBytes` directly). Statements:
+      `compareLinOrder : LinOrder ByteArray` (definition, with
+      its field proofs: reflexivity, transitivity, totality,
+      lt↔le∧¬le for lexicographic byte comparison);
+      `keyLt_compareLinOrder (a b : ByteArray) :
+      KeyLt a b ↔ compareLinOrder.lt a b`;
+      `keyLe_compareLinOrder (a b : ByteArray) :
+      KeyLe a b ↔ compareLinOrder.le a b`.
+      The Cluster B worker produced no output before the
+      snapshot; all three items are untouched.
+- [ ] Cluster C remainders — split page-image composition.
+      Proved infrastructure is in
+      `Proofs/TreeCorrectSplit.lean` (`BuildOk`/`StepOk` step
+      predicates for `Tree.buildLeafImage`'s loop;
+      `cellInv_splitBaseImage`, `cellInv_insertFinal_append`,
+      `slicePairs_length`, `contentStart_setRightLink`,
+      `slotsBegin_setRightLink`, `slotsBegin_insertFinal`,
+      `cellSizeAt_insertFinal_new`). The three headline
+      assemblies remain, with the precise statements intended
+      (per the module header): `leafSeq_buildLeafImage` (the
+      leaf cell sequence of `Tree.buildLeafImage hk r cells
+      begin end_` is the slice of `cells` over `[begin, end_)`,
+      under `BuildOk` — at every step `CellInv`, leaf type,
+      u16 size bounds, count < 65536, and the no-compaction
+      branch; the unrestricted identity is false, cf.
+      `insertLeafCell_oversize_none`);
+      `pageLocalInv_buildLeafImage` (the built page satisfies
+      `PageLocalInv` when the slice is strictly sorted by
+      `KeyLt`); `splitLeaf_page_postconditions` (the two page
+      images of `Tree.splitLeaf`'s two-way branch realize
+      `splitLeafSeq_ranges` at page level: left keys in
+      `[low, splitKey)`, right keys in `[splitKey, oldHigh)`,
+      high keys and right links as assigned; the right page's
+      lower bound in the form `y.1 = splitKey ∨ KeyLt splitKey
+      y.1` until Cluster B supplies `KeyLe` reflexivity). The
+      fourth Cluster C item (compact-first round trips) is
+      discharged by PageCodec (Stage 1 item above).
+- [ ] Cluster F remainders — `InTree`/`AbsTree` basic facts
+      (the fourth item, `treeInv_leafChain_def`, is listed
+      under Cluster A): `inTree_children` — SCHEMATIC (a
+      reachable internal page's j-th child is `InTree` at
+      depth d+1 with the separator-computed bounds, exactly as
+      `Test/TreeChecker.lean`'s DFS computes them);
+      `intree_level` — SCHEMATIC (depth determines level, the
+      uniform-depth form of I4, under the `TreeInv` fields it
+      needs); `treeInv_singleton (img : PageImage)
+      (h : PageLocalInv img) (ht : TreePage.type img =
+      PageType.leaf) : TreeInv { imgOf := fun _ => img,
+      root := 0 }` (sanity/witness fact; check the signature
+      is not too strong — a root leaf's highKey must be empty,
+      which `PageLocalInv` alone may not give). The Cluster F
+      worker produced no output before the snapshot.
+- [ ] Cluster E remainders — scan/range semantics.
+      Proved in `Proofs/TreeCorrectScan.lean`: `absScan`
+      (definition), `absScan_eq`, `absScan_leafwise`,
+      `absScan_append`, `absScan_singleton`,
+      `absScan_before_start`, `absScan_after_end`,
+      `absScan_sorted`, `pairwise_getElem_of_chainInv`,
+      `leafBound_of_le`, `take_one_drop_eq`. Parked with
+      incomplete proofs at the snapshot (exact signatures;
+      all over `[o : LinOrder α]`, `ChainInv` hypotheses as
+      stated): `mem_flatten_take_mono {L : List (List
+      (α × β))} {i j : Nat} (hij : i ≤ j) {e : α × β}
+      (h : e ∈ (L.take i).flatten) : e ∈ (L.take j).flatten`;
+      `locateLeaf_mono : ∀ (leaves : List (List (α × β)))
+      (lo hi : α), lo ≤ₒ hi → locateLeaf leaves lo ≤
+      locateLeaf leaves hi`; `list_window (L : List (List
+      (α × β))) {i j : Nat} (hij : i ≤ j) (hj : j < L.length) :
+      L = L.take i ++ (L.drop i).take (j + 1 - i) ++
+      L.drop (j + 1)`; `absScan_window (hInv : ChainInv leaves)
+      (hne : leaves ≠ []) {lo hi : α} (hle : lo ≤ₒ hi) :
+      absScan leaves lo hi = absScan ((leaves.drop
+      (locateLeaf leaves lo)).take (locateLeaf leaves hi + 1 -
+      locateLeaf leaves lo)) lo hi`;
+      `absScan_decomp_single (hInv) (hne) (hle)
+      (hsame : locateLeaf leaves lo = locateLeaf leaves hi) :
+      absScan leaves lo hi = (leaves[locateLeaf leaves lo] ·
+      ).filter (fun e => o.leB lo e.1 && o.ltB e.1 hi)`;
+      `absScan_decomp (hInv) (hne) (hle)
+      (hlt : locateLeaf leaves lo < locateLeaf leaves hi) :
+      absScan leaves lo hi = (start leaf).filter p ++
+      absScan ((leaves.drop (locateLeaf leaves lo + 1)).take
+      (locateLeaf leaves hi - (locateLeaf leaves lo + 1)))
+      lo hi ++ (end leaf).filter p`;
+      `filter_lt_eq_takeWhile : ∀ (leaf : List (α × β)),
+      leaf.Pairwise (fun a b => a.1 <ₒ b.1) → ∀ (hi : α),
+      leaf.filter (fun e => o.ltB e.1 hi) =
+      leaf.takeWhile (fun e => o.ltB e.1 hi)`;
+      `filter_ge_eq_dropWhile : ∀ (leaf : List (α × β)),
+      leaf.Pairwise (fun a b => a.1 <ₒ b.1) → ∀ (lo : α),
+      leaf.filter (fun e => o.leB lo e.1) =
+      leaf.dropWhile (fun e => o.ltB e.1 lo)`;
+      `filter_scanPred (leaf : List (α × β)) (lo hi : α) :
+      leaf.filter (fun e => o.leB lo e.1 && o.ltB e.1 hi) =
+      (leaf.filter (fun e => o.leB lo e.1)).filter
+      (fun e => o.ltB e.1 hi)`; `absScan_start_leaf (hInv)
+      (hne) (lo hi : α) : (start leaf).filter p =
+      ((start leaf).dropWhile (fun e => o.ltB e.1 lo)).filter
+      (fun e => o.ltB e.1 hi)`; `absScan_end_leaf (hInv) (hne)
+      (hlt : locateLeaf leaves lo < locateLeaf leaves hi) :
+      (end leaf).filter p = (end leaf).takeWhile
+      (fun e => o.ltB e.1 hi)` (with `p` and the located-leaf
+      getElem terms as in the parked draft, recorded in full
+      in the round-3 working copy's original file).
+- [ ] Cluster D — IO-level refinement (the Stage 5/6
+      boundary; deliberately schematic, listed so the boundary
+      is explicit): `leafLowerBound_eq` (`Tree.leafLowerBound`'s
+      slot is the sorted position of the key in `leafSeq`);
+      `locateLoop_spec` (the IO descent with move-right selects
+      the same page as the abstract `ChainNode` walk at each
+      level); `absTree_of_pool` (the pool's resident page
+      images form an `AbsTree` whose `TreeInv` is the quiescent
+      invariant of `Test/TreeChecker`); `tree_ops_model`
+      (`Tree.get/put/erase/scanRange` act on the finite-map
+      model exactly as `findVal`/`modelInsert`/`modelErase`/
+      `absScan` say). Real statements need the Stage 5/6
+      refinement definitions, which do not exist yet; depends
+      on Clusters A, B, C, E landing first (or being assumed
+      as hypotheses).
 
 ## Stage 3 — Lock-manager foundations
 
@@ -407,3 +742,26 @@ those five removals, no body changes.
   definitions — definitions only, nothing to audit); test suite
   at 1,281,142 checks / 0 failures (+31 from the two pinned
   phantom regression tests in `Test/TxTest.lean`).
+- Round 3 (2026-11-30): audit extended to 88 theorems — the 57
+  additions (PageCodec: `compact_roundtrip`, `compact_master`,
+  `liveContentBytes_eq_cellPrefix`,
+  `insertCell_compact_first_eq`,
+  `insertLeafCell_roundtrip_compact`,
+  `insertInternalCell_roundtrip_compact`; LsnWal: 12 seed /
+  meta / page-LSN / watermark headlines incl.
+  `txIdSeed_wrap_counterexample` and `WbReach.covered`;
+  RecoveryFacts: 10 headlines incl. `contentApplyImage_idem`,
+  `undoSeg_redoSeg_cases`, `recover_lookup_cases`; TreeInv /
+  TreeCorrect: 22 headlines incl. `moveRight_sound`,
+  `absInsert_flatten`, `absErase_flatten`, `locateLeaf_spec`;
+  TreeCorrectSplit: `cellInv_splitBaseImage`,
+  `cellInv_insertFinal_append`, `slicePairs_length`;
+  TreeCorrectScan: `absScan_leafwise`, `absScan_before_start`,
+  `absScan_after_end`, `absScan_sorted`) each depend on a
+  SUBSET of `[propext, Classical.choice, Quot.sound]`: across
+  all 88 audited theorems, 68 use the full set, 7 use
+  `[propext, Quot.sound]`, 11 use `[propext]` only, and 2
+  (`WbReach.covered`, `inTree_root`) use no axioms at all; no
+  `sorryAx`, no native-code axiom anywhere. Full `lake build`
+  green (143 jobs); test suite unchanged at 1,281,142 checks /
+  0 failures.

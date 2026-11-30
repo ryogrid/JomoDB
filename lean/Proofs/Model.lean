@@ -18,8 +18,10 @@ model state is a list of the implementation's own
 `JomoDB.LogRecord` values, encoded with its own
 `encodeLogRecord` whenever bytes are needed.
 
-THE PHANTOM DECISION (adopted on executable evidence, pending
-Ryo's confirmation). The phantom is REAL for this
+THE PHANTOM DECISION (adopted on executable evidence in
+round 2; CONFIRMED BY RYO on 2026-11-30 — Ryo explicitly
+accepted the ANSI REPEATABLE READ reading of Theorem A,
+phantoms permitted). The phantom is REAL for this
 implementation: with T1 scanning [a,d) and obtaining [a,c], a
 concurrent T2 inserting the new key b and committing makes T1's
 rescan return [a,b,c] (executable evidence: the phantom scenario

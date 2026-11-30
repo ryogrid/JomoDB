@@ -1024,13 +1024,15 @@ theorem init_highKey (t : PageType) (lvl : UInt16) (hk : ByteArray)
 -- (`Lean.Loop.forIn_eq_of_monadTail`, which needs the import
 -- below) plus induction on the loop variable / fuel.
 --
--- Scope, stated once: the insert theorems cover the branch of
--- `insertCell` that does NOT compact first — the precondition is
--- that the new cell fits in the existing free gap
--- (`content.size + slotSize ≤ freeSpace img`).  When the gap is
--- too small but `fits` holds, `insertCell` compacts first and
--- then inserts; that composite branch is not covered here.  The
--- compact theorem is proved for pages with at most one cell.
+-- Scope, stated once: the insert theorems of this section cover
+-- the branch of `insertCell` that does NOT compact first — the
+-- precondition is that the new cell fits in the existing free
+-- gap (`content.size + slotSize ≤ freeSpace img`).  The
+-- compact-first branch and the general-`cellCount` compact
+-- theorem are proved in the round-3 section further below
+-- (`compact_roundtrip`, `insertLeafCell_roundtrip_compact`,
+-- `insertInternalCell_roundtrip_compact`); the round-2 compact
+-- theorem here is the `cellCount ≤ 1` case.
 -- ------------------------------------------------------------------
 
 theorem u16_toNat_lt (v : UInt16) : v.toNat < 65536 := v.toBitVec.isLt
@@ -3219,6 +3221,914 @@ theorem compact_roundtrip_le_one (img : PageImage)
       rw [ht0]
       apply TreePage.internalCell_eq_of_cellContent_eq
       exact cellContent_compact_one img hinv h1
+
+-- ------------------------------------------------------------------
+-- Round 3: `compact` for general `cellCount`, and the compact-first
+-- branch of `insertCell`.
+--
+-- `compact`'s copy loop is characterized by the structural
+-- recursion `compactState` below (state after processing `k`
+-- cells: the offsets array, the scratch page, and the write
+-- cursor), proved equal to the loop's `List.foldl` form; the slot
+-- rewrite loop is `compactSlots`.  The loop invariant is: after
+-- `k` cells, the write cursor is `pageSize - cellPrefix img k`,
+-- the offsets array's first `k` entries are the packed positions
+-- of the first `k` cells, and the scratch page holds the first
+-- `k` cells' bytes packed contiguously at the end of the page.
+--
+-- One genuine side condition beyond `CellInv` is needed, stated
+-- as `hfit` in the theorems below: the live bytes fit alongside
+-- the header and slot array,
+--   `slotsBegin img + slotSize * cellCount img + cellPrefix img
+--     (cellCount img) ≤ pageSize`.
+-- `CellInv` alone does not bound the sum of the cell sizes (it
+-- does not state that cells are disjoint), and if that sum
+-- exceeded the page the write cursor (a Nat subtraction) would
+-- saturate and the packed image would overwrite the header.
+-- For pages the implementation actually builds the condition
+-- holds: it is exactly the content of `TreePage.fits` for a
+-- zero-size cell, and the compact-first insert branch below
+-- derives it from `fits img content.size = true`.
+-- ------------------------------------------------------------------
+
+/-- Total size of the first `k` cells of `img` (the sum the copy
+loop's write cursor subtracts from `pageSize`). -/
+def cellPrefix (img : ByteArray) (k : Nat) : Nat :=
+  ((List.range k).map
+    (fun i => TreePage.cellSizeAt img (TreePage.slotOffset img i))).sum
+
+theorem cellPrefix_zero (img : ByteArray) : cellPrefix img 0 = 0 := rfl
+
+theorem cellPrefix_succ (img : ByteArray) (k : Nat) :
+    cellPrefix img (k + 1) = cellPrefix img k +
+      TreePage.cellSizeAt img (TreePage.slotOffset img k) := by
+  unfold cellPrefix
+  rw [List.range_succ, List.map_append, List.sum_append]
+  simp
+
+theorem cellPrefix_mono (img : ByteArray) {k n : Nat} (h : k ≤ n) :
+    cellPrefix img k ≤ cellPrefix img n := by
+  obtain ⟨d, rfl⟩ : ∃ d, n = k + d := ⟨n - k, by omega⟩
+  induction d with
+  | zero => exact Nat.le_refl _
+  | succ d ih =>
+    rw [show k + (d + 1) = k + d + 1 from by omega, cellPrefix_succ]
+    omega
+
+/-- The state of `compact`'s copy loop after processing `k`
+cells: `(newOffsets, scratch, write)`. -/
+def compactState (img : PageImage) : Nat → Array Nat × ByteArray × Nat
+  | 0 => (#[], zeroPage, pageSize)
+  | k + 1 =>
+    let s := compactState img k
+    let w := s.2.2 -
+      TreePage.cellSizeAt img (TreePage.slotOffset img k)
+    (s.1.push w,
+      copyRange img (TreePage.slotOffset img k) s.2.1 w
+        (TreePage.cellSizeAt img (TreePage.slotOffset img k)), w)
+
+theorem foldl_compactState (img : PageImage) (k : Nat) :
+    List.foldl
+      (fun b a => (b.1.push (b.2.2 -
+          TreePage.cellSizeAt img (TreePage.slotOffset img a)),
+        copyRange img (TreePage.slotOffset img a) b.2.1
+          (b.2.2 - TreePage.cellSizeAt img (TreePage.slotOffset img a))
+          (TreePage.cellSizeAt img (TreePage.slotOffset img a)),
+        b.2.2 - TreePage.cellSizeAt img (TreePage.slotOffset img a)))
+      (#[], zeroPage, pageSize) (List.range k) =
+      compactState img k := by
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    rw [List.range_succ, List.foldl_append, ih]
+    rfl
+
+/-- The result of `compact`'s slot-rewrite loop: write slot `k`
+from `offs[k]!`, for `k` below the given bound, in order. -/
+def compactSlots (base : PageImage) (offs : Array Nat) :
+    Nat → PageImage
+  | 0 => base
+  | k + 1 => TreePage.writeSlot (compactSlots base offs k) k offs[k]!
+
+theorem foldl_compactSlots (base : PageImage) (offs : Array Nat)
+    (k : Nat) :
+    List.foldl (fun b a => TreePage.writeSlot b a offs[a]!) base
+        (List.range k) =
+      compactSlots base offs k := by
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    rw [List.range_succ, List.foldl_append, ih]
+    rfl
+
+/-- `TreePage.compact`, unfolded: run the copy loop
+(`compactState`), copy the packed suffix of the scratch page back
+over the original image, rewrite the slots (`compactSlots`), and
+store the new content start. -/
+theorem compact_eq (img : PageImage) :
+    TreePage.compact img =
+      storeU16 (compactSlots
+          (copyRange (compactState img (TreePage.cellCount img)).2.1
+            (compactState img (TreePage.cellCount img)).2.2 img
+            (compactState img (TreePage.cellCount img)).2.2
+            (pageSize -
+              (compactState img (TreePage.cellCount img)).2.2))
+          (compactState img (TreePage.cellCount img)).1
+          (TreePage.cellCount img))
+        offContentStart
+        (compactState img (TreePage.cellCount img)).2.2.toUInt16 := by
+  unfold TreePage.compact
+  simp only [Std.Legacy.Range.forIn_eq_forIn_range',
+    List.forIn_pure_yield_eq_foldl]
+  have hr : ∀ n : Nat, List.range' 0 [:n].size = List.range n := by
+    intro n
+    rw [List.range'_eq_map_range]
+    simp
+  rw [hr, foldl_compactState]
+  show storeU16 (List.foldl
+      (fun b a => TreePage.writeSlot b a
+        (compactState img (TreePage.cellCount img)).1[a]!)
+      (copyRange (compactState img (TreePage.cellCount img)).2.1
+        (compactState img (TreePage.cellCount img)).2.2 img
+        (compactState img (TreePage.cellCount img)).2.2
+        (pageSize - (compactState img (TreePage.cellCount img)).2.2))
+      (List.range (TreePage.cellCount img)))
+    offContentStart
+    (compactState img (TreePage.cellCount img)).2.2.toUInt16 = _
+  rw [foldl_compactSlots]
+
+theorem compactState_succ (img : PageImage) (k : Nat) :
+    compactState img (k + 1) =
+      ((compactState img k).1.push
+          ((compactState img k).2.2 -
+            TreePage.cellSizeAt img (TreePage.slotOffset img k)),
+        copyRange img (TreePage.slotOffset img k)
+          (compactState img k).2.1
+          ((compactState img k).2.2 -
+            TreePage.cellSizeAt img (TreePage.slotOffset img k))
+          (TreePage.cellSizeAt img (TreePage.slotOffset img k)),
+        (compactState img k).2.2 -
+          TreePage.cellSizeAt img (TreePage.slotOffset img k)) := rfl
+
+theorem array_push_get!_lt (a : Array Nat) (x : Nat) (i : Nat)
+    (h : i < a.size) : (a.push x)[i]! = a[i]! := by
+  rw [getElem!_pos _ i (by rw [Array.size_push]; omega),
+    getElem!_pos a i h]
+  exact Array.getElem_push_lt h
+
+theorem array_push_get!_self (a : Array Nat) (x : Nat) :
+    (a.push x)[a.size]! = x := by
+  rw [getElem!_pos _ _ (by rw [Array.size_push]; omega)]
+  simp
+
+/-- Loop invariant, write cursor: after `k` cells the cursor is
+`pageSize` minus the total size of those cells (no saturation,
+given the prefix fits the page). -/
+theorem compactState_write (img : PageImage) : ∀ k,
+    cellPrefix img k ≤ pageSize →
+    (compactState img k).2.2 = pageSize - cellPrefix img k := by
+  intro k
+  induction k with
+  | zero => intro _; rfl
+  | succ k ih =>
+    intro h
+    have hPk : cellPrefix img k ≤ pageSize :=
+      Nat.le_trans (cellPrefix_mono img (Nat.le_succ k)) h
+    have hw := ih hPk
+    rw [compactState_succ, cellPrefix_succ]
+    show (compactState img k).2.2 -
+        TreePage.cellSizeAt img (TreePage.slotOffset img k) =
+      pageSize - (cellPrefix img k +
+        TreePage.cellSizeAt img (TreePage.slotOffset img k))
+    rw [hw]
+    have e := cellPrefix_succ img k
+    omega
+
+theorem compactState_scratch_size (img : PageImage) : ∀ k,
+    (compactState img k).2.1.size = pageSize := by
+  intro k
+  induction k with
+  | zero => exact size_zeroPage
+  | succ k ih =>
+    rw [compactState_succ]
+    show (copyRange img (TreePage.slotOffset img k)
+      (compactState img k).2.1 _ _).size = pageSize
+    rw [size_copyRange]
+    exact ih
+
+theorem compactState_offsets_size (img : PageImage) : ∀ k,
+    (compactState img k).1.size = k := by
+  intro k
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    rw [compactState_succ]
+    show ((compactState img k).1.push _).size = k + 1
+    rw [Array.size_push, ih]
+
+/-- Loop invariant, offsets: entry `t` of the offsets array is
+the packed position of cell `t`. -/
+theorem compactState_offsets_get! (img : PageImage) : ∀ k,
+    cellPrefix img k ≤ pageSize → ∀ t, t < k →
+    (compactState img k).1[t]! = pageSize - cellPrefix img (t + 1) := by
+  intro k
+  induction k with
+  | zero => intro _ t ht; omega
+  | succ k ih =>
+    intro h t ht
+    have hPk : cellPrefix img k ≤ pageSize :=
+      Nat.le_trans (cellPrefix_mono img (Nat.le_succ k)) h
+    have hw : (compactState img k).2.2 -
+        TreePage.cellSizeAt img (TreePage.slotOffset img k) =
+        pageSize - cellPrefix img (k + 1) := by
+      rw [compactState_write img k hPk, cellPrefix_succ]
+      have e := cellPrefix_succ img k
+      omega
+    rw [compactState_succ]
+    show ((compactState img k).1.push _)[t]! =
+      pageSize - cellPrefix img (t + 1)
+    by_cases htk : t = k
+    · have hsz := compactState_offsets_size img k
+      have hself := array_push_get!_self (compactState img k).1
+        ((compactState img k).2.2 -
+          TreePage.cellSizeAt img (TreePage.slotOffset img k))
+      rw [hsz] at hself
+      rw [htk]
+      exact hself.trans hw
+    · have ht' : t < k := by omega
+      rw [array_push_get!_lt _ _ _ (by
+        rw [compactState_offsets_size img k]; exact ht')]
+      exact ih hPk t ht'
+
+/-- Loop invariant, scratch contents: the scratch page holds the
+first `k` cells' bytes packed contiguously against the end of
+the page, in slot order. -/
+theorem compactState_scratch_get! (img : PageImage) : ∀ k,
+    cellPrefix img k ≤ pageSize → ∀ t, t < k → ∀ i,
+    i < TreePage.cellSizeAt img (TreePage.slotOffset img t) →
+    (compactState img k).2.1[pageSize - cellPrefix img (t + 1) + i]! =
+      img[TreePage.slotOffset img t + i]! := by
+  intro k
+  induction k with
+  | zero => intro _ t ht; omega
+  | succ k ih =>
+    intro h t ht i hi
+    have hPk : cellPrefix img k ≤ pageSize :=
+      Nat.le_trans (cellPrefix_mono img (Nat.le_succ k)) h
+    have hw : (compactState img k).2.2 -
+        TreePage.cellSizeAt img (TreePage.slotOffset img k) =
+        pageSize - cellPrefix img (k + 1) := by
+      rw [compactState_write img k hPk, cellPrefix_succ]
+      have e := cellPrefix_succ img k
+      omega
+    rw [compactState_succ]
+    show (copyRange img (TreePage.slotOffset img k)
+        (compactState img k).2.1
+        ((compactState img k).2.2 -
+          TreePage.cellSizeAt img (TreePage.slotOffset img k))
+        (TreePage.cellSizeAt img (TreePage.slotOffset img k)))[pageSize - cellPrefix img (t + 1) + i]! =
+      img[TreePage.slotOffset img t + i]!
+    rw [hw]
+    by_cases htk : t = k
+    · rw [htk] at hi
+      rw [htk]
+      exact copyRange_getElem!_in img (TreePage.slotOffset img k)
+        (compactState img k).2.1 (pageSize - cellPrefix img (k + 1))
+        (TreePage.cellSizeAt img (TreePage.slotOffset img k)) i hi
+        (by
+          have e := cellPrefix_succ img k
+          rw [compactState_scratch_size img k]
+          omega)
+    · have ht' : t < k := by omega
+      have hmono : cellPrefix img (t + 1) ≤ cellPrefix img k :=
+        cellPrefix_mono img (by omega)
+      rw [copyRange_getElem!_out img (TreePage.slotOffset img k)
+        (compactState img k).2.1 (pageSize - cellPrefix img (k + 1))
+        (TreePage.cellSizeAt img (TreePage.slotOffset img k))
+        (pageSize - cellPrefix img (t + 1) + i) (Or.inr (by
+          have e := cellPrefix_succ img k
+          omega))]
+      exact ih hPk t ht' i hi
+
+-- ------------------------------------------------------------------
+-- compactSlots specifications
+-- ------------------------------------------------------------------
+
+theorem compactSlots_succ (base : PageImage) (offs : Array Nat)
+    (k : Nat) :
+    compactSlots base offs (k + 1) =
+      TreePage.writeSlot (compactSlots base offs k) k offs[k]! := rfl
+
+theorem slotsBegin_compactSlots (base : PageImage) (offs : Array Nat) :
+    ∀ k, TreePage.slotsBegin (compactSlots base offs k) =
+      TreePage.slotsBegin base := by
+  intro k
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    rw [compactSlots_succ, TreePage.slotsBegin_writeSlot]
+    exact ih
+
+theorem size_compactSlots (base : PageImage) (offs : Array Nat) :
+    ∀ k, (compactSlots base offs k).size = base.size := by
+  intro k
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    rw [compactSlots_succ, TreePage.size_writeSlot]
+    exact ih
+
+theorem cellCount_compactSlots (base : PageImage) (offs : Array Nat) :
+    ∀ k, TreePage.cellCount (compactSlots base offs k) =
+      TreePage.cellCount base := by
+  intro k
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    rw [compactSlots_succ, TreePage.cellCount_writeSlot]
+    exact ih
+
+theorem getElem!_compactSlots_out (base : PageImage) (offs : Array Nat) :
+    ∀ k, ∀ j, (j < TreePage.slotsBegin base ∨
+        TreePage.slotsBegin base + 2 * k ≤ j) →
+      (compactSlots base offs k)[j]! = base[j]! := by
+  intro k
+  induction k with
+  | zero => intro j _; rfl
+  | succ k ih =>
+    intro j hj
+    rw [compactSlots_succ]
+    have hsb : TreePage.slotsBegin (compactSlots base offs k) =
+        TreePage.slotsBegin base := slotsBegin_compactSlots base offs k
+    rw [getElem!_writeSlot_out _ _ _ _ (by
+      rw [hsb]
+      simp only [slotSize_mul]
+      rcases hj with hl | hr
+      · exact Or.inl (by omega)
+      · exact Or.inr (by omega))]
+    apply ih
+    rcases hj with hl | hr
+    · exact Or.inl hl
+    · exact Or.inr (by omega)
+
+theorem slotOffset_compactSlots (base : PageImage) (offs : Array Nat) :
+    ∀ k, (∀ s, s < k → TreePage.slotsBegin base + 2 * s + 2 ≤
+        base.size) →
+      ∀ t, t < k → offs[t]! < 65536 →
+      TreePage.slotOffset (compactSlots base offs k) t = offs[t]! := by
+  intro k
+  induction k with
+  | zero => intro _ t ht; omega
+  | succ k ih =>
+    intro hsz t ht hoff
+    rw [compactSlots_succ]
+    by_cases htk : t = k
+    · have hself := TreePage.slotOffset_writeSlot_self
+        (compactSlots base offs k) k offs[k]! (by
+          rw [slotsBegin_compactSlots, size_compactSlots]
+          exact hsz k (by omega))
+      rw [htk, hself]
+      exact toNat_toUInt16_of_lt (by
+        rw [← htk]
+        exact hoff)
+    · have ht' : t < k := by omega
+      rw [TreePage.slotOffset_writeSlot_ne _ _ _ _ htk]
+      exact ih (fun s hs => hsz s (by omega)) t ht' hoff
+
+-- ------------------------------------------------------------------
+-- The general compact theorem.  Throughout, `W` abbreviates
+-- `pageSize - cellPrefix img (cellCount img)`, the final write
+-- cursor: the packed cells occupy `[W, pageSize)`.
+-- ------------------------------------------------------------------
+
+/-- Master characterization of `compact` for general `cellCount`,
+under `CellInv` plus the fit condition `hfit` (live bytes fit
+alongside header and slots). -/
+theorem compact_master (img : PageImage)
+    (hinv : TreePage.CellInv img)
+    (hfit : TreePage.slotsBegin img + slotSize * TreePage.cellCount img +
+      cellPrefix img (TreePage.cellCount img) ≤ pageSize) :
+    (TreePage.compact img).size = pageSize ∧
+    TreePage.type (TreePage.compact img) = TreePage.type img ∧
+    TreePage.cellCount (TreePage.compact img) =
+      TreePage.cellCount img ∧
+    TreePage.slotsBegin (TreePage.compact img) =
+      TreePage.slotsBegin img ∧
+    TreePage.contentStart (TreePage.compact img) =
+      pageSize - cellPrefix img (TreePage.cellCount img) ∧
+    (∀ t, t < TreePage.cellCount img →
+      TreePage.slotOffset (TreePage.compact img) t =
+        pageSize - cellPrefix img (t + 1)) ∧
+    (∀ t, t < TreePage.cellCount img → ∀ i,
+      i < TreePage.cellSizeAt img (TreePage.slotOffset img t) →
+      (TreePage.compact img)[pageSize - cellPrefix img (t + 1) + i]! =
+        img[TreePage.slotOffset img t + i]!) := by
+  have e6 : offContentStart = 6 := rfl
+  have ep : pageSize = 4096 := rfl
+  have hcle : TreePage.contentStart img ≤ pageSize := hinv.content_le
+  have hPn : cellPrefix img (TreePage.cellCount img) ≤ pageSize := by
+    have h1 : slotSize * (TreePage.cellCount img) = 2 * (TreePage.cellCount img) := slotSize_mul (TreePage.cellCount img)
+    omega
+  have hW : (compactState img (TreePage.cellCount img)).2.2 = (pageSize - cellPrefix img (TreePage.cellCount img)) :=
+    compactState_write img (TreePage.cellCount img) hPn
+  have hWge : TreePage.slotsBegin img + 2 * (TreePage.cellCount img) ≤ (pageSize - cellPrefix img (TreePage.cellCount img)) := by
+    have h1 : slotSize * (TreePage.cellCount img) = 2 * (TreePage.cellCount img) := slotSize_mul (TreePage.cellCount img)
+    omega
+  have hsb64 : 64 ≤ TreePage.slotsBegin img := by
+    have h := TreePage.slotsBegin_ge img
+    have e2 : headerSize = 64 := rfl
+    omega
+  have hsle : TreePage.slotsBegin img + 2 * (TreePage.cellCount img) ≤
+      TreePage.contentStart img := by
+    have h1 := hinv.slots_le
+    simp only [slotSize_mul] at h1
+    omega
+  -- The compacted page, in the unfolded form of `compact_eq`.
+  have hcompact : TreePage.compact img =
+      storeU16 (compactSlots
+          (copyRange (compactState img (TreePage.cellCount img)).2.1 (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img)) (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img))))
+          (compactState img (TreePage.cellCount img)).1 (TreePage.cellCount img))
+        offContentStart (pageSize - cellPrefix img (TreePage.cellCount img)).toUInt16 := by
+    have h := compact_eq img
+    rw [hW] at h
+    exact h
+  -- Facts about the base page `out0` (packed suffix copied back).
+  have hsize0 : (copyRange (compactState img (TreePage.cellCount img)).2.1 (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img))
+      (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img)))).size = pageSize := by
+    rw [size_copyRange]
+    exact hinv.size_eq
+  have hload0 : ∀ o, o + 2 ≤ (pageSize - cellPrefix img (TreePage.cellCount img)) → loadU16 (copyRange
+        (compactState img (TreePage.cellCount img)).2.1 (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img)) (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img)))) o =
+      loadU16 img o := fun o ho =>
+    loadU16_copyRange_ne _ _ _ _ _ _ (Or.inl ho)
+  have hsb0 : TreePage.slotsBegin (copyRange (compactState img (TreePage.cellCount img)).2.1
+        (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img)) (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img)))) = TreePage.slotsBegin img := by
+    unfold TreePage.slotsBegin TreePage.highKeyLength
+    congr 1
+    congr 1
+    exact hload0 offHighKeyLen (by
+      have e : offHighKeyLen = 24 := rfl
+      omega)
+  have hcc0 : TreePage.cellCount (copyRange (compactState img (TreePage.cellCount img)).2.1
+        (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img)) (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img)))) = (TreePage.cellCount img) := by
+    show (loadU16 (copyRange (compactState img (TreePage.cellCount img)).2.1
+        (pageSize - cellPrefix img (TreePage.cellCount img)) img
+        (pageSize - cellPrefix img (TreePage.cellCount img))
+        (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img))))
+        offCellCount).toNat =
+      (loadU16 img offCellCount).toNat
+    congr 1
+    exact hload0 offCellCount (by
+      have e : offCellCount = 4 := rfl
+      omega)
+  have hget0ge : ∀ j, (pageSize - cellPrefix img (TreePage.cellCount img)) ≤ j → j < pageSize →
+      (copyRange (compactState img (TreePage.cellCount img)).2.1 (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img))
+        (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img))))[j]! = (compactState img (TreePage.cellCount img)).2.1[j]! := by
+    intro j hj1 hj2
+    have hji : (pageSize - cellPrefix img (TreePage.cellCount img)) + (j - (pageSize - cellPrefix img (TreePage.cellCount img))) = j := by omega
+    have h := copyRange_getElem!_in (compactState img (TreePage.cellCount img)).2.1 (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img))
+      (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img))) (j - (pageSize - cellPrefix img (TreePage.cellCount img))) (by omega) (by
+        rw [hinv.size_eq]
+        omega)
+    rwa [hji] at h
+  -- Facts about the slot-rewritten page.
+  have hsbF : TreePage.slotsBegin (compactSlots
+        (copyRange (compactState img (TreePage.cellCount img)).2.1 (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img)) (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img))))
+        (compactState img (TreePage.cellCount img)).1 (TreePage.cellCount img)) = TreePage.slotsBegin img := by
+    rw [slotsBegin_compactSlots, hsb0]
+  have hsizeF : (compactSlots
+        (copyRange (compactState img (TreePage.cellCount img)).2.1 (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img)) (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img))))
+        (compactState img (TreePage.cellCount img)).1 (TreePage.cellCount img)).size = pageSize := by
+    rw [size_compactSlots]
+    exact hsize0
+  have hgetF : ∀ j, j < TreePage.slotsBegin img ∨ (pageSize - cellPrefix img (TreePage.cellCount img)) ≤ j →
+      (compactSlots
+        (copyRange (compactState img (TreePage.cellCount img)).2.1 (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img)) (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img))))
+        (compactState img (TreePage.cellCount img)).1 (TreePage.cellCount img))[j]! =
+      (copyRange (compactState img (TreePage.cellCount img)).2.1 (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img))
+        (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img))))[j]! := by
+    intro j hj
+    apply getElem!_compactSlots_out
+    rw [hsb0]
+    rcases hj with hl | hr
+    · exact Or.inl hl
+    · exact Or.inr (by omega)
+  have hloadF : ∀ o, o + 2 ≤ TreePage.slotsBegin img →
+      loadU16 (compactSlots
+          (copyRange (compactState img (TreePage.cellCount img)).2.1 (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img)) (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img))))
+          (compactState img (TreePage.cellCount img)).1 (TreePage.cellCount img)) o = loadU16 img o := by
+    intro o ho
+    apply loadU16_congr
+    intro j hj1 hj2
+    rw [hgetF j (Or.inl (by omega))]
+    exact copyRange_getElem!_out _ _ _ _ _ _ (Or.inl (by omega))
+  have hslotF : ∀ t, t < (TreePage.cellCount img) →
+      TreePage.slotOffset (compactSlots
+          (copyRange (compactState img (TreePage.cellCount img)).2.1 (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img)) (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img))))
+          (compactState img (TreePage.cellCount img)).1 (TreePage.cellCount img)) t =
+        pageSize - cellPrefix img (t + 1) := by
+    intro t ht
+    have h1 := slotOffset_compactSlots
+      (copyRange (compactState img (TreePage.cellCount img)).2.1 (pageSize - cellPrefix img (TreePage.cellCount img)) img (pageSize - cellPrefix img (TreePage.cellCount img)) (pageSize - (pageSize - cellPrefix img (TreePage.cellCount img))))
+      (compactState img (TreePage.cellCount img)).1 (TreePage.cellCount img) (fun s hs => by
+        rw [hsb0, hsize0]
+        omega) t ht (by
+          rw [compactState_offsets_get! img (TreePage.cellCount img) hPn t ht]
+          omega)
+    rw [h1, compactState_offsets_get! img (TreePage.cellCount img) hPn t ht]
+  -- Assemble.
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [hcompact, size_storeU16]
+    exact hsizeF
+  · rw [hcompact, TreePage.type_storeU16_header _ offContentStart _ (by omega)]
+    unfold TreePage.type
+    congr 1
+    rw [hgetF offType (Or.inl (by
+      have e1 : offType = 0 := rfl
+      omega))]
+    exact copyRange_getElem!_out _ _ _ _ _ _ (Or.inl (by
+      have e1 : offType = 0 := rfl
+      omega))
+  · rw [hcompact, TreePage.cellCount_storeU16_cstart,
+      cellCount_compactSlots, hcc0]
+  · rw [hcompact]
+    unfold TreePage.slotsBegin TreePage.highKeyLength
+    congr 1
+    congr 1
+    rw [loadU16_storeU16_ne _ _ _ _ (by
+      have e1 : offHighKeyLen = 24 := rfl
+      omega)]
+    exact hloadF offHighKeyLen (by
+      have e : offHighKeyLen = 24 := rfl
+      omega)
+  · rw [hcompact, TreePage.contentStart_storeU16_self _ _ (by
+      rw [hsizeF]
+      omega)]
+    exact toNat_toUInt16_of_lt (by omega)
+  · intro t ht
+    rw [hcompact, TreePage.slotOffset_storeU16_cstart]
+    exact hslotF t ht
+  · intro t ht i hi
+    obtain ⟨hcs_off, hbound⟩ := hinv.cells_in t ht
+    have hpt : cellPrefix img (t + 1) ≤ cellPrefix img (TreePage.cellCount img) :=
+      cellPrefix_mono img (by omega)
+    have hp : pageSize - cellPrefix img (t + 1) + i < pageSize := by
+      have e := cellPrefix_succ img t
+      omega
+    have hge : (pageSize - cellPrefix img (TreePage.cellCount img)) ≤ pageSize - cellPrefix img (t + 1) + i := by omega
+    rw [hcompact,
+      getElem!_storeU16_ne _ _ _ _ (by omega) (by omega),
+      hgetF _ (Or.inr hge), hget0ge _ hge hp]
+    exact compactState_scratch_get! img (TreePage.cellCount img) hPn t ht i hi
+
+theorem cellSizeAt_compact_gen (img : PageImage)
+    (hinv : TreePage.CellInv img)
+    (hfit : TreePage.slotsBegin img + slotSize * TreePage.cellCount img +
+      cellPrefix img (TreePage.cellCount img) ≤ pageSize)
+    (t : Nat) (ht : t < TreePage.cellCount img) :
+    TreePage.cellSizeAt (TreePage.compact img)
+        (pageSize - cellPrefix img (t + 1)) =
+      TreePage.cellSizeAt img (TreePage.slotOffset img t) := by
+  have hm := compact_master img hinv hfit
+  have hsz4 : 4 ≤ TreePage.cellSizeAt img (TreePage.slotOffset img t) :=
+    TreePage.cellSizeAt_ge img _
+  have hl0 : loadU16 (TreePage.compact img)
+        (pageSize - cellPrefix img (t + 1)) =
+      loadU16 img (TreePage.slotOffset img t) := by
+    unfold loadU16
+    have h0 := hm.2.2.2.2.2.2 t ht 0 (by omega)
+    have h1 := hm.2.2.2.2.2.2 t ht 1 (by omega)
+    rw [show pageSize - cellPrefix img (t + 1) + 0 =
+          pageSize - cellPrefix img (t + 1) from by omega,
+      show TreePage.slotOffset img t + 0 =
+          TreePage.slotOffset img t from by omega] at h0
+    rw [h0, h1]
+  have hl2 : loadU16 (TreePage.compact img)
+        (pageSize - cellPrefix img (t + 1) + 2) =
+      loadU16 img (TreePage.slotOffset img t + 2) := by
+    unfold loadU16
+    rw [show pageSize - cellPrefix img (t + 1) + 2 + 1 =
+          pageSize - cellPrefix img (t + 1) + 3 from by omega,
+      show TreePage.slotOffset img t + 2 + 1 =
+          TreePage.slotOffset img t + 3 from by omega,
+      hm.2.2.2.2.2.2 t ht 2 (by omega),
+      hm.2.2.2.2.2.2 t ht 3 (by omega)]
+  exact TreePage.cellSizeAt_eq_of_bytes2 hm.2.1 hl0 hl2
+
+theorem cellContent_compact_gen (img : PageImage)
+    (hinv : TreePage.CellInv img)
+    (hfit : TreePage.slotsBegin img + slotSize * TreePage.cellCount img +
+      cellPrefix img (TreePage.cellCount img) ≤ pageSize)
+    (t : Nat) (ht : t < TreePage.cellCount img) :
+    TreePage.cellContent (TreePage.compact img) t =
+      TreePage.cellContent img t := by
+  have hm := compact_master img hinv hfit
+  obtain ⟨hcs_off, hbound⟩ := hinv.cells_in t ht
+  have hPn : cellPrefix img (TreePage.cellCount img) ≤ pageSize := by
+    have h1 : slotSize * TreePage.cellCount img =
+        2 * TreePage.cellCount img := slotSize_mul _
+    omega
+  have hpt : cellPrefix img (t + 1) ≤
+      cellPrefix img (TreePage.cellCount img) :=
+    cellPrefix_mono img (by omega)
+  show (TreePage.compact img).extract
+      (TreePage.slotOffset (TreePage.compact img) t)
+      (TreePage.slotOffset (TreePage.compact img) t +
+        TreePage.cellSizeAt (TreePage.compact img)
+          (TreePage.slotOffset (TreePage.compact img) t)) =
+    img.extract (TreePage.slotOffset img t)
+      (TreePage.slotOffset img t +
+        TreePage.cellSizeAt img (TreePage.slotOffset img t))
+  rw [hm.2.2.2.2.2.1 t ht, cellSizeAt_compact_gen img hinv hfit t ht]
+  have hs1 : ((TreePage.compact img).extract
+      (pageSize - cellPrefix img (t + 1))
+      (pageSize - cellPrefix img (t + 1) +
+        TreePage.cellSizeAt img (TreePage.slotOffset img t))).size =
+      TreePage.cellSizeAt img (TreePage.slotOffset img t) := by
+    rw [ByteArray.size_extract, hm.1]
+    have e := cellPrefix_succ img t
+    omega
+  have hs2 : (img.extract (TreePage.slotOffset img t)
+      (TreePage.slotOffset img t +
+        TreePage.cellSizeAt img (TreePage.slotOffset img t))).size =
+      TreePage.cellSizeAt img (TreePage.slotOffset img t) := by
+    rw [ByteArray.size_extract, hinv.size_eq]
+    omega
+  apply byteArray_ext_of_getElem!
+  · rw [hs1, hs2]
+  · intro i hi
+    have hi2 : i < (img.extract (TreePage.slotOffset img t)
+        (TreePage.slotOffset img t +
+          TreePage.cellSizeAt img (TreePage.slotOffset img t))).size := by
+      omega
+    rw [extract_getElem! hi, extract_getElem! hi2]
+    exact hm.2.2.2.2.2.2 t ht i (by omega)
+
+/-- (a) General compact round trip: for a page satisfying
+`CellInv` whose live bytes fit alongside header and slots,
+`compact` preserves the cell count and every observable cell,
+and the result again satisfies `CellInv`.  This generalizes
+`compact_roundtrip_le_one` (which needed no fit condition
+because with at most one cell it follows from `CellInv`). -/
+theorem compact_roundtrip (img : PageImage)
+    (hinv : TreePage.CellInv img)
+    (hfit : TreePage.slotsBegin img + slotSize * TreePage.cellCount img +
+      cellPrefix img (TreePage.cellCount img) ≤ pageSize) :
+    TreePage.cellCount (TreePage.compact img) =
+      TreePage.cellCount img ∧
+    (∀ t, t < TreePage.cellCount img →
+      TreePage.leafCell (TreePage.compact img) t =
+        TreePage.leafCell img t) ∧
+    (∀ t, t < TreePage.cellCount img →
+      TreePage.internalCell (TreePage.compact img) t =
+        TreePage.internalCell img t) ∧
+    TreePage.CellInv (TreePage.compact img) ∧
+    TreePage.contentStart (TreePage.compact img) =
+      pageSize - cellPrefix img (TreePage.cellCount img) := by
+  have hm := compact_master img hinv hfit
+  have hPn : cellPrefix img (TreePage.cellCount img) ≤ pageSize := by
+    have h1 : slotSize * TreePage.cellCount img =
+        2 * TreePage.cellCount img := slotSize_mul _
+    omega
+  refine ⟨hm.2.2.1, ?_, ?_, ?_, hm.2.2.2.2.1⟩
+  · intro t ht
+    apply TreePage.leafCell_eq_of_cellContent_eq
+    exact cellContent_compact_gen img hinv hfit t ht
+  · intro t ht
+    apply TreePage.internalCell_eq_of_cellContent_eq
+    exact cellContent_compact_gen img hinv hfit t ht
+  · refine ⟨hm.1, ?_, by omega, ?_⟩
+    · rw [hm.2.2.2.1, hm.2.2.1, hm.2.2.2.2.1]
+      omega
+    · intro t ht
+      have ht' : t < TreePage.cellCount img := hm.2.2.1 ▸ ht
+      have hpt : cellPrefix img (t + 1) ≤
+          cellPrefix img (TreePage.cellCount img) :=
+        cellPrefix_mono img (by omega)
+      have hpt0 : cellPrefix img t ≤
+          cellPrefix img (TreePage.cellCount img) :=
+        cellPrefix_mono img (by omega)
+      have e := cellPrefix_succ img t
+      refine ⟨?_, ?_⟩
+      · rw [hm.2.2.2.2.1, hm.2.2.2.2.2.1 t ht']
+        omega
+      · rw [hm.2.2.2.2.2.1 t ht',
+          cellSizeAt_compact_gen img hinv hfit t ht']
+        omega
+
+-- ------------------------------------------------------------------
+-- (b): the compact-first branch of `insertCell`.
+-- ------------------------------------------------------------------
+
+theorem foldl_add_range (f : Nat → Nat) : ∀ k,
+    List.foldl (fun acc i => acc + f i) 0 (List.range k) =
+      ((List.range k).map f).sum := by
+  intro k
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    rw [List.range_succ, List.foldl_append, ih, List.map_append,
+      List.sum_append]
+    simp
+
+/-- `liveContentBytes` is exactly the prefix sum over all cells:
+the total the compact loop packs. -/
+theorem liveContentBytes_eq_cellPrefix (img : PageImage) :
+    TreePage.liveContentBytes img =
+      cellPrefix img (TreePage.cellCount img) := by
+  unfold TreePage.liveContentBytes
+  simp only [Std.Legacy.Range.forIn_eq_forIn_range',
+    List.forIn_pure_yield_eq_foldl]
+  have hr : ∀ n : Nat, List.range' 0 [:n].size = List.range n := by
+    intro n
+    rw [List.range'_eq_map_range]
+    simp
+  rw [hr]
+  show List.foldl
+      (fun b a => b + TreePage.cellSizeAt img
+        (TreePage.slotOffset img a)) 0
+      (List.range (TreePage.cellCount img)) =
+    ((List.range (TreePage.cellCount img)).map
+      (fun i => TreePage.cellSizeAt img
+        (TreePage.slotOffset img i))).sum
+  exact foldl_add_range _ (TreePage.cellCount img)
+
+/-- From `fits img content.size = true`: the compacted page
+satisfies the fit condition of the general compact theorem, and
+the content fits the compacted page's free gap. -/
+theorem fits_compact_facts (img : PageImage) (content : ByteArray)
+    (hinv : TreePage.CellInv img)
+    (hfits : TreePage.fits img content.size = true) :
+    (TreePage.slotsBegin img + slotSize * TreePage.cellCount img +
+      cellPrefix img (TreePage.cellCount img) ≤ pageSize) ∧
+    content.size + slotSize ≤
+      TreePage.freeSpace (TreePage.compact img) := by
+  have hused : headerSize + TreePage.highKeyLength img +
+      slotSize * (TreePage.cellCount img + 1) +
+      TreePage.liveContentBytes img + content.size ≤ pageSize := by
+    have h := hfits
+    unfold TreePage.fits at h
+    dsimp only at h
+    exact of_decide_eq_true h
+  rw [liveContentBytes_eq_cellPrefix] at hused
+  have hsb : TreePage.slotsBegin img =
+      headerSize + TreePage.highKeyLength img := rfl
+  have hmul : slotSize * (TreePage.cellCount img + 1) =
+      slotSize * TreePage.cellCount img + slotSize := by
+    have a := slotSize_mul (TreePage.cellCount img + 1)
+    have b := slotSize_mul (TreePage.cellCount img)
+    have c : slotSize = 2 := rfl
+    omega
+  have hfit : TreePage.slotsBegin img +
+      slotSize * TreePage.cellCount img +
+      cellPrefix img (TreePage.cellCount img) ≤ pageSize := by omega
+  refine ⟨hfit, ?_⟩
+  have hm := compact_master img hinv hfit
+  unfold TreePage.freeSpace
+  rw [hm.2.2.2.2.1, hm.2.2.2.1, hm.2.2.1]
+  omega
+
+/-- On the compact-first branch (free gap too small, but `fits`
+holds), `insertCell` on `img` is `insertCell` on the compacted
+page. -/
+theorem insertCell_eq_insertCell_compact (img : PageImage) (pos : Nat)
+    (content : ByteArray)
+    (hgap : content.size + slotSize > TreePage.freeSpace img)
+    (hfits : TreePage.fits img content.size = true)
+    (hfreeC : ¬ (content.size + slotSize >
+      TreePage.freeSpace (TreePage.compact img))) :
+    TreePage.insertCell img pos content =
+      TreePage.insertCell (TreePage.compact img) pos content := by
+  unfold TreePage.insertCell
+  rw [if_pos hgap,
+    if_neg (show ¬ (!TreePage.fits img content.size) = true by
+      simp [hfits]),
+    if_neg hfreeC]
+
+/-- The compact-first branch of `insertCell`, in the same
+explicit form as the no-compaction branch (`insertCell_eq_of_free`):
+the result is `insertFinal` applied to the compacted page. -/
+theorem insertCell_compact_first_eq (img : PageImage) (pos : Nat)
+    (content : ByteArray)
+    (hinv : TreePage.CellInv img)
+    (hgap : content.size + slotSize > TreePage.freeSpace img)
+    (hfits : TreePage.fits img content.size = true) :
+    TreePage.insertCell img pos content =
+      some (insertFinal (TreePage.compact img) pos content) := by
+  obtain ⟨hfit, hfree⟩ := fits_compact_facts img content hinv hfits
+  have hfreeC : ¬ (content.size + slotSize >
+      TreePage.freeSpace (TreePage.compact img)) := by omega
+  rw [insertCell_eq_insertCell_compact img pos content hgap hfits hfreeC]
+  exact insertCell_eq_of_free (TreePage.compact img) pos content hfreeC
+
+/-- (b) Compact-first `insertLeafCell` round trip: same shape as
+`insertLeafCell_roundtrip`, but on the branch where the free gap
+is too small and `insertCell` compacts first.  The preservation
+clauses are stated against the original page (via
+`compact_roundtrip`). -/
+theorem insertLeafCell_roundtrip_compact (img : PageImage) (pos : Nat)
+    (key value : ByteArray)
+    (hinv : TreePage.CellInv img)
+    (htype : TreePage.type img = PageType.leaf)
+    (hpos : pos ≤ TreePage.cellCount img)
+    (hcount : TreePage.cellCount img + 1 < 65536)
+    (hk : key.size < 65536) (hv : value.size < 65536)
+    (hgap : (leafContent key value).size + slotSize >
+      TreePage.freeSpace img)
+    (hfits : TreePage.fits img (leafContent key value).size = true) :
+    TreePage.insertLeafCell img pos key value =
+        some (insertFinal (TreePage.compact img) pos
+          (leafContent key value)) ∧
+    TreePage.cellCount (insertFinal (TreePage.compact img) pos
+        (leafContent key value)) =
+        TreePage.cellCount img + 1 ∧
+    (TreePage.leafCell (insertFinal (TreePage.compact img) pos
+      (leafContent key value)) pos).key = key ∧
+    (TreePage.leafCell (insertFinal (TreePage.compact img) pos
+      (leafContent key value)) pos).value = value ∧
+    (∀ t, t < pos → TreePage.leafCell
+        (insertFinal (TreePage.compact img) pos
+          (leafContent key value)) t =
+      TreePage.leafCell img t) ∧
+    (∀ t, pos < t → t ≤ TreePage.cellCount img → TreePage.leafCell
+        (insertFinal (TreePage.compact img) pos
+          (leafContent key value)) t =
+      TreePage.leafCell img (t - 1)) := by
+  obtain ⟨hfit, hfree⟩ := fits_compact_facts img
+    (leafContent key value) hinv hfits
+  have hrt := compact_roundtrip img hinv hfit
+  have hm := compact_master img hinv hfit
+  have hfreeC : ¬ ((leafContent key value).size + slotSize >
+      TreePage.freeSpace (TreePage.compact img)) := by omega
+  have hR := insertLeafCell_roundtrip (TreePage.compact img) pos
+    key value hrt.2.2.2.1 (by rw [hm.2.1]; exact htype)
+    (by rw [hm.2.2.1]; exact hpos)
+    (by rw [hm.2.2.1]; exact hcount) hk hv hfree
+  refine ⟨?_, ?_, hR.2.2.1, hR.2.2.2.1, ?_, ?_⟩
+  · rw [insertLeafCell_eq_insertCell,
+      insertCell_eq_insertCell_compact img pos _ hgap hfits hfreeC,
+      ← insertLeafCell_eq_insertCell]
+    exact hR.1
+  · rw [hR.2.1, hm.2.2.1]
+  · intro t ht
+    exact (hR.2.2.2.2.1 t ht).trans (hrt.2.1 t (by omega))
+  · intro t ht1 ht2
+    exact (hR.2.2.2.2.2 t ht1 (by rw [hm.2.2.1]; exact ht2)).trans
+      (hrt.2.1 (t - 1) (by omega))
+
+/-- (b) Compact-first `insertInternalCell` round trip: the
+internal analogue of `insertLeafCell_roundtrip_compact`. -/
+theorem insertInternalCell_roundtrip_compact (img : PageImage)
+    (pos : Nat) (key : ByteArray) (child : PageId)
+    (hinv : TreePage.CellInv img)
+    (htype : TreePage.type img = PageType.internal)
+    (hpos : pos ≤ TreePage.cellCount img)
+    (hcount : TreePage.cellCount img + 1 < 65536)
+    (hk : key.size < 65536)
+    (hgap : (internalContent key child).size + slotSize >
+      TreePage.freeSpace img)
+    (hfits : TreePage.fits img (internalContent key child).size =
+      true) :
+    TreePage.insertInternalCell img pos key child =
+        some (insertFinal (TreePage.compact img) pos
+          (internalContent key child)) ∧
+    TreePage.cellCount (insertFinal (TreePage.compact img) pos
+        (internalContent key child)) =
+        TreePage.cellCount img + 1 ∧
+    (TreePage.internalCell (insertFinal (TreePage.compact img) pos
+      (internalContent key child)) pos).key = key ∧
+    (TreePage.internalCell (insertFinal (TreePage.compact img) pos
+      (internalContent key child)) pos).child = child ∧
+    (∀ t, t < pos → TreePage.internalCell
+        (insertFinal (TreePage.compact img) pos
+          (internalContent key child)) t =
+      TreePage.internalCell img t) ∧
+    (∀ t, pos < t → t ≤ TreePage.cellCount img →
+      TreePage.internalCell
+        (insertFinal (TreePage.compact img) pos
+          (internalContent key child)) t =
+      TreePage.internalCell img (t - 1)) := by
+  obtain ⟨hfit, hfree⟩ := fits_compact_facts img
+    (internalContent key child) hinv hfits
+  have hrt := compact_roundtrip img hinv hfit
+  have hm := compact_master img hinv hfit
+  have hfreeC : ¬ ((internalContent key child).size + slotSize >
+      TreePage.freeSpace (TreePage.compact img)) := by omega
+  have hR := insertInternalCell_roundtrip (TreePage.compact img) pos
+    key child hrt.2.2.2.1 (by rw [hm.2.1]; exact htype)
+    (by rw [hm.2.2.1]; exact hpos)
+    (by rw [hm.2.2.1]; exact hcount) hk hfree
+  refine ⟨?_, ?_, hR.2.2.1, hR.2.2.2.1, ?_, ?_⟩
+  · rw [insertInternalCell_eq_insertCell,
+      insertCell_eq_insertCell_compact img pos _ hgap hfits hfreeC,
+      ← insertInternalCell_eq_insertCell]
+    exact hR.1
+  · rw [hR.2.1, hm.2.2.1]
+  · intro t ht
+    exact (hR.2.2.2.2.1 t ht).trans (hrt.2.2.1 t (by omega))
+  · intro t ht1 ht2
+    exact (hR.2.2.2.2.2 t ht1 (by rw [hm.2.2.1]; exact ht2)).trans
+      (hrt.2.2.1 (t - 1) (by omega))
 
 -- ------------------------------------------------------------------
 -- Falsification: the unrestricted insert round trip is false —

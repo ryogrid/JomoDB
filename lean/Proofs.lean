@@ -17,4 +17,10 @@ import Proofs.CrcVector
 import Proofs.PageCodec
 import Proofs.LogRecordCodec
 import Proofs.Model
+import Proofs.TreeInv
+import Proofs.TreeCorrect
+import Proofs.TreeCorrectSplit
+import Proofs.TreeCorrectScan
+import Proofs.LsnWal
+import Proofs.RecoveryFacts
 import Proofs.AxiomAudit
