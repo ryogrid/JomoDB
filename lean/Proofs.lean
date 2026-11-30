@@ -33,6 +33,9 @@ import Proofs.TxReadWrite
 import Proofs.TxScan
 import Proofs.TxCommit
 import Proofs.TxCoverage
+import Proofs.IsolationContent
+import Proofs.IsolationReads
+import Proofs.ScanOrdering
 import Proofs.DecodePrefix
 import Proofs.WalEvolution
 import Proofs.SegmentFacts
@@ -41,4 +44,10 @@ import Proofs.WalInvariants
 import Proofs.TheoremBCounterexamples
 import Proofs.TheoremBCounterexamplesPure
 import Proofs.RecoveryTheorem
+import Proofs.AnalysisTie
+import Proofs.TreeIdem
+import Proofs.WellFormedDerivation
+import Proofs.TreeRefine
+import Proofs.DurableStateOkDerivation
+import Proofs.IsolationTheorem
 import Proofs.AxiomAudit

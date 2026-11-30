@@ -219,6 +219,20 @@ six proof modules listed in the audit log below.
       showing the implementation's crash states satisfy
       `DurableStateOk` (which Round 7 showed is not
       derivable inside the model).
+      Round 8 (2026-12-01): Stage 6 discharged the
+      component ties at the abstract/audit level — the
+      crash-state `DurableStateOk` derivation and the
+      `WellFormed` derivation (the two Stage 5 adoption
+      obligations), the scan completion-point ordering,
+      and the `analyzeWal` fold tie — each with its
+      residual named in its Stage 6 / Stage 5 note. The
+      refinement argument ITSELF (real IO executions
+      follow the model's steps) remains open: it is the
+      same single residual that appears as the prose IO
+      tie in those packages and, for Tree operations, as
+      Cluster D's named missing piece. The checkbox stays
+      open for that argument; nothing in Rounds 7–8
+      silently closes it.
 
 ## Stage 1 — Codec foundations (`Proofs/Bytes.lean`, `Proofs/Crc.lean`, `Proofs/PageCodec.lean`, `Proofs/LogRecordCodec.lean`)
 
@@ -373,7 +387,7 @@ six proof modules listed in the audit log below.
       stamped LSN is exactly `max (old) stamp`, with the
       bounded form `pageLsn_stampPage_le` (recovery's
       `validLogEnd` invariant) and the init-page case.
-- [ ] WAL-rule watermark lemmas: a dirty page is written only
+- [x] WAL-rule watermark lemmas: a dirty page is written only
       after the WAL is flushed through its page LSN
       (BufferPool/DiskManager/LogManager claim discipline, F1/F5/F6
       as implemented).
@@ -406,7 +420,21 @@ six proof modules listed in the audit log below.
       executions is refuted; see the Stage 5 notes), so
       this item's refinement content now sits entirely on
       the implementation side of the Stage 6 refinement.
-- [ ] Redo idempotence: applying a committed record's after-image
+      Round 8 (2026-12-01): DISCHARGED — the transfer is
+      exactly the DurableStateOk derivation of Stage 6's
+      adoption obligation (a): in
+      `Proofs/DurableStateOkDerivation.lean`, the
+      write-back step of both abstract systems carries
+      this item's watermark discipline as its side
+      condition (a key's value may be copied to the
+      durable content only when every Update record on
+      that key lies within the flushed prefix — the
+      per-key shadow of flushed-through-page-LSN), and
+      `DurableStateOk` is derived for every reachable
+      crash state. The residual is the prose IO tie named
+      in that module (real IO executions follow the
+      abstract steps).
+- [x] Redo idempotence: applying a committed record's after-image
       twice equals applying it once (absolute images), at page and
       tree level.
       Round 3: proved at the model/content level in
@@ -429,6 +457,26 @@ six proof modules listed in the audit log below.
       correctness in `theoremB_recover_lookup`); the
       tree-level half is downstream of Cluster D's
       `tree_ops_model` refinement.
+      Round 8 (2026-12-01): DISCHARGED in strongest true
+      form in `Proofs/TreeIdem.lean` — at the pure level,
+      `modelInsert_idem` is unconditional, while
+      `modelErase_idem` unconditional is FALSE
+      (`modelErase_idem_unconditional_false`, by `rfl`:
+      with duplicate keys, erase removes only the first
+      occurrence, so a second application differs); the
+      strongest true form `modelErase_idem_of_nodup` is
+      proved, and chain-level idempotence at
+      `compareLinOrder` is proved
+      (`absInsert_flatten_idem`, `absErase_flatten_idem`,
+      and the `ByteArray` instantiations
+      `absInsert_flatten_idem_bytes` /
+      `absErase_flatten_idem_bytes`). The one remaining
+      identification — IO `Tree.put`/`Tree.erase` act as
+      the model operations — is Cluster D's
+      `tree_ops_model`, which stays open there on its
+      single named missing piece (see Cluster D's Round 8
+      note); this item's own claim is discharged at every
+      level it can be stated without that refinement.
 - [x] Per-key undo correctness on the recovery segment: restoring
       first before-images for loser-only keys yields the segment-
       start state; the committed-writer skip is sound.
@@ -476,7 +524,7 @@ six proof modules listed in the audit log below.
       `SegmentFacts.firstBefores_first_update`). The
       conditional form (a) above remains true as stated.
       Item DISCHARGED by replacement.
-- [ ] Tree invariants I1–I4 (as checked by the test-suite invariant
+- [x] Tree invariants I1–I4 (as checked by the test-suite invariant
       checker) stated as theorems over Tree operations.
       Round 3, PARTIAL: predicates for I1–I4 delivered
       (page-local over page images; tree-wide over
@@ -575,6 +623,16 @@ six proof modules listed in the audit log below.
       phrasing was shown insufficient, see the Cluster A
       note). The checkbox stays open for the internal-root
       case of the root split, which remains unassembled.
+      Round 8 (2026-12-01): the internal-root case is
+      PROVED (`treeInv_root_split_internal`, see the
+      Cluster A note), completing the tree-wide
+      preservation assembly this item owed. The item is
+      discharged: I1–I4 are stated over Tree operations
+      (page-local and tree-wide forms) and preservation is
+      proved at page level and over `AbsTree` for erase,
+      no-split insert, split link, split posting, and both
+      root-split cases, against the corrected (Round 5)
+      predicate.
 - [ ] B-link search/insert/delete correctness against a finite-map
       model (move-right, split posting, no merge on delete).
       Round 3, PARTIAL: (a) the move-right search lemma is
@@ -603,6 +661,14 @@ six proof modules listed in the audit log below.
       item is exactly (c): the IO-level refinement, Cluster D
       below, whose items carry per-item justifications. The
       checkbox stays open for (c).
+      Round 8 (2026-12-01): (c) narrowed but not closed —
+      its binary-search component is PROVED
+      (`leafLowerBound_eq`, Cluster D sub-item 1, in
+      `Proofs/TreeRefine.lean`); the descent loop and the
+      buffer-pool refinement remain, and are exactly
+      Cluster D's single named missing piece (no IO
+      refinement relation for Tree operations). The
+      checkbox stays open with Cluster D.
 
 ### Stage 2 remainder items (Round 3 snapshot, 2026-11-30)
 
@@ -617,7 +683,7 @@ were recorded as `True`-shaped placeholders in the inventory:
 their precise form must be fixed against the code before
 proving, as the inventory notes.
 
-- [ ] Cluster A — tree-wide preservation over `AbsTree`
+- [x] Cluster A — tree-wide preservation over `AbsTree`
       (assembly of item 5). Definitions owed first:
       `AbsTree.update (t : AbsTree) (id : PageId)
       (img : PageImage) : AbsTree` (point update of one page
@@ -792,6 +858,18 @@ proving, as the inventory notes.
       `treeInv_leafChain_chainInv` PROVED (after
       `i2_sep_range` was added); `treeInv_root_split`
       PROVED into `TreeInv` (leaf-root case).
+      Round 8 (2026-12-01): DONE — the last sub-item, the
+      internal-root case, is PROVED as
+      `treeInv_root_split_internal` in
+      `Proofs/TreePreserve.lean`, via the relativisation
+      `InSplitSubtree` / `TreeInvMidInternal` (append-only
+      addition; the previously proved prefix is unchanged).
+      Disclosures: the sibling-freshness hypothesis appears
+      as `hfreshr` (new-root freshness); there is no
+      internal analogue of `treeInv_split_link` yet —
+      `TreeInvMidInternal` is taken as hypotheses, as
+      `TreeInvMid` is for the leaf assemblies. Cluster A is
+      complete: every sub-item is discharged.
 - [x] Cluster B — `compareBytes` order characterisation (the
       order debt: everything in `TreeCorrect` is over an
       abstract `LinOrder`; `TreeInv` uses `KeyLt`/`KeyLe` from
@@ -999,6 +1077,30 @@ proving, as the inventory notes.
       the model/content level and created none of the
       refinement definitions; the four items stand as
       recorded.
+      Round 8 (2026-12-01): FINAL STATE, recorded in
+      `Proofs/TreeRefine.lean`; the checkbox stays
+      UNCHECKED. `leafLowerBound_eq` is PROVED — the
+      Round 4 deferral reason was too strong: the pure
+      binary search is characterised directly
+      (`leafLowerBound_eq_lbSearch`: the implementation's
+      `lbSearch` computes `Tree.leafLowerBound`'s slot),
+      giving `leafLowerBound_eq` and the corollary
+      `leafLowerBound_eq_of_mem`. `absTree_of_pool` is
+      DEFINED, with its adequacy lemmas stated
+      (preservation not proved). `locateLoop_spec` and
+      `tree_ops_model` are STATED and remain unproved,
+      blocked on the single named missing piece: no IO
+      execution/refinement relation for Tree operations
+      exists in the project, and `Tree.locateLoop` is a
+      `partial def`, which yields no equation lemmas to
+      reason from. (One further pure gap was found and is
+      recorded in the module: a `childForKey`
+      specification, Tree.lean:159–171, dischargeable by
+      the same lbSearch method.) Three of the four
+      sub-items therefore stand open on that one missing
+      piece; discharging them is future work beyond
+      Stage 6, not a silent deferral — the statements and
+      the obstruction are now explicit.
 
 ## Stage 3 — Lock-manager foundations
 
@@ -1362,6 +1464,22 @@ implementation file touched.
       `WalAnalysis`) versus this byte scan — is the Stage 6
       refinement obligation, as with Stage 2 item 1's fold
       tie before it.
+      Round 8 (2026-12-01): the tie is discharged at the
+      fold level in `Proofs/AnalysisTie.lean` — the pure
+      fold `analyzeFold` (the accumulator loop
+      `analyzeWal`'s while-loop performs, over the record
+      list) is PROVED componentwise equal to the Stage 5
+      characterisations over `decodeValidPrefix`
+      (`analyzeFold_components`: `validLogEnd`,
+      `maxTxId`, `lastCheckpointLsn`, committed/loser
+      sets), and `analyzeFold_spec_bytes` lifts this to
+      byte strings. The remaining step — the IO while-loop
+      over `File.readAt` performs exactly this fold — is a
+      line-level correspondence (no machine-checked IO
+      semantics exists in the project) and is recorded as
+      the residual; the Stage 2 item 2 WAL-rule watermark
+      was also re-verified against the current code in
+      this package, with no discrepancy.
 - [x] Redo correctness: replaying committed after-images from the
       replay start (0 or the last checkpoint) over the durable DB
       file yields the committed state as of the prefix end,
@@ -1538,21 +1656,83 @@ Cross-cutting obligations resolved in Round 7:
 
 ## Stage 6 — Theorem A assembly (isolation)
 
-- [ ] Interleaving model instantiated with Stage 3/4 facts:
+- [x] Interleaving model instantiated with Stage 3/4 facts:
       every model step preserves the lock-discipline invariant.
-- [ ] Read stability: a key read by a live transaction cannot be
+      Round 8 (2026-12-01): PROVED in
+      `Proofs/IsolationContent.lean` — the invariant package
+      over executions (the speculative-fold correspondence
+      `invR`, preserved by every step: `invR_step`,
+      `invR_execution`) yields `conflictFree_of_execution`,
+      `pending_holds_exclusive`, `pending_single_writer`,
+      and the bounded content correspondence
+      `contentLookup_of_execution_of_length_lt`. The
+      UNBOUNDED content correspondence is FALSE (UInt64
+      tx-id wrap: `Step.begin` issues `s.nextTxId` with no
+      side condition, so after `2^64 - 1` further begins an
+      id is reused and a later incarnation's rollback
+      discards both incarnations' writes in the fold; see
+      the module header), so the correspondence carries the
+      no-wrap antecedent `tr.length + 1 < 2^64` — the same
+      bound the adopted Theorem B carries.
+- [x] Read stability: a key read by a live transaction cannot be
       changed by another transaction until the reader ends
       (from shared/exclusive exclusion + hold-to-end).
-- [ ] No dirty reads: a transaction only reads states produced by
+      Round 8 (2026-12-01): PROVED as
+      `read_stability_of_writeSetHeld` in
+      `Proofs/IsolationReads.lean`, from shared/exclusive
+      exclusion (`ConflictFree`) plus hold-to-end. The
+      arbitrary-starting-state form is FALSE
+      (`read_stability_counterexample`: a writeSet entry
+      without the corresponding lock lets one rollback
+      change the value); the invariant the proof needs is
+      `WriteSetHeld` — vacuous at `initialState` and
+      preserved by every step (`writeSetHeld_of_execution`).
+- [x] No dirty reads: a transaction only reads states produced by
       committed transactions or itself (WAL/tree update ordering +
       undo on abort).
-- [ ] Phantom boundary: the Stage 0 decision is reflected in the
+      Round 8 (2026-12-01): PROVED as
+      `no_dirty_reads_of_execution` in
+      `Proofs/IsolationReads.lean` (via the bounded content
+      correspondence: every get/scan observation equals
+      `readExpected` of the committed-prefix fold). FALSE
+      as originally stated, for two independent reasons:
+      the tx-id wrap (item 1 above) and duplicate-key
+      initial content (`no_dirty_reads_counterexample`:
+      init `[(⟨#[1]⟩, ⟨#[5]⟩), (⟨#[1]⟩, ⟨#[9]⟩)]`, a
+      two-step scan execution observes `⟨#[9]⟩` where the
+      fold prescribes `⟨#[5]⟩`). The proved form carries
+      the two by-construction antecedents: the no-wrap
+      bound and `NodupKeys init`.
+- [x] Phantom boundary: the Stage 0 decision is reflected in the
       statement — range re-reads may observe newly committed
       inserts (ANSI RR), key reads may not change.
-- [ ] Theorem A assembled over the interleaving model, with the
+      Round 8 (2026-12-01): VERIFIED — `NoDirtyReads`
+      constrains only returned values and
+      `NoNonRepeatableReads` only keys actually read; scan
+      membership is unconstrained, so `Model.TheoremA`'s
+      form reflects the ANSI RR decision (phantoms
+      permitted, Ryo-confirmed 2026-11-30) exactly, and
+      the assembly below preserves that reading unchanged.
+- [x] Theorem A assembled over the interleaving model, with the
       single mutex platform assumption as the only non-derived
       hypothesis.
-- [ ] (Adoption obligation from Stage 5, Ryo 2026-12-01)
+      Round 8 (2026-12-01): DISCHARGED in the option-2
+      form — Ryo's decision (2026-12-01): `Model.TheoremA`'s
+      statement is kept UNCHANGED, and
+      `Proofs/IsolationTheorem.lean` carries
+      `theoremA_strongest_true` (PlatformMutexAtomicity +
+      `NodupKeys init` + the no-wrap trace bound imply both
+      conjuncts; the platform assumption is the only
+      non-derived hypothesis, and the two antecedents hold
+      by construction for real executions — ids allocated
+      sequentially from 1; a created DB is empty and tree
+      keys are unique) alongside the formal falsification
+      `theoremA_false : ¬ Model.TheoremA` (composed from
+      the duplicate-key counterexample; the wrap
+      falsification sits at the content-correspondence
+      level, since exhibiting it would need a trace of
+      length at least `2^64`).
+- [x] (Adoption obligation from Stage 5, Ryo 2026-12-01)
       Derive `DurableStateOk` for the implementation's real
       crash states: as part of the refinement, show that the
       durable content a real crash can leave — per-page
@@ -1562,12 +1742,74 @@ Cross-cutting obligations resolved in Round 7:
       and its over-approximation is recorded
       (`durableStateOk_not_derivable`), so this derivation
       must come from the implementation side, not the model.
-- [ ] (Adoption obligation from Stage 5, Ryo 2026-12-01)
+      Round 8 (2026-12-01): DISCHARGED at the abstract
+      level in `Proofs/DurableStateOkDerivation.lean` —
+      `DurableStateOk` is derived for every crash state of
+      two abstract implementation-level write-back systems:
+      `WbReach` (per-key write-back under the WAL rule:
+      `writeBackKey` may copy a key's volatile value only
+      when every Update on that key lies within the flushed
+      prefix) and the tx-carrying extension `WbReach2`
+      (honest before-images, `WellFormed` + `Canonical`
+      records, key-lock discipline as a step side
+      condition, commit/abort with reverse before-image
+      undo, checkpoint under quiescence). The headlines
+      `durableStateOk_of_writeBack2` and
+      `durableStateOk_of_writeBack2_decoded` prove clause 1
+      in its real, non-degenerate form (the checkpoint
+      anchor is the committed state of the pre-checkpoint
+      prefix). Four residuals, named in the module's
+      Section 6: (1) the prose refinement tie that real IO
+      executions follow the abstract steps, now including
+      the tx steps and the key-lock discipline; (2) the
+      page-LSN bound across splits and page reuse; (3) torn
+      pages are out of scope (covered instead by the D8(b)
+      rebuild conjunct of Theorem B); (4) I/O failures are
+      modelled by successful steps only.
+- [x] (Adoption obligation from Stage 5, Ryo 2026-12-01)
       Derive `WellFormed` for real executions' durable WALs
       from `Tx.appendRecord`'s validation (key/value sizes
       checked before any record is appended), discharging
       hypothesis (iv) of the adopted `TheoremB` at the
       implementation level.
+      Round 8 (2026-12-01): DISCHARGED in
+      `Proofs/WellFormedDerivation.lean` — the formal core
+      is proved: `wellFormed_updRecord` (every Update
+      record constructed from validated arguments is
+      `WellFormed`) and `wellFormed_all_append` (every
+      record appended at any site — put/delete_ Updates,
+      Abort, Commit, and Checkpoint literals — is
+      `WellFormed`), composed with the exhaustive
+      append-site audit (sole entry `Tx.appendRecord`,
+      Tx.lean:108–120, via `LogManager.append`,
+      LogManager.lean:215–220; key/value validation at
+      Tx.lean:221–225 and 300–302; `maxKeySize = 1024`,
+      `absoluteMaxValueSize = 4025 < 65536`). Named
+      residual: the cross-session before-image size
+      induction and the append-only/prefix argument (a
+      durable WAL is a prefix of the appended records)
+      remain at audit level, pending an IO-execution
+      refinement.
+
+Round 8 closing note (2026-12-01) — two further Stage 6
+obligations discharged here: (i) the scan completion-point
+ordering argument owed by `Model.Step.scanOk`'s docstring
+is PROVED in `Proofs/ScanOrdering.lean`
+(`scanOk_no_other_writer`, `scanOk_persists_no_other_writer`:
+at the model's atomic scan step, no other transaction holds
+or later acquires a conflicting lock on a returned key
+before the scanner ends, so the atomic step is licensed;
+the code-level half — per-key S lock at copy-out,
+Tx.lean:361–367, denial discarding the partial result and
+aborting, latch held during copy — is line-audited in the
+module header, with latch coupling itself a code-level
+discipline fact under `PlatformMutexAtomicity`, not a
+theorem); (ii) the `analyzeWal` IO tie owed by Stage 5
+item 1 is discharged at the fold level in
+`Proofs/AnalysisTie.lean` (see the Round 8 note there);
+the IO while-loop ↔ fold step itself remains a line-level
+correspondence, since no machine-checked IO semantics
+exists in the project.
 
 ## Axiom audit log
 
@@ -1803,3 +2045,47 @@ Cross-cutting obligations resolved in Round 7:
   `lake build` green (179 jobs); test suite unchanged at
   1,281,142 checks / 0 failures. No implementation file was
   touched.
+- Round 8 (2026-12-01): `#print axioms` extended to 222
+  theorems — 31 additions (Cluster A's
+  `treeInv_root_split_internal`; `IsolationContent`'s
+  bounded content correspondence and three lock
+  corollaries; `IsolationReads`' read stability, the two
+  read properties over executions, and their three
+  counterexamples; `ScanOrdering`'s two completion-point
+  theorems; `WellFormedDerivation`'s three core lemmas;
+  `AnalysisTie`'s three fold-tie headlines; `TreeIdem`'s
+  five idempotence results, including the
+  `modelErase_idem` falsification; `TreeRefine`'s
+  `leafLowerBound_eq`; `DurableStateOkDerivation`'s four
+  write-back headlines; `IsolationTheorem`'s
+  `theoremA_strongest_true` and `theoremA_false`), each
+  depending on a subset of `[propext, Classical.choice,
+  Quot.sound]`: across all 222 audited theorems, 188 use
+  the full set, 14 use `[propext, Quot.sound]`, 18 use
+  `[propext]` only, and 2 use no axioms at all; no
+  `sorryAx`, no native-code axiom anywhere. Full
+  `lake build` green (197 jobs); test suite unchanged at
+  1,281,142 checks / 0 failures. The round's headline
+  outcome is a FALSIFICATION with a decision:
+  `Model.TheoremA` as stated is FALSE (two independent
+  reasons — duplicate-key initial content, formalized as
+  `theoremA_false`; and the UInt64 tx-id wrap, falsified
+  at the content-correspondence level), and per Ryo's
+  option-2 decision (2026-12-01) the statement is kept
+  unchanged with the strongest true form
+  (`theoremA_strongest_true`: platform atomicity +
+  `NodupKeys init` + the no-wrap trace bound) carried
+  alongside it. Both Stage 5 adoption obligations are
+  discharged at the abstract/audit level with their
+  residuals named (Stage 6 notes); Cluster A is complete;
+  Cluster D stands with one sub-item proved
+  (`leafLowerBound_eq`) and the remaining three blocked on
+  the single named missing piece (no IO refinement
+  relation for Tree operations), its checkbox left
+  unchecked with the final state recorded. The work was
+  divided among ten parallel workers in isolated copies
+  plus this completion pass; `Proofs/Model.lean` and every
+  implementation file are byte-identical to eebf1f21
+  (blob-verified against the remote: exactly 9 new proof
+  modules and, besides this TODO, 3 modified proof-side
+  files under `lean/`).

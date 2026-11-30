@@ -35,6 +35,15 @@ import Proofs.WalInvariants
 import Proofs.TheoremBCounterexamples
 import Proofs.TheoremBCounterexamplesPure
 import Proofs.RecoveryTheorem
+import Proofs.IsolationContent
+import Proofs.IsolationReads
+import Proofs.ScanOrdering
+import Proofs.WellFormedDerivation
+import Proofs.AnalysisTie
+import Proofs.TreeIdem
+import Proofs.TreeRefine
+import Proofs.DurableStateOkDerivation
+import Proofs.IsolationTheorem
 
 -- Bytes: split/join identities and load/store round trips.
 #print axioms JomoDB.Proofs.u16_split_join
@@ -339,3 +348,73 @@ import Proofs.RecoveryTheorem
 #print axioms JomoDB.Proofs.RecoveryTheorem.theoremB_rebuild_of_init_nil
 #print axioms JomoDB.Proofs.RecoveryTheorem.theoremB_strongest_true
 #print axioms JomoDB.Proofs.RecoveryTheorem.theoremB
+
+-- Round 8 (Stage 6): Cluster A completed — the internal-root
+-- case of the root split.
+#print axioms JomoDB.Proofs.treeInv_root_split_internal
+
+-- Round 8 (Stage 6): content correspondence over executions
+-- (bounded form; the unbounded form is falsified by the
+-- UInt64 tx-id wrap) and the lock-discipline corollaries.
+#print axioms JomoDB.Proofs.contentLookup_of_execution_of_length_lt
+#print axioms JomoDB.Proofs.conflictFree_of_execution
+#print axioms JomoDB.Proofs.pending_holds_exclusive
+#print axioms JomoDB.Proofs.pending_single_writer
+
+-- Round 8 (Stage 6): read stability (WriteSetHeld form; the
+-- arbitrary-start form is falsified) and the two read
+-- properties over executions, with their counterexamples.
+#print axioms JomoDB.Proofs.read_stability_of_writeSetHeld
+#print axioms JomoDB.Proofs.read_stability_counterexample
+#print axioms JomoDB.Proofs.no_dirty_reads_of_execution
+#print axioms JomoDB.Proofs.no_dirty_reads_counterexample
+#print axioms JomoDB.Proofs.no_nonrepeatable_reads_of_execution
+#print axioms JomoDB.Proofs.no_nonrepeatable_reads_counterexample
+
+-- Round 8 (Stage 6): scan completion-point ordering.
+#print axioms JomoDB.Proofs.scanOk_no_other_writer
+#print axioms JomoDB.Proofs.scanOk_persists_no_other_writer
+
+-- Round 8 (Stage 6): WellFormed derivation core — every
+-- record the implementation appends is WellFormed.
+#print axioms JomoDB.Proofs.wellFormed_updRecord
+#print axioms JomoDB.Proofs.wellFormed_update_literal
+#print axioms JomoDB.Proofs.wellFormed_all_append
+
+-- Round 8 (Stage 6): the analyzeWal fold tie — the pure
+-- fold computes exactly the Stage 5 characterisations over
+-- decodeValidPrefix, at the byte level.
+#print axioms JomoDB.Proofs.AnalysisTie.analyzeFold_components
+#print axioms JomoDB.Proofs.AnalysisTie.analyzeFold_lastCheckpointLsn_eq
+#print axioms JomoDB.Proofs.AnalysisTie.analyzeFold_spec_bytes
+
+-- Round 8 (Stage 6): redo idempotence, strongest true
+-- forms — model insert unconditional, model erase under
+-- Nodup (the unconditional form is falsified by duplicate
+-- keys), chain-level idempotence at compareLinOrder.
+#print axioms JomoDB.Proofs.TreeIdem.modelInsert_idem
+#print axioms JomoDB.Proofs.TreeIdem.modelErase_idem_of_nodup
+#print axioms JomoDB.Proofs.TreeIdem.modelErase_idem_unconditional_false
+#print axioms JomoDB.Proofs.TreeIdem.absInsert_flatten_idem_bytes
+#print axioms JomoDB.Proofs.TreeIdem.absErase_flatten_idem_bytes
+
+-- Round 8 (Stage 6): Cluster D sub-item 1 — the leaf
+-- lower-bound search computes the abstract lbSearch.
+#print axioms JomoDB.Proofs.leafLowerBound_eq
+
+-- Round 8 (Stage 6): DurableStateOk derived for the
+-- abstract implementation-level write-back systems (v1 and
+-- the tx-carrying WbReach2 extension; the decoded forms are
+-- Theorem B's hypothesis shape).
+#print axioms JomoDB.Proofs.DurableStateOkDerivation.durableStateOk_of_writeBack
+#print axioms JomoDB.Proofs.DurableStateOkDerivation.durableStateOk_of_writeBack_decoded
+#print axioms JomoDB.Proofs.DurableStateOkDerivation.durableStateOk_of_writeBack2
+#print axioms JomoDB.Proofs.DurableStateOkDerivation.durableStateOk_of_writeBack2_decoded
+
+-- Round 8 (Stage 6): Theorem A — the statement as written
+-- is false (theoremA_false, via the duplicate-key initial
+-- content; the UInt64 tx-id wrap is the second, independent
+-- falsification), and the strongest true form is carried
+-- alongside it per Ryo's option-2 decision (2026-12-01).
+#print axioms JomoDB.Proofs.IsolationTheorem.theoremA_strongest_true
+#print axioms JomoDB.Proofs.IsolationTheorem.theoremA_false

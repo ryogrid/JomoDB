@@ -2574,4 +2574,414 @@ theorem pageLocalInv_insertInternalCell (img : PageImage)
     exact pairwise_insert_middle (sepKeys img) (pos - 1) key
       (hint htype) h1 h2
 
+-- ------------------------------------------------------------------
+-- Item 6: root split (internal-root case)
+--
+-- The leaf-root case above (`treeInv_root_split`) enumerates
+-- the installed tree's derivations directly, because the two
+-- children of the new root are leaves.  When the pre-split
+-- root is INTERNAL, the split source `src` and its sibling
+-- `sib` carry whole subtrees, and the installed tree's
+-- derivations below the new root are exactly the derivations
+-- of those subtrees RE-BASED: a node of `src`'s subtree keeps
+-- the bounds/depth the `SubTree` relation assigns it when
+-- `src` itself is started at `(none, some splitKey)` at
+-- depth 1 (its installed bounds), and a node of `sib`'s
+-- subtree those assigned when `sib` is started at
+-- `(some splitKey, none)` at depth 1.  The re-basing is the
+-- substance of the case: along the rightmost spine of `src`'s
+-- subtree the routed high bound changes from `none` (in the
+-- mid-split tree `t₂`, whose root is still `src`) to
+-- `some splitKey`, which is exactly the stored high key those
+-- spine pages already carry (pre-split, each was bounded on
+-- the right by the separator that became the split key, or by
+-- a separator inside its own subtree).  `TreeInvMid` cannot
+-- express this: it is leaf-specific (`sib_type` demands a
+-- leaf sibling, `src_range`/`sib_range` are leaf-key facts,
+-- and its `i2_high` exemption covers `src` alone, not the
+-- spine below it).  So the internal case carries its own
+-- mid-split bundle, `TreeInvMidInternal` below: every field
+-- of `TreeInv` relativised to the re-based subtree predicate
+-- `InSplitSubtree`, with the parent-relative components of
+-- `TreeInvMid` discharged by the relativisation itself — at
+-- the root there is no parent, `src`'s old bounds are
+-- `(none, none)`, and the re-based starting bounds
+-- `(none, some splitKey)` / `(some splitKey, none)` are
+-- precisely the bounds the new root assigns, so no
+-- disjunction or exemption form is needed anywhere.
+-- ------------------------------------------------------------------
+
+/-- Membership in one of the two re-based subtrees of a root
+split: derivations from `src` started at its installed
+bounds `(none, some splitKey)` at depth 1, or derivations
+from `sib` started at `(some splitKey, none)` at depth 1.
+These are exactly the non-root derivations of the installed
+tree (see `inTree_rootSplitInternal_decomp`). -/
+def InSplitSubtree (t : AbsTree) (src sib : PageId)
+    (splitKey : ByteArray) :
+    PageId → Option ByteArray → Option ByteArray → Nat → Prop :=
+  fun x l hh d =>
+    SubTree t src none (some splitKey) 1 x l hh d ∨
+    SubTree t sib (some splitKey) none 1 x l hh d
+
+/-- **The mid-split invariant for an internal root split.**
+`TreeInv` relativised to `InSplitSubtree`: the state `t`
+(rooted at the split source `src`, with the fresh sibling
+`sib` linked from `src` but not yet reachable from any
+parent) satisfies every `TreeInv` field for the re-based
+derivations of the two subtrees.  This is the internal
+analogue of `TreeInvMid`; unlike `TreeInvMid` it needs no
+exemptions, because the relativised derivations already
+carry the installed bounds — in particular `i2_high` holds
+for `src` itself (at `some splitKey`, by `SubTree.refl`) and
+for every page on its subtree's rightmost spine, whose
+stored high key is the key its re-based routed bound names. -/
+structure TreeInvMidInternal (t : AbsTree) (src sib : PageId)
+    (splitKey : ByteArray) : Prop where
+  local_inv : ∀ x l hh d,
+    InSplitSubtree t src sib splitKey x l hh d →
+    PageLocalInv (t.imgOf x)
+  i2_high : ∀ x l hh d,
+    InSplitSubtree t src sib splitKey x l hh d →
+    (match hh with
+     | some h => TreePage.highKey (t.imgOf x) = h
+     | none => (TreePage.highKey (t.imgOf x)).isEmpty)
+  i2_range : ∀ x l hh d,
+    InSplitSubtree t src sib splitKey x l hh d →
+    TreePage.type (t.imgOf x) = PageType.leaf →
+    ∀ k ∈ leafKeys (t.imgOf x), InRange k l hh
+  i2_sep_range : ∀ x l hh d,
+    InSplitSubtree t src sib splitKey x l hh d →
+    TreePage.type (t.imgOf x) = PageType.internal →
+    ∀ i, 1 ≤ i → i < TreePage.cellCount (t.imgOf x) →
+    InRange (TreePage.internalCell (t.imgOf x) i).key l hh
+  i1_unique : ∀ x₁ l₁ hh₁ d₁ x₂ l₂ hh₂ d₂,
+    InSplitSubtree t src sib splitKey x₁ l₁ hh₁ d₁ →
+    InSplitSubtree t src sib splitKey x₂ l₂ hh₂ d₂ →
+    TreePage.type (t.imgOf x₁) = PageType.leaf →
+    TreePage.type (t.imgOf x₂) = PageType.leaf → x₁ ≠ x₂ →
+    ∀ k, k ∈ leafKeys (t.imgOf x₁) → k ∉ leafKeys (t.imgOf x₂)
+  i3_link : ∀ x l hh d,
+    InSplitSubtree t src sib splitKey x l hh d →
+    ∀ id₂, TreePage.rightLink (t.imgOf x) = id₂ → id₂ ≠ 0 →
+    ∃ high₂, InSplitSubtree t src sib splitKey id₂
+        (some (TreePage.highKey (t.imgOf x))) high₂ d ∧
+      TreePage.level (t.imgOf id₂) = TreePage.level (t.imgOf x)
+  i3_end : ∀ x l d,
+    InSplitSubtree t src sib splitKey x l none d →
+    TreePage.rightLink (t.imgOf x) = 0
+  i4_levels : ∀ x l hh d,
+    InSplitSubtree t src sib splitKey x l hh d →
+    (TreePage.level (t.imgOf x)).toNat + d =
+      (TreePage.level (t.imgOf src)).toNat + 1
+
+/-- `SubTree` derivations transport across `installRootTree`
+when no derivation in the family reaches the fresh root id:
+every step's parent is itself the target of a prefix
+derivation, hence is not `rootId`, hence keeps its image. -/
+theorem subTree_installRootTree {t₂ : AbsTree} {u : PageId}
+    {lu hu : Option ByteArray} {du : Nat}
+    {rootId : PageId} {rootImg : PageImage}
+    (hfresh : ∀ {x l hh d},
+      SubTree t₂ u lu hu du x l hh d → x ≠ rootId)
+    {x lx hx dx} (h : SubTree t₂ u lu hu du x lx hx dx) :
+    SubTree (t₂.installRootTree rootId rootImg) u lu hu du
+      x lx hx dx := by
+  induction h with
+  | refl => exact SubTree.refl
+  | @step p lp hp dp i hsub htype hi ih =>
+    have hpne : p ≠ rootId := hfresh hsub
+    have himg : (t₂.installRootTree rootId rootImg).imgOf p =
+        t₂.imgOf p :=
+      AbsTree.installRootTree_imgOf_ne _ _ _ hpne
+    have htype' : TreePage.type
+        ((t₂.installRootTree rootId rootImg).imgOf p) =
+        PageType.internal := by
+      rw [himg]; exact htype
+    have hi' : i < TreePage.cellCount
+        ((t₂.installRootTree rootId rootImg).imgOf p) := by
+      rw [himg]; exact hi
+    rw [← himg]
+    exact SubTree.step ih htype' hi'
+
+/-- Forward direction of the internal-root characterisation:
+every re-based subtree derivation of the mid-split tree is a
+derivation of the installed tree, at the same bounds and
+depth. -/
+theorem inTree_installRootTree_of_inSplitSubtree (t₂ : AbsTree)
+    (src sib : PageId) (splitKey : ByteArray)
+    (rootId : PageId) (rootImg : PageImage)
+    (hfreshr : ∀ l hh d,
+      ¬ InSplitSubtree t₂ src sib splitKey rootId l hh d)
+    (hrootType : TreePage.type rootImg = PageType.internal)
+    (hrootCount : TreePage.cellCount rootImg = 2)
+    (hcell0 : (TreePage.internalCell rootImg 0).child = src)
+    (hcell1 : (TreePage.internalCell rootImg 1).child = sib ∧
+      (TreePage.internalCell rootImg 1).key = splitKey)
+    {x l hh d}
+    (h : InSplitSubtree t₂ src sib splitKey x l hh d) :
+    InTree (t₂.installRootTree rootId rootImg) x l hh d := by
+  have hfSrc : ∀ {y ly hy dy},
+      SubTree t₂ src none (some splitKey) 1 y ly hy dy →
+      y ≠ rootId := by
+    intro y ly hy dy hy' he
+    subst he
+    exact hfreshr ly hy dy (Or.inl hy')
+  have hfSib : ∀ {y ly hy dy},
+      SubTree t₂ sib (some splitKey) none 1 y ly hy dy →
+      y ≠ rootId := by
+    intro y ly hy dy hy' he
+    subst he
+    exact hfreshr ly hy dy (Or.inr hy')
+  rcases h with hsub | hsub
+  · exact subTree_inTree
+      (inTree_rootSplit_src t₂ src sib splitKey rootId rootImg
+        hrootType hrootCount hcell0 hcell1.2)
+      (subTree_installRootTree hfSrc hsub)
+  · exact subTree_inTree
+      (inTree_rootSplit_sib t₂ src sib splitKey rootId rootImg
+        hrootType hrootCount hcell1)
+      (subTree_installRootTree hfSib hsub)
+
+/-- Decomposition of derivations in the internal root-split
+tree: every derivation is the new root itself, or a re-based
+subtree derivation of the mid-split tree.  The internal
+analogue of `inTree_rootSplit_decomp`; there the two
+non-root cases were single steps because `src` and `sib`
+were leaves, here they are whole `SubTree` families. -/
+theorem inTree_rootSplitInternal_decomp (t₂ : AbsTree)
+    (src sib : PageId) (splitKey : ByteArray)
+    (rootId : PageId) (rootImg : PageImage)
+    (hfreshr : ∀ l hh d,
+      ¬ InSplitSubtree t₂ src sib splitKey rootId l hh d)
+    (hrootCount : TreePage.cellCount rootImg = 2)
+    (hcell0 : (TreePage.internalCell rootImg 0).child = src)
+    (hcell1 : (TreePage.internalCell rootImg 1).child = sib ∧
+      (TreePage.internalCell rootImg 1).key = splitKey) :
+    ∀ {x l hh d},
+      InTree (t₂.installRootTree rootId rootImg) x l hh d →
+      (x = rootId ∧ l = none ∧ hh = none ∧ d = 0) ∨
+      InSplitSubtree t₂ src sib splitKey x l hh d := by
+  have hTimgRoot : (t₂.installRootTree rootId rootImg).imgOf
+      rootId = rootImg :=
+    AbsTree.installRootTree_imgOf_self _ _ _
+  intro x l hh d hx
+  induction hx with
+  | root =>
+    exact Or.inl ⟨AbsTree.installRootTree_root _ _ _, rfl, rfl, rfl⟩
+  | @child p lp hp dp i hpc htypep hip ih =>
+    rcases ih with ⟨hpId, hlp, hhp, hdp⟩ | hfam
+    · -- parent is the new root: i ∈ {0, 1}
+      rw [hpId, hTimgRoot, hrootCount] at hip
+      have hi01 : i = 0 ∨ i = 1 := by omega
+      rcases hi01 with rfl | rfl
+      · have e1 : (TreePage.internalCell
+            ((t₂.installRootTree rootId rootImg).imgOf p)
+            0).child = src := by
+          rw [hpId, hTimgRoot]; exact hcell0
+        have e2 : (if (0 : Nat) = 0 then lp else
+            some (TreePage.internalCell
+              ((t₂.installRootTree rootId rootImg).imgOf p)
+              0).key) = none := by
+          rw [if_pos rfl]; exact hlp
+        have e3 : (if 0 + 1 < TreePage.cellCount
+            ((t₂.installRootTree rootId rootImg).imgOf p) then
+            some (TreePage.internalCell
+              ((t₂.installRootTree rootId rootImg).imgOf p)
+              (0 + 1)).key
+            else hp) = some splitKey := by
+          rw [hpId, hTimgRoot, hrootCount,
+            if_pos (by decide : (0 : Nat) + 1 < 2)]
+          show some (TreePage.internalCell rootImg 1).key =
+            some splitKey
+          rw [hcell1.2]
+        have e4 : dp + 1 = 1 := by rw [hdp]
+        rw [e1, e2, e3, e4]
+        exact Or.inr (Or.inl SubTree.refl)
+      · have e1 : (TreePage.internalCell
+            ((t₂.installRootTree rootId rootImg).imgOf p)
+            1).child = sib := by
+          rw [hpId, hTimgRoot]; exact hcell1.1
+        have e2 : (if (1 : Nat) = 0 then lp else
+            some (TreePage.internalCell
+              ((t₂.installRootTree rootId rootImg).imgOf p)
+              1).key) = some splitKey := by
+          rw [if_neg (by decide : ¬ ((1 : Nat) = 0)), hpId,
+            hTimgRoot, hcell1.2]
+        have e3 : (if 1 + 1 < TreePage.cellCount
+            ((t₂.installRootTree rootId rootImg).imgOf p) then
+            some (TreePage.internalCell
+              ((t₂.installRootTree rootId rootImg).imgOf p)
+              (1 + 1)).key
+            else hp) = none := by
+          rw [hpId, hTimgRoot, hrootCount,
+            if_neg (by decide : ¬ ((1 : Nat) + 1 < 2))]
+          exact hhp
+        have e4 : dp + 1 = 1 := by rw [hdp]
+        rw [e1, e2, e3, e4]
+        exact Or.inr (Or.inr SubTree.refl)
+    · -- parent is in one of the re-based subtrees: the child
+      -- step is a `SubTree` step of the mid-split tree, since
+      -- the parent is not the fresh root and keeps its image.
+      have hpne : p ≠ rootId := by
+        intro he
+        rw [he] at hfam
+        exact hfreshr lp hp dp hfam
+      have himg : (t₂.installRootTree rootId rootImg).imgOf p =
+          t₂.imgOf p :=
+        AbsTree.installRootTree_imgOf_ne _ _ _ hpne
+      rw [himg] at htypep hip ⊢
+      rcases hfam with hsub | hsub
+      · exact Or.inr (Or.inl (SubTree.step hsub htypep hip))
+      · exact Or.inr (Or.inr (SubTree.step hsub htypep hip))
+
+/-- **Item 6: root split, internal-root case.**  Installing
+the new root over the mid-split state of an INTERNAL split
+preserves `TreeInv` itself.  The hypothesis shape mirrors
+`treeInv_root_split` (the leaf-root case): the mid-split
+bundle for the split page and its sibling, the split source
+still the root of `t₂` (carried inside the bundle's
+relativisation: `src`'s re-based derivation starts from
+`t₂`'s pages as they stand), the sibling linked from `src`,
+freshness of the new root id against every re-based subtree
+derivation, and `Tree.installRoot`'s page postconditions for
+`rootImg` (two-cell internal page at level `src.level + 1`,
+slot 0 at `src`, slot 1 at `sib` under `splitKey`, empty
+high key, right link `0`).  The leaf case's `hfreshSib`
+(`sib` unreachable in `t₂`) is not needed here and does not
+hold in the relativised reading: `sib`'s subtree derivations
+are `SubTree` derivations of `t₂`, not `InTree` ones, and
+the assembly never asks whether `sib` is `InTree`-reachable
+in `t₂`. -/
+theorem treeInv_root_split_internal (t₂ : AbsTree)
+    (src sib : PageId) (splitKey : ByteArray)
+    (hmid : TreeInvMidInternal t₂ src sib splitKey)
+    (hroot : t₂.root = src)
+    (hsrcInternal :
+      TreePage.type (t₂.imgOf src) = PageType.internal)
+    (hsrcLink : TreePage.rightLink (t₂.imgOf src) = sib)
+    (rootId : PageId)
+    (rootImg : PageImage)
+    (hfreshr : ∀ l hh d,
+      ¬ InSplitSubtree t₂ src sib splitKey rootId l hh d)
+    (hrootLoc : PageLocalInv rootImg)
+    (hrootType : TreePage.type rootImg = PageType.internal)
+    (hrootLevel : (TreePage.level rootImg).toNat =
+      (TreePage.level (t₂.imgOf src)).toNat + 1)
+    (hrootCount : TreePage.cellCount rootImg = 2)
+    (hcell0 : (TreePage.internalCell rootImg 0).child = src)
+    (hcell1 : (TreePage.internalCell rootImg 1).child = sib ∧
+      (TreePage.internalCell rootImg 1).key = splitKey)
+    (hrootHigh : TreePage.highKey rootImg = ByteArray.empty)
+    (hrootLink : TreePage.rightLink rootImg = 0) :
+    TreeInv (t₂.installRootTree rootId rootImg) := by
+  have hTimgRoot : (t₂.installRootTree rootId rootImg).imgOf
+      rootId = rootImg :=
+    AbsTree.installRootTree_imgOf_self _ _ _
+  have hdecomp : ∀ {x l hh d},
+      InTree (t₂.installRootTree rootId rootImg) x l hh d →
+      (x = rootId ∧ l = none ∧ hh = none ∧ d = 0) ∨
+      InSplitSubtree t₂ src sib splitKey x l hh d :=
+    inTree_rootSplitInternal_decomp t₂ src sib splitKey
+      rootId rootImg hfreshr hrootCount hcell0 hcell1
+  have hfwd : ∀ {x l hh d},
+      InSplitSubtree t₂ src sib splitKey x l hh d →
+      InTree (t₂.installRootTree rootId rootImg) x l hh d :=
+    fun h => inTree_installRootTree_of_inSplitSubtree t₂ src
+      sib splitKey rootId rootImg hfreshr hrootType hrootCount
+      hcell0 hcell1 h
+  have himgOf : ∀ {x l hh d},
+      InSplitSubtree t₂ src sib splitKey x l hh d →
+      (t₂.installRootTree rootId rootImg).imgOf x =
+        t₂.imgOf x := by
+    intro x l hh d hfam
+    apply AbsTree.installRootTree_imgOf_ne
+    intro he
+    subst he
+    exact hfreshr l hh d hfam
+  refine {
+    local_inv := ?_, i2_high := ?_, i2_range := ?_,
+    i2_sep_range := ?_,
+    i1_unique := ?_, i3_link := ?_, i3_end := ?_,
+    i4_levels := ?_ }
+  · intro x l hh d hx
+    rcases hdecomp hx with ⟨e1, -, -, -⟩ | hfam
+    · rw [e1, hTimgRoot]
+      exact hrootLoc
+    · rw [himgOf hfam]
+      exact hmid.local_inv x l hh d hfam
+  · intro x l hh d hx
+    rcases hdecomp hx with ⟨e1, -, e3, -⟩ | hfam
+    · rw [e3]
+      show (TreePage.highKey
+        ((t₂.installRootTree rootId rootImg).imgOf x)).isEmpty
+      rw [e1, hTimgRoot, hrootHigh]
+      decide
+    · rw [himgOf hfam]
+      exact hmid.i2_high x l hh d hfam
+  · intro x l hh d hx hty k hk
+    rcases hdecomp hx with ⟨e1, -, -, -⟩ | hfam
+    · rw [e1, hTimgRoot, hrootType] at hty
+      cases hty
+    · rw [himgOf hfam] at hty hk
+      exact hmid.i2_range x l hh d hfam hty k hk
+  · intro x l hh d hx hty i hi1 hi2
+    rcases hdecomp hx with ⟨e1, e2, e3, -⟩ | hfam
+    · rw [e1, hTimgRoot] at hty
+      have hi : i = 1 := by
+        rw [e1, hTimgRoot, hrootCount] at hi2; omega
+      subst hi
+      rw [e2, e3, e1, hTimgRoot, hcell1.2]
+      exact ⟨trivial, trivial⟩
+    · rw [himgOf hfam] at hty hi2
+      rw [himgOf hfam]
+      exact hmid.i2_sep_range x l hh d hfam hty i hi1 hi2
+  · intro x₁ l₁ hh₁ d₁ x₂ l₂ hh₂ d₂ hx₁ hx₂ ht₁ ht₂ hne k
+      hk₁ hk₂
+    rcases hdecomp hx₁ with ⟨e1, -, -, -⟩ | hfam₁
+    · rw [e1, hTimgRoot, hrootType] at ht₁
+      cases ht₁
+    · rcases hdecomp hx₂ with ⟨e2, -, -, -⟩ | hfam₂
+      · rw [e2, hTimgRoot, hrootType] at ht₂
+        cases ht₂
+      · rw [himgOf hfam₁] at ht₁ hk₁
+        rw [himgOf hfam₂] at ht₂ hk₂
+        exact hmid.i1_unique x₁ l₁ hh₁ d₁ x₂ l₂ hh₂ d₂ hfam₁
+          hfam₂ ht₁ ht₂ hne k hk₁ hk₂
+  · intro x l hh d hx q hlink hq0
+    rcases hdecomp hx with ⟨e1, -, -, -⟩ | hfam
+    · rw [e1, hTimgRoot, hrootLink] at hlink
+      exact (hq0 hlink.symm).elim
+    · rw [himgOf hfam] at hlink
+      obtain ⟨h₂, hfam₂, hlev⟩ := hmid.i3_link x l hh d hfam q
+        hlink hq0
+      refine ⟨h₂, ?_, ?_⟩
+      · rw [himgOf hfam]
+        exact hfwd hfam₂
+      · rw [himgOf hfam₂, himgOf hfam]
+        exact hlev
+  · intro x l d hx
+    rcases hdecomp hx with ⟨e1, -, -, -⟩ | hfam
+    · rw [e1, hTimgRoot]
+      exact hrootLink
+    · rw [himgOf hfam]
+      exact hmid.i3_end x l d hfam
+  · intro x l hh d hx
+    rcases hdecomp hx with ⟨e1, -, -, e4⟩ | hfam
+    · have eL : TreePage.level
+          ((t₂.installRootTree rootId rootImg).imgOf x) =
+          TreePage.level rootImg := by
+        rw [e1]
+        exact congrArg TreePage.level hTimgRoot
+      have eR : TreePage.level
+          ((t₂.installRootTree rootId rootImg).imgOf
+            (t₂.installRootTree rootId rootImg).root) =
+          TreePage.level rootImg := by
+        rw [AbsTree.installRootTree_root]
+        exact congrArg TreePage.level hTimgRoot
+      simp [e4, eL, eR]
+    · rw [himgOf hfam, AbsTree.installRootTree_root, hTimgRoot,
+        hrootLevel]
+      exact hmid.i4_levels x l hh d hfam
+
 end JomoDB.Proofs
