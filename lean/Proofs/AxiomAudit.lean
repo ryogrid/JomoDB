@@ -23,6 +23,10 @@ import Proofs.TreeSplitPost
 import Proofs.LsnWal
 import Proofs.RecoveryFacts
 import Proofs.LockManager
+import Proofs.TxReadWrite
+import Proofs.TxScan
+import Proofs.TxCommit
+import Proofs.TxCoverage
 
 -- Bytes: split/join identities and load/store round trips.
 #print axioms JomoDB.Proofs.u16_split_join
@@ -232,3 +236,44 @@ import Proofs.LockManager
 #print axioms JomoDB.Proofs.lockReleaseAll_other
 #print axioms JomoDB.Proofs.lockReleaseAll_self
 #print axioms JomoDB.Proofs.holder_persists
+
+-- Tx discipline, read/write paths (Stage 4, items 1–2):
+-- hold-to-end over executions, the exact post-states of the
+-- granted write steps (write-ahead: the logged before-image
+-- is the pre-state lookup), denial = abortState, the
+-- lock-only absent-key delete, point-of-acquisition holdings.
+#print axioms JomoDB.Proofs.holder_persists_execution
+#print axioms JomoDB.Proofs.putOk_post
+#print axioms JomoDB.Proofs.deleteOk_post
+#print axioms JomoDB.Proofs.denied_post
+#print axioms JomoDB.Proofs.deleteMissing_post
+#print axioms JomoDB.Proofs.getOk_holds
+#print axioms JomoDB.Proofs.putOk_holds_x
+
+-- Tx discipline, scan path (Stage 4, item 3): scan result
+-- characterization, every returned key locked by the
+-- scanner, no lock on any unreturned key (the phantom
+-- boundary at the lock level), denial = abortState.
+#print axioms JomoDB.Proofs.mem_scanEntries
+#print axioms JomoDB.Proofs.scanOk_locks_all_returned
+#print axioms JomoDB.Proofs.scanOk_locks_only_returned
+#print axioms JomoDB.Proofs.scanDenied_post
+
+-- Tx discipline, commit/abort (Stage 4, item 4): the full
+-- commitState/abortState characterizations, flush-before-
+-- release, single-write undo restoration.
+#print axioms JomoDB.Proofs.commitState_facts
+#print axioms JomoDB.Proofs.commit_flush_before_release
+#print axioms JomoDB.Proofs.abortState_facts
+#print axioms JomoDB.Proofs.abort_undo_restores_single_write
+
+-- Tx discipline, coverage (Stage 4, items 5–6): content and
+-- WAL changes confined to the disciplined steps, no step for
+-- a non-active transaction, holder identity removed only by
+-- an ending step of the same transaction, the leaf-limit
+-- rejection state preserves ConflictFree.
+#print axioms JomoDB.Proofs.step_content_eq_of_label
+#print axioms JomoDB.Proofs.step_wal_eq_of_label
+#print axioms JomoDB.Proofs.step_requires_active
+#print axioms JomoDB.Proofs.step_release_only_by_end
+#print axioms JomoDB.Proofs.limit_state_conflictFree

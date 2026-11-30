@@ -1020,24 +1020,242 @@ proving, as the inventory notes.
 
 ## Stage 4 — Tx discipline (audit against Tx.lean's actual paths)
 
-- [ ] Get: shared lock acquired before the tree read and held to
+Round 6 (2026-11-30): all six items discharged. Model-level
+facts are PROVED in four new modules (`Proofs/TxReadWrite.lean`,
+`Proofs/TxScan.lean`, `Proofs/TxCommit.lean`,
+`Proofs/TxCoverage.lean`; 20 theorems added to the axiom
+audit); the IO sequencing inside one model step is AUDITED by
+code inspection with the file:line evidence recorded per item
+below. No implementation file changed, and `Proofs/Model.lean`
+is unchanged: the audit found no place where the model
+misstates the code (the two known unmodelled paths — commit
+append/flush failure and the item-6 limit rejection — are
+dispositioned under items 4 and 6).
+
+- [x] Get: shared lock acquired before the tree read and held to
       tx end (or the tx aborts).
-- [ ] Put/Delete: exclusive lock before the write; WAL record
+      Round 6: PROVED at model level — `getOk_holds` (after a
+      granted get step the reader holds the key, Shared or a
+      pre-existing Exclusive) and `holder_persists_execution`
+      (over any `Execution` whose labels never end the holder,
+      a holding persists, up to the holder's own S→X upgrade;
+      built on Stage 3's `lockReleaseAll_other` /
+      `holder_persists` machinery). AUDITED (code inspection):
+      `Tx.get` (JomoDB/Tx.lean:270-289) — `checkUsable` first
+      (:273), `acquireLock .Shared` (:279) BEFORE `tree.get`
+      (:283); denial runs `abortTransaction` (:280) and returns
+      `TxAborted`; a `NotFound` result returns the error with
+      NO abort (the tx continues, still holding the S lock —
+      the `Step.getOk` label with result `none`); any other
+      tree error aborts (:287). `Tx.acquireLock` (:87-95)
+      records the key in `lockKeys` on success only, first
+      acquisition only — exactly `Model.noteLock`; a failed
+      `tryAcquire` changes no lock state (Stage 3,
+      `acquireTable_denied`).
+- [x] Put/Delete: exclusive lock before the write; WAL record
       appended before the tree update (write-ahead at Tx level).
-- [ ] ScanRange: shared locks taken at copy-out on every returned
+      Round 6: PROVED at model level — `putOk_post` /
+      `deleteOk_post` (the granted write steps' exact
+      post-states: the appended Update record's before-image
+      is the PRE-state `contentLookup`, i.e. read under the
+      lock before the append; WAL extended before/atomically
+      with the content update), `putOk_holds_x`,
+      `denied_post` (every denial step's post-state is exactly
+      `abortState`), `deleteMissing_post` (absent-key delete =
+      the lock-only step: content, WAL and write set
+      unchanged, tx continues). AUDITED: `Tx.put`
+      (Tx.lean:213-265) — X lock at :228 before anything is
+      logged (denial → abort :229), before-image via
+      `tree.lookup` under the lock (:232), `appendRecord` of
+      the Update record (:247-250) BEFORE `tree.put` (:261),
+      write-set push between append and apply (:255-258),
+      tree error → `abortTransaction` (:263, the M3 rule),
+      append failure → abort (:252). `Tx.delete_`
+      (Tx.lean:294-335) — same shape: lock :304, lookup :307,
+      absent key returns `NotFound` at :317 with the lock
+      held and nothing logged, append :322, push :327-330,
+      `tree.erase` :331, errors → abort. `Tx.appendRecord`
+      (:108-120) chains `prevLsn` from `lastLsn` and advances
+      the chain head only on success. Two validation nuances,
+      both already recorded in Model.lean: put's absolute size
+      check runs BEFORE the lock (:224-225); the per-leaf
+      limit runs after lock + before-image (item 6 below).
+- [x] ScanRange: shared locks taken at copy-out on every returned
       key (F4); denial aborts the scan's transaction.
-- [ ] Commit: COMMIT record appended and flushed before locks are
+      Round 6: PROVED at model level — `mem_scanEntries`
+      (result characterization), `scanOk_locks_all_returned`
+      (every returned key is held by the scanner after the
+      step), `scanOk_locks_only_returned` (a key not among the
+      returned keys has an unchanged holder list — in
+      particular keys absent from the content are locked by
+      nobody: the phantom boundary at the lock level),
+      `scanDenied_post` (proved as the general denied-label
+      inversion: any `Step s (.denied tx) s'` has
+      `s' = abortState s tx info`). AUDITED: `Tx.scanRange`
+      (Tx.lean:343-375) — `checkUsable` first (:347),
+      `validateKeyArg` on both bounds with allowEmpty (:350,
+      :353; errors leave the tx active and untouched); the
+      empty-range fast path (:356-357) returns `[]` before any
+      lock or tree access, consistent with the model
+      (`scanEntries = []`, vacuous lock condition);
+      `Tree.scanRangeVisit` (JomoDB/Tree.lean:941-955) visits
+      entries in ascending order and the Tx visitor
+      (Tx.lean:361-367) acquires the S lock AT COPY-OUT — the
+      entry is pushed into the result array only after the
+      lock succeeds; on denial the visitor stops the scan,
+      the partial result is discarded, `abortTransaction`
+      runs and `TxAborted` is returned (:373-375). A tree
+      error mid-scan runs `abortTransaction` and returns the
+      error (:368-371): the M3-style forced abort — the model
+      has no tree-error scan label; the path's state change
+      is exactly the abort procedure (post-state
+      `abortState`, as with `Step.forceAbort`).
+- [x] Commit: COMMIT record appended and flushed before locks are
       released; abort (explicit, M3 forced, NoWait denial) does
       per-key undo then releases.
-- [ ] Every public Tx path is covered by the audit — no path
+      Round 6: PROVED at model level — `commitState_facts`
+      (Commit record appended iff the write set is nonempty,
+      with `prevLsn` chained; `durableWal` = the whole
+      post-append WAL; locks released; phase Committed;
+      content untouched), `commit_flush_before_release` (in
+      the commit post-state the release coexists only with a
+      fully durable WAL — no model state releases the locks
+      while the Commit record is not yet durable),
+      `abortState_facts` (Abort record iff write set nonempty;
+      content = the REVERSE-order before-image fold; locks
+      released; phase Aborted; durable state untouched),
+      `abort_undo_restores_single_write`. AUDITED: `Tx.commit`
+      (Tx.lean:383-409) — append Commit (:393), then
+      `flushUpTo` past its end (:399, the durability point),
+      then `releaseLocks` (:407) and phase Committed; a
+      read-only commit appends and flushes nothing.
+      `Tx.abortTransaction` (Tx.lean:166-205) — Abort record
+      appended BEFORE the undo, only if the write set is
+      nonempty (:180-187; the undo stamps pages with the
+      Abort record's end LSN, falling back to `lastRecordEnd`
+      if that append failed); undo iterates
+      `writeSet.reverse` (:194) through raw tree ops
+      (erase-`NotFound` tolerated as already-undone);
+      `releaseLocks` LAST (:201); best-effort — the first
+      error is collected and release/phase happen regardless.
+      `Tx.rollback` (:413-417) is `checkUsable` +
+      `abortTransaction`; `forceRollbackAll` (:429-433) and
+      the shutdown/close abort passes run the same procedure
+      per still-Active transaction (model: `Step.forceAbort`).
+      COMMIT-FAILURE DISPOSITION (the round-2 review's
+      unmodelled path; no model extension, no Model.lean
+      change): on append or flush error `Tx.commit` releases
+      the locks and marks the tx Aborted WITHOUT runtime undo
+      (Tx.lean:394-403), so its applied values stay in the
+      tree. The path is outside Theorem A's scope: EVERY
+      append/flush failure latches the LogManager sticky
+      error (JomoDB/LogManager.lean — the latch
+      `setStickyLocked` at :130-134, reached from appendLoop
+      :178, :205 and flushInner :266, :287, :290; the only
+      non-latching returns perform no I/O or propagate an
+      already-latched error), and with it latched
+      `checkUsable` fails every subsequent operation of every
+      transaction and `Db.begin` refuses new ones — so the
+      un-undone values can never be observed in-process. The
+      transaction's outcome is decided by whatever WAL prefix
+      actually became durable, i.e. it is inside Theorem B's
+      durable-prefix quantification, exactly as Model.lean's
+      correspondence section already records. (Relatedly,
+      `abortTransaction`'s own Abort append is best-effort in
+      the code while `abortState` appends unconditionally on
+      a nonempty write set; that difference is likewise
+      carried by Theorem B's quantification over the
+      actually-durable prefix.)
+- [x] Every public Tx path is covered by the audit — no path
       reads or writes without the discipline above (check_usable
       ordering, poisoned-Db behaviour included).
-- [ ] Put's per-operation leaf-limit rejection path: the check
+      Round 6: PROVED at model level — `step_content_eq_of_label`
+      and `step_wal_eq_of_label` (content/WAL changes are
+      confined to the put/delete steps and the abort
+      procedure's undo / append steps), `step_requires_active`
+      (every transaction-naming step requires the transaction
+      Active in the pre-state — the model's reflection of
+      `checkUsable`), `step_release_only_by_end` (a holder's
+      IDENTITY is removed from a key's holder list only by
+      that transaction's own commit/rollback/denied/forceAbort
+      step). The pair-membership form of the last claim is
+      FALSE and is recorded as falsified: a granted S→X
+      upgrade (e.g. `Step.putOk` by a Shared holder) rewrites
+      the holder entry in place, so `(tx, .Shared)` disappears
+      without the transaction ending; the identity form above
+      is the strongest true restatement and is what is proved.
+      AUDITED: the complete public-path enumeration —
+      `Db.begin` (Tx.lean:607; closed/closing → sticky →
+      `allocateTxId` + `tryRegisterTx`'s re-check under the
+      registry mutex, closing the registration race),
+      `Tx.get`/`put`/`delete_`/`scanRange`/`commit`/`rollback`
+      (each `checkUsable`-first), `Db.shutdown` /
+      `DbInner.shutdown` (closing set first, abort pass over
+      the registry snapshot, active-count verification, flush
+      + sync, Checkpoint append only after a successful
+      flush), `DbInner.close` (internal protocol), and
+      `forceRollbackAll`. Grep evidence that no other path
+      reaches the tree: the only tree-operation call sites in
+      `JomoDB/` are in Tx.lean (the operations and
+      `abortTransaction`'s undo) and Recovery.lean's
+      `applyImage` (recovery/open run before any transaction
+      exists — outside Tx discipline by design, Stage 5
+      scope); `Cli/Main.lean` reaches content only through
+      the Tx API; the only WAL append sites are
+      `Tx.appendRecord`'s callers and the shutdown Checkpoint
+      append. `checkUsable` (Tx.lean:74-82) order verified:
+      closed/closing → `DbClosed`; phase ≠ Active →
+      `TxNotActive`; sticky error → that error; and it is the
+      first action of all six Tx operations. Poisoned-Db:
+      once the sticky error latches, every Tx op fails at
+      `checkUsable` and `Db.begin` fails; the only operations
+      still possible are shutdown/close, whose abort passes
+      still work because `abortTransaction` deliberately does
+      NOT call `checkUsable`. Supporting flag readers:
+      `DbInner.allocatePage` re-checks `closed` under the
+      allocator mutex, and every Tree entry point refuses
+      with `DbClosed` once `closed` is set (via `treeEnv`).
+- [x] Put's per-operation leaf-limit rejection path: the check
       runs after the exclusive lock is taken and the before-image
       read, leaving the tx active and holding X with nothing
       logged (noted in Proofs/Model.lean's Step docstring during
       the round-2 review); audit its exact lock/write-set state
       against the model.
+      Round 6: AUDITED (code inspection) — the exact state is
+      pinned in `Tx.put` (JomoDB/Tx.lean): `checkUsable` :216,
+      key validation :219-221, absolute-size pre-check
+      :224-225 (before any lock — a different check), X lock
+      acquired :228 (`acquireLock` pushes the key onto
+      `lockKeys` on success, :94-95), before-image read
+      `tree.lookup` :232, limit computed :242-243
+      (`pageSize - headerSize - slotSize - leafCellOverhead -
+      key.size - lookup.highKeyLength`), comparison and
+      `Error.ValueTooLarge` return :244-245. The append
+      (:250), write-set push (:256-258) and `tree.put` (:261)
+      all come after the return and are unreachable on this
+      path; none of put's four `abortTransaction` calls (:229,
+      :234, :251, :262) is on it. End state: phase still
+      Active; the X lock on the key HELD with `lockKeys`
+      already updated; write set unchanged; `lastLsn` /
+      `lastRecordEnd` unchanged; nothing appended; content
+      unchanged; NO abort. Model correspondence: no dedicated
+      model step exists (as Model.lean's Step docstring
+      records) and none is needed — the end state is a
+      LOCK-ONLY state (locks/`lockKeys` advanced, everything
+      else untouched): for an absent key it is exactly the
+      post-state of `Step.deleteMissing` (proved:
+      `deleteMissing_post`); for a present key it is the
+      lock-prefix of `Step.putOk` with the operation not
+      performed. The two facts Stage 6 relies on hold for it:
+      the lock was granted through `canAcquire`, so
+      ConflictFree is preserved (PROVED:
+      `limit_state_conflictFree`, by Stage 3's
+      `conflictFree_lockAcquire`), and hold-to-end applies to
+      the acquired lock (`holder_persists_execution`,
+      `step_release_only_by_end`). Discharge mode AUDITED for
+      the code path itself (IO sequencing; no pure core
+      exists to theorem-prove against), with the model-side
+      consequences proved as cited.
 
 ## Stage 5 — Theorem B assembly (crash recovery)
 
@@ -1204,3 +1422,41 @@ proving, as the inventory notes.
   (`TreeInvWeak` → `TreeInv`). Cluster A remains open only
   for the internal-root case of the root split. No
   implementation file was touched; no `private` removals.
+- Round 6 (2026-11-30): audit extended to 168 theorems — the
+  20 additions are Stage 4's model-level discharges
+  (TxReadWrite: `holder_persists_execution`, `putOk_post`,
+  `deleteOk_post`, `denied_post`, `deleteMissing_post`,
+  `getOk_holds`, `putOk_holds_x`; TxScan: `mem_scanEntries`,
+  `scanOk_locks_all_returned`, `scanOk_locks_only_returned`,
+  `scanDenied_post`; TxCommit: `commitState_facts`,
+  `commit_flush_before_release`, `abortState_facts`,
+  `abort_undo_restores_single_write`; TxCoverage:
+  `step_content_eq_of_label`, `step_wal_eq_of_label`,
+  `step_requires_active`, `step_release_only_by_end`,
+  `limit_state_conflictFree`), each depending on a SUBSET of
+  `[propext, Classical.choice, Quot.sound]`: across all 168
+  audited theorems, 140 use the full set, 11 use
+  `[propext, Quot.sound]`, 15 use `[propext]` only, and 2
+  use no axioms at all; no `sorryAx`, no native-code axiom
+  anywhere. Full `lake build` green (163 jobs); test suite
+  unchanged at 1,281,142 checks / 0 failures. Stage 4 is
+  complete: every item is discharged PROVED at model level
+  for its state-transition content and AUDITED by code
+  inspection (file:line evidence in the Stage 4 section) for
+  the IO sequencing inside a step, which has no pure core to
+  prove against. The round's work was divided among four
+  parallel workers (read/write paths, scan, commit/abort,
+  coverage + limit path), one new module each in isolated
+  copies. One falsification recorded: the pair-membership
+  form of the release-classification claim is FALSE (a
+  granted S→X upgrade rewrites the holder entry in place, so
+  `(tx, .Shared)` can disappear without the transaction
+  ending); the strongest true form — holder IDENTITY removed
+  only by the holder's own ending step — is proved as
+  `step_release_only_by_end`. The round-2 review's
+  unmodelled commit-failure path is dispositioned in the
+  Stage 4 item-4 note (no model extension: the sticky-error
+  latch makes the failed commit's values unobservable
+  in-process, and its outcome falls under Theorem B's
+  durable-prefix quantification); `Proofs/Model.lean` is
+  unchanged, as is every implementation file.

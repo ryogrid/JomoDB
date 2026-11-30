@@ -29,4 +29,8 @@ import Proofs.TreeSplitPost
 import Proofs.LsnWal
 import Proofs.RecoveryFacts
 import Proofs.LockManager
+import Proofs.TxReadWrite
+import Proofs.TxScan
+import Proofs.TxCommit
+import Proofs.TxCoverage
 import Proofs.AxiomAudit
