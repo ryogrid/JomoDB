@@ -27,6 +27,14 @@ import Proofs.TxReadWrite
 import Proofs.TxScan
 import Proofs.TxCommit
 import Proofs.TxCoverage
+import Proofs.DecodePrefix
+import Proofs.WalEvolution
+import Proofs.SegmentFacts
+import Proofs.AnalysisScan
+import Proofs.WalInvariants
+import Proofs.TheoremBCounterexamples
+import Proofs.TheoremBCounterexamplesPure
+import Proofs.RecoveryTheorem
 
 -- Bytes: split/join identities and load/store round trips.
 #print axioms JomoDB.Proofs.u16_split_join
@@ -277,3 +285,57 @@ import Proofs.TxCoverage
 #print axioms JomoDB.Proofs.step_requires_active
 #print axioms JomoDB.Proofs.step_release_only_by_end
 #print axioms JomoDB.Proofs.limit_state_conflictFree
+
+-- Round 7 additions (Stage 5).
+-- Decode prefix theory: the fuel bound (any two fuels above
+-- the byte size agree), the identity on serialized WALs of
+-- canonical well-formed records, and the consumed-prefix
+-- specification (the torn tail is exactly the remainder).
+#print axioms JomoDB.Proofs.DecodePrefix.decodePrefixFuel_irrel
+#print axioms JomoDB.Proofs.DecodePrefix.decodeValidPrefix_walBytesOf_eq
+#print axioms JomoDB.Proofs.DecodePrefix.decodePrefixFuel_spec
+
+-- WAL evolution bridge: replay content equals the effective
+-- fold on blocked, honest WALs; at quiescence the effective
+-- fold is the committed state.
+#print axioms JomoDB.Proofs.WalEvolution.evolveContent_lookup_eq_effFold
+#print axioms JomoDB.Proofs.WalEvolution.effFold_lookup_eq_committed_of_quiescent
+#print axioms JomoDB.Proofs.WalEvolution.effFold_lookup_last
+
+-- Segment facts: the committedStateFrom lookup
+-- characterisation and the first-update decomposition of
+-- firstBefores (the SegConsistent replacement).
+#print axioms JomoDB.Proofs.SegmentFacts.committedStateFrom_lookup_last
+#print axioms JomoDB.Proofs.SegmentFacts.firstBefores_first_update
+
+-- Analysis scan: the replayStart specification, the
+-- checkpoint byte-offset identity, and the byte-level scan
+-- equal to decodeValidPrefix.
+#print axioms JomoDB.Proofs.AnalysisScan.replayStart_spec
+#print axioms JomoDB.Proofs.AnalysisScan.ckptOffset_eq
+#print axioms JomoDB.Proofs.AnalysisScan.scanFuel_eq_decodeValidPrefix
+
+-- Execution invariants: the 12-item WAL invariant package
+-- over model executions, the quiescence corollary, and the
+-- append-step extraction.
+#print axioms JomoDB.Proofs.WalInvariants.walInv_of_execution
+#print axioms JomoDB.Proofs.WalInvariants.quiescent_content_eq_committed
+#print axioms JomoDB.Proofs.WalInvariants.execution_append_step_at
+
+-- Theorem B falsifications: the statement as written is
+-- false (rebuild conjunct; list-level recover conjunct,
+-- twice), reachable DurableStateOk is not derivable, and
+-- SegConsistent fails for execution segments.
+#print axioms JomoDB.Proofs.TheoremBCounterexamples.theoremB_false
+#print axioms JomoDB.Proofs.TheoremBCounterexamples.recover_order_counterexample
+#print axioms JomoDB.Proofs.TheoremBCounterexamples.durableStateOk_not_derivable
+#print axioms JomoDB.Proofs.TheoremBCounterexamples.segConsistent_false_for_execution_segment
+#print axioms JomoDB.Proofs.TheoremBCounterexamplesPure.recover_order_counterexample_init_nil
+
+-- Theorem B, strongest true form: lookup-level recovery
+-- correctness over executions, and the rebuild conjunct at
+-- the implementation's initial content.
+#print axioms JomoDB.Proofs.RecoveryTheorem.theoremB_recover_lookup
+#print axioms JomoDB.Proofs.RecoveryTheorem.theoremB_rebuild_of_init_nil
+#print axioms JomoDB.Proofs.RecoveryTheorem.theoremB_strongest_true
+#print axioms JomoDB.Proofs.RecoveryTheorem.theoremB

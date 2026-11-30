@@ -69,6 +69,7 @@ recovery algorithm — is modelled from the code and must be
 derived in Stages 3–6.
 -/
 import JomoDB
+import Proofs.LogRecordCodec
 
 namespace JomoDB.Proofs.Model
 
@@ -534,7 +535,15 @@ inductive Step : State → Label → State → Prop where
   written only after the WAL is flushed through its page LSN —
   is what makes a content snapshot like this reachable only
   over logged writes; Stage 5 owes that argument. See
-  `DurableStateOk`.) -/
+  `DurableStateOk`.) Round 7: that argument does NOT go
+  through for this step as defined — the step has no
+  WAL-durability side condition, so in the model the snapshot
+  is reachable over unlogged writes too
+  (`Proofs/TheoremBCounterexamples.lean`'s
+  `durableStateOk_not_derivable`: begin / put / flushDb with
+  no flushWal). The WAL rule is an implementation discipline;
+  within the model its content is carried by `DurableStateOk`
+  as a hypothesis, not derived. -/
   | flushDb {s : State} :
       Step s .flushDb { s with durableContent := s.content }
   /-- WAL flush/sync: the whole appended WAL becomes durable. -/
@@ -698,7 +707,10 @@ record that does not decode (the torn/corrupt tail — risk (3)
 in TODO-PROOF.md: theorems are relative to this prefix, and no
 claim about CRC detection power is made). Fuel `bs.size + 1`
 always suffices (each record is at least `logRecordMinSize`
-bytes); Stage 5 owes that bound. -/
+bytes); Stage 5 owes that bound.
+Round 7: DISCHARGED — `Proofs/DecodePrefix.lean`'s
+`decodePrefixFuel_irrel` proves any two fuels above `bs.size`
+yield the same prefix, so `bs.size + 1` suffices. -/
 def decodePrefixFuel : Nat → ByteArray → List LogRecord
   | 0, _ => []
   | fuel + 1, bs =>
@@ -805,7 +817,19 @@ logged images). `DurableStateOk` takes exactly those two
 facts as the definition of a reachable durable content.
 Deriving them from the per-page flush/WAL-rule mechanics is
 explicitly a Stage 5 obligation (see the closing section);
-nothing in Stages 1–4 has proved them. -/
+nothing in Stages 1–4 has proved them.
+Round 7: the derivation was attempted and is FALSE for the
+model as defined — `Step.flushDb` copies the volatile content
+to the durable content with no WAL-durability side condition,
+so `begin / put / flushDb` (no `flushWal`) reaches a durable
+content that no durable record explains
+(`Proofs/TheoremBCounterexamples.lean`'s
+`durableStateOk_not_derivable`). `DurableStateOk` therefore
+remains a hypothesis of the strongest true form of Theorem B
+(`Proofs/RecoveryTheorem.lean`'s `theoremB_strongest_true`).
+The gap is in the model's flush steps, not in the
+implementation, whose flush discipline is the WAL rule
+audited in Stages 2 and 4. -/
 def DurableStateOk (init : Content) (recs : List LogRecord)
     (c : Content) : Prop :=
   (∀ k, (∀ r ∈ recs.drop (replayStart recs),
@@ -817,27 +841,59 @@ def DurableStateOk (init : Content) (recs : List LogRecord)
       (contentLookup c k = r.after ∨
        contentLookup c k = r.before))
 
-/-- Theorem B (statement only; Stage 5 proves it): for every
-model execution and every crash point (the trace stops; the
-durable state is the one the execution's flush discipline had
+/-- Theorem B (statement only; proved in Stage 5 / Round 7 as
+`Proofs/RecoveryTheorem.lean`'s `theoremB_strongest_true`,
+which establishes exactly this proposition): for every model
+execution and every crash point (the trace stops; the durable
+state is the one the execution's flush discipline had
 reached), recovery from the durable state — by the normal
-path AND by the D8(b) rebuild — yields exactly the committed
-state of the decodable valid prefix of the durable WAL: the
-state produced by applying, in order, the transactions that
-committed within the prefix, from the initial content. That
-is, recovery reaches exactly the point up to which the log
-remained intact — replaying from the last Checkpoint when one
-is present (D18) reaches the same state as replaying from 0,
+path AND by the D8(b) rebuild — yields the committed state of
+the decodable valid prefix of the durable WAL: the state
+produced by applying, in order, the transactions that
+committed within the prefix, from the initial content. The
+normal path is identified with that state per key (lookup
+level), and the rebuild replays from empty content, exactly
+as the implementation's D8(b) path does. That is, recovery
+reaches exactly the point up to which the log remained
+intact — replaying from the last Checkpoint when one is
+present (D18) reaches the same state as replaying from 0,
 because the durable content is checkpoint-certified on the
-keys the segment does not write (`DurableStateOk`). -/
+keys the segment does not write (`DurableStateOk`).
+
+Round 7 falsification and the 2026-12-01 adoption: the
+original Round 2 form of this statement is FALSE, refuted in
+`Proofs/TheoremBCounterexamples.lean` — the rebuild conjunct
+quantified over arbitrary `init` although the rebuild
+replays from empty content (`theoremB_false`), and the
+recover conjunct's list equality failed even for
+`init = []`, because `Content` order is not canonical
+(`recover_order_counterexample` there and
+`recover_order_counterexample_init_nil` in
+`Proofs/TheoremBCounterexamplesPure.lean`). On 2026-12-01
+Ryo adopted the corrected form (option 3): lookup-level
+recover equality and `committedStateFrom []` as the rebuild
+target, which match the implementation's semantics exactly,
+while `DurableStateOk` and `WellFormed` remain hypotheses
+whose implementation-side derivations are Stage 6
+obligations — deriving `DurableStateOk` for the
+implementation's real crash states via the WAL rule (the
+model's `Step.flushDb` is unchanged and still
+over-approximates that discipline; see the note at
+`DurableStateOk`), and deriving `WellFormed` for real
+executions' durable WALs from `Tx.appendRecord`'s
+validation. The no-wrap trace bound is the UInt64-wrap side
+condition first recorded in Round 3. -/
 def TheoremB : Prop :=
   ∀ (init : Content) (tr : List Label) (s : State),
     Execution (initialState init) tr s →
+    tr.length + 1 < 18446744073709551616 →
+    (∀ r ∈ s.durableWal, WellFormed r) →
     let d := durableOf s
     let recs := decodeValidPrefix d.walBytes
     DurableStateOk init recs d.dbContent →
-    recover d = committedStateFrom init recs ∧
-    recoverRebuild d = committedStateFrom init recs
+    (∀ k, contentLookup (recover d) k =
+      contentLookup (committedStateFrom init recs) k) ∧
+    recoverRebuild d = committedStateFrom [] recs
 
 /-!
 ## Relation to the code / what Stages 5–6 still owe
@@ -903,7 +959,13 @@ implementation's file contents at a crash form a
 `DurableState` satisfying `DurableStateOk` for the prefix
 `decodeValidPrefix` extracts (including: the model's
 whole-content flush steps over-approximate the code's per-page
-write-back soundly, via the WAL rule and page LSNs). Until
+write-back soundly, via the WAL rule and page LSNs).
+Round 7 sharpened the model side of this: within the model,
+`DurableStateOk` is NOT derivable from executions (the
+`flushDb` step over-approximates; see the note at
+`DurableStateOk`), so the refinement must show the
+implementation's crash states satisfy it — it cannot be
+obtained from the model alone. Until
 that argument exists, Theorems A and B are theorems ABOUT
 THIS MODEL, and their transfer to the implementation is the
 open Stage 5/6 work — exactly as TODO-PROOF.md Stage 0's last

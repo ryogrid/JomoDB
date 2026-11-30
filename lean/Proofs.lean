@@ -33,4 +33,12 @@ import Proofs.TxReadWrite
 import Proofs.TxScan
 import Proofs.TxCommit
 import Proofs.TxCoverage
+import Proofs.DecodePrefix
+import Proofs.WalEvolution
+import Proofs.SegmentFacts
+import Proofs.AnalysisScan
+import Proofs.WalInvariants
+import Proofs.TheoremBCounterexamples
+import Proofs.TheoremBCounterexamplesPure
+import Proofs.RecoveryTheorem
 import Proofs.AxiomAudit

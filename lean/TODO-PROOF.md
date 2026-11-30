@@ -211,6 +211,14 @@ six proof modules listed in the audit log below.
       stated, not yet derived from the per-page flush/WAL-rule
       mechanics). The refinement argument itself remains open —
       it is a Stage 5/6 obligation, not discharged here.
+      Round 7 (2026-11-30): Stage 5 discharged the
+      model-level content of Theorem B (strongest true
+      form) and the pure/byte-level analysis
+      correspondence; the refinement argument itself
+      remains open and is now Stage 6's, together with
+      showing the implementation's crash states satisfy
+      `DurableStateOk` (which Round 7 showed is not
+      derivable inside the model).
 
 ## Stage 1 — Codec foundations (`Proofs/Bytes.lean`, `Proofs/Crc.lean`, `Proofs/PageCodec.lean`, `Proofs/LogRecordCodec.lean`)
 
@@ -391,6 +399,13 @@ six proof modules listed in the audit log below.
       is the Stage 5/6 refinement obligation. (Also noted in
       the file: the Lean sources cite audit findings F1/F3
       only; there are no F5/F6 identifiers in the Lean port.)
+      Round 7 (2026-11-30): the transfer remains open and
+      is RE-DEFERRED to Stage 6 — Stage 5 completed
+      Theorem B at the model level with `DurableStateOk`
+      as a hypothesis (its derivation from model
+      executions is refuted; see the Stage 5 notes), so
+      this item's refinement content now sits entirely on
+      the implementation side of the Stage 6 refinement.
 - [ ] Redo idempotence: applying a committed record's after-image
       twice equals applying it once (absolute images), at page and
       tree level.
@@ -409,7 +424,12 @@ six proof modules listed in the audit log below.
       refinement; only the content-level bridge
       `contentErase_of_absent` is proved. The checkbox stays
       open for the tree-level half.
-- [ ] Per-key undo correctness on the recovery segment: restoring
+      Round 7 (2026-11-30): RE-DEFERRED to Stage 6 —
+      Stage 5 consumed only the content-level half (redo
+      correctness in `theoremB_recover_lookup`); the
+      tree-level half is downstream of Cluster D's
+      `tree_ops_model` refinement.
+- [x] Per-key undo correctness on the recovery segment: restoring
       first before-images for loser-only keys yields the segment-
       start state; the committed-writer skip is sound.
       Round 3: proved over the model's `recover` definition in
@@ -442,6 +462,20 @@ six proof modules listed in the audit log below.
       vs the model's first-occurrence order is unobservable by
       (c). The checkbox stays open pending the `SegConsistent`
       discharge.
+      Round 7 (2026-11-30): the discharge resolves
+      NEGATIVELY for the literal predicate — `SegConsistent`
+      is FALSE for execution segments
+      (`Proofs/TheoremBCounterexamples.lean`'s
+      `segConsistent_false_for_execution_segment`: its
+      all-images evolution ignores runtime abort-undo) —
+      and the undo correctness this item states is PROVED
+      without it in Stage 5 (see the Stage 5 Undo item):
+      the first-before-image fact is derived from execution
+      invariants (`WalInvariants`' `Honest` +
+      `WalEvolution.evolveContent_lookup_eq_effFold` +
+      `SegmentFacts.firstBefores_first_update`). The
+      conditional form (a) above remains true as stated.
+      Item DISCHARGED by replacement.
 - [ ] Tree invariants I1–I4 (as checked by the test-suite invariant
       checker) stated as theorems over Tree operations.
       Round 3, PARTIAL: predicates for I1–I4 delivered
@@ -960,6 +994,11 @@ proving, as the inventory notes.
       — the composition of all of the above with the IO
       operations, definitionally downstream of the other
       three.
+      Round 7 (2026-11-30): RE-DEFERRED to Stage 6 —
+      Stage 5's Theorem B work was completed entirely at
+      the model/content level and created none of the
+      refinement definitions; the four items stand as
+      recorded.
 
 ## Stage 3 — Lock-manager foundations
 
@@ -1259,24 +1298,243 @@ dispositioned under items 4 and 6).
 
 ## Stage 5 — Theorem B assembly (crash recovery)
 
-- [ ] Analysis correctness: `analyzeWal` computes exactly the
+Round 7 (2026-11-30): the stage's headline outcome is a
+FALSIFICATION. `Model.TheoremB` as stated is FALSE,
+machine-checked (`Proofs/TheoremBCounterexamples.lean`'s
+`theoremB_false`), and two of the stage's cross-cutting
+obligations also resolve negatively (reachable
+`DurableStateOk`; `SegConsistent` for execution segments —
+see the notes after the items). The strongest true form is
+PROVED as `theoremB_strongest_true` in
+`Proofs/RecoveryTheorem.lean`: over model executions (with
+the no-wrap trace bound `tr.length + 1 < 2^64`), if every
+record of the durable WAL is `WellFormed` and the durable
+content satisfies `DurableStateOk`, then for every key,
+`contentLookup (recover (durableOf s)) k =
+contentLookup (committedStateFrom init recs) k` with
+`recs = decodeValidPrefix (durableOf s).walBytes`, and
+`recoverRebuild (durableOf s) = committedStateFrom []
+recs`. The work was divided among eight parallel workers
+(decode theory, counterexamples, the WAL-evolution bridge,
+segment facts, analysis scan, execution invariants,
+assembly), one new module each in isolated copies. New
+modules: `Proofs/DecodePrefix.lean`,
+`Proofs/WalEvolution.lean`, `Proofs/SegmentFacts.lean`,
+`Proofs/AnalysisScan.lean`, `Proofs/WalInvariants.lean`,
+`Proofs/TheoremBCounterexamples.lean`,
+`Proofs/TheoremBCounterexamplesPure.lean`,
+`Proofs/RecoveryTheorem.lean`. `Proofs/Model.lean` changed
+only in doc comments (discharge-status notes at
+`decodePrefixFuel`, `Step.flushDb`, `DurableStateOk`,
+`TheoremB`, and the closing section; definitions and
+statements byte-identical — diff-verified). No
+implementation file touched.
+
+- [x] Analysis correctness: `analyzeWal` computes exactly the
       decodable valid prefix, `validLogEnd`, `maxTxId`, and (D18)
       `lastCheckpointLsn`; a torn/corrupt tail ends the prefix.
-- [ ] Redo correctness: replaying committed after-images from the
+      Round 7: DISCHARGED at the pure and byte level. The
+      prefix itself: `Proofs/DecodePrefix.lean` —
+      `decodePrefixFuel_irrel` (the fuel bound Model.lean
+      assigned to this stage: any two fuels above the byte
+      size agree, so `bs.size + 1` suffices),
+      `decodePrefixFuel_spec` (the consumed prefix
+      re-encodes to exactly `walBytesOf (decodeValidPrefix
+      bs)` and the remainder is the torn tail), and
+      `decodeValidPrefix_walBytesOf_eq` (on canonical
+      well-formed records, decoding a serialized WAL returns
+      the record list itself; the prefix form
+      `decodeValidPrefix_walBytesOf_prefix` holds under the
+      `SmallSizes` restriction — key/image sizes < 65536 —
+      outside which a u16 length field truncates and a
+      non-well-formed record's encoding need not be rejected
+      at the first record). The accumulators:
+      `Proofs/AnalysisScan.lean` — a byte-level scan
+      (`scanFuel`, mirroring `readRecordAt`'s guards over a
+      byte array with an explicit offset) equals
+      `decodeValidPrefix`; `replayStart_spec` (the
+      last-checkpoint decomposition); `ckptOffset_eq`
+      (`lastCheckpointLsn` = `walByteLength` of the prefix
+      before the last Checkpoint); `foldl_max_eq_maxTxIdOf`
+      (the `maxTxId` accumulator is `LsnWal.maxTxIdOf`, by
+      `rfl`). The remaining tie — `analyzeWal`'s IO while-loop
+      over `File.readAt` (with its `HashMap`-valued
+      `WalAnalysis`) versus this byte scan — is the Stage 6
+      refinement obligation, as with Stage 2 item 1's fold
+      tie before it.
+- [x] Redo correctness: replaying committed after-images from the
       replay start (0 or the last checkpoint) over the durable DB
       file yields the committed state as of the prefix end,
       using the Stage 2 idempotence and checkpoint-certificate
       facts (a checkpoint certifies the DB file is durable through
       its own LSN; no transaction spans a checkpoint).
-- [ ] Undo correctness: after redo, per-key undo removes exactly
+      Round 7: PROVED at the model level as the redo half of
+      `RecoveryTheorem.theoremB_recover_lookup` (via
+      `RecoveryFacts.recover_eq_undoSeg_redoSeg` and the
+      committed case of the lookup assembly). The
+      checkpoint-certificate content is `DurableStateOk`
+      clause 1, which enters as a HYPOTHESIS: its derivation
+      from executions is FALSE for the model (see the
+      `DurableStateOk` note below). "No transaction spans a
+      checkpoint" is discharged inside the proof from the
+      checkpoint pre-state's quiescence
+      (`WalInvariants.quiescent_content_eq_committed` at the
+      pre-state extracted by
+      `RecoveryTheorem.execution_append_step_at_bounded`,
+      whose step is `Step.checkpoint` by
+      `step_appends_checkpoint_inv`).
+- [x] Undo correctness: after redo, per-key undo removes exactly
       the loser transactions' effects on the segment.
-- [ ] D8(b) rebuild path: `replayCommitted` from offset 0 into a
+      Round 7: PROVED at the model level as the undo half of
+      `theoremB_recover_lookup` (loser-only key → the first
+      before-image in the segment, which equals the
+      segment-start committed value; untouched key → the
+      durable value via `DurableStateOk` clause 1). The
+      `SegConsistent` discharge owed by Stage 2 item 4
+      resolves by REPLACEMENT, not by proof of the literal
+      predicate: `SegConsistent` is FALSE for segments of
+      model executions (see the note below), and the
+      first-before-image fact the undo needs is proved
+      hypothesis-free from execution invariants —
+      `WalInvariants`' `Honest` item (every Update's
+      before-image is the effective-fold lookup of its
+      prefix) composed with the bridge
+      `WalEvolution.evolveContent_lookup_eq_effFold` and
+      `SegmentFacts.firstBefores_first_update`.
+- [x] D8(b) rebuild path: `replayCommitted` from offset 0 into a
       fresh file yields the same committed state (the torn-page
       fallback of Theorem B).
-- [ ] Theorem B assembled: for every crash point, `Db.open`'s
+      Round 7: PROVED in its true form, FALSIFIED as
+      originally quantified. `RecoveryTheorem`:
+      `theoremB_rebuild_eq` — `recoverRebuild (durableOf s)
+      = committedStateFrom [] recs` by `rfl` (the model's
+      rebuild IS the `applyCommitted` fold over all of
+      `recs` from `[]`, matching `replayCommitted` =
+      `redoPass` from offset 0 over a fresh file, no undo
+      phase); `theoremB_rebuild_of_init_nil` — for
+      `init = []` this is exactly Theorem B's rebuild
+      conjunct. For nonempty `init` the conjunct is FALSE
+      (the `theoremB_false` witness): the implementation
+      always rebuilds from an empty file (`DbInner.create`),
+      so `init = []` is the implemented case.
+- [x] Theorem B assembled: for every crash point, `Db.open`'s
       recovery result equals the state of the longest committed
       prefix of the intact log (from startup, or from the last
       checkpoint when one is in the intact prefix).
+      Round 7: FALSIFIED as stated; strongest true form
+      PROVED. Adoption DECIDED by Ryo on 2026-12-01
+      (option 3) and applied — see the RESOLVED paragraph at
+      the end of this note.
+      `theoremB_false`
+      (`Proofs/TheoremBCounterexamples.lean`): with
+      `init = [(⟨#[1]⟩, ⟨#[2]⟩)]` and the empty execution,
+      `DurableStateOk` holds but the rebuild conjunct demands
+      `[] = init`. Independently, the recover conjunct's LIST
+      equality fails twice over:
+      `recover_order_counterexample` (begin / put / rollback
+      / flushDb reaches a durable content lookup-equal but
+      list-different from `committedStateFrom`, because an
+      abort's undo re-conses the restored key) and
+      `recover_order_counterexample_init_nil`
+      (`Proofs/TheoremBCounterexamplesPure.lean`; `init =
+      []`, checkpoint-terminated log, durable content in
+      stored order vs the fold's rebuilt order). The proved
+      restatement `theoremB_strongest_true` differs from the
+      original in exactly five recorded ways: (i) lookup-level
+      instead of list equality for `recover`; (ii) the
+      rebuild target is `committedStateFrom [] ·` (the
+      implemented case); (iii) `DurableStateOk` remains a
+      hypothesis (not derivable — note below); (iv) a
+      `WellFormed` hypothesis on the durable WAL's records
+      (the implementation validates key/value sizes in
+      `Tx.put` before appending; the model's write steps do
+      not, and without it a record whose key is ≥ 65536
+      bytes can be mis-parsed by `decodeLogRecord` into a
+      garbage record of the same byte length — byte-level
+      construction recorded in the Round 7 working notes;
+      the `SmallSizes` prefix theorem in `DecodePrefix`
+      marks the exact boundary); (v) the no-wrap trace bound
+      `tr.length + 1 < 2^64` (the same UInt64 wrap as
+      Round 3's txId-seed falsification). RESOLVED
+      (2026-12-01): Ryo chose option 3 — adopt differences
+      (i) and (ii) as statement hygiene now (they match the
+      implementation's semantics exactly); keep (iii)
+      `DurableStateOk` and (iv) `WellFormed` as hypotheses,
+      with their implementation-side derivations assigned to
+      Stage 6 (see the two adoption obligations in the
+      Stage 6 section); do NOT touch `Step.flushDb`.
+      Accordingly, `Model.TheoremB` HAS been amended to
+      exactly the proposition `theoremB_strongest_true`
+      proves — this statement change to `Proofs/Model.lean`
+      is AUTHORIZED by Ryo's decision (earlier rounds
+      forbade any change to the statement), and the only
+      other Model.lean change is the mechanically required
+      `import Proofs.LogRecordCodec` (acyclic; it puts
+      `WellFormed` in scope). `Proofs/RecoveryTheorem.lean`
+      now carries `theorem theoremB : Model.TheoremB :=
+      theoremB_strongest_true` — it typechecks directly, so
+      the amended statement is definitionally the proved
+      proposition — and the alias is in the axiom audit.
+      `theoremB_false` is restated against
+      `TheoremBOriginalForm`, a verbatim local copy of the
+      Round 2 statement in
+      `Proofs/TheoremBCounterexamples.lean`, so the
+      falsification remains machine-checked against the
+      statement it actually refutes.
+
+Cross-cutting obligations resolved in Round 7:
+
+- Reachable `DurableStateOk` (assigned by Model.lean's
+  honesty note): REFUTED for the model.
+  `TheoremBCounterexamples.durableStateOk_not_derivable`:
+  the execution begin / put `a = ⟨#[2]⟩` / flushDb (no
+  flushWal) reaches a state whose durable content
+  `[(a, ⟨#[2]⟩)]` violates clause 2 — the value is neither
+  the initial value nor an image of any record in the
+  (empty) durable prefix. Cause: `Step.flushDb` copies the
+  volatile content with no WAL-durability side condition,
+  over-approximating the code's WAL-rule discipline. The
+  predicate therefore stays a hypothesis (of the model
+  theorem); showing the IMPLEMENTATION's crash states
+  satisfy it is part of the Stage 6 refinement.
+- `SegConsistent` discharge (owed by Stage 2 item 4 and
+  Round 3's RecoveryFacts): REFUTED for execution segments.
+  `TheoremBCounterexamples.segConsistent_false_for_execution_segment`:
+  begin / put `a = ⟨#[1]⟩` / rollback / begin / put
+  `a = ⟨#[2]⟩` produces the WAL `[U1, A1, U2]` whose second
+  update's real before-image is `none` (the rollback
+  restored it), while `SegConsistent`'s all-images
+  evolution still holds `some ⟨#[1]⟩` at that point — the
+  predicate's per-record condition ignores runtime
+  abort-undo. (`RecoveryFacts`'
+  `firstBefore_eq_segStart_of_not_committed` remains true
+  as a conditional.) The replacement used by the assembly
+  is recorded under Undo correctness above.
+- `decodePrefixFuel` bound (assigned by Model.lean's
+  docstring): DISCHARGED — see Analysis correctness.
+- Stage 2 items 2–4 IO-level parts: item 4's open half was
+  exactly the `SegConsistent` discharge — now resolved
+  (the item is checked, with the replacement recorded
+  there). Items 2 (WAL-rule watermarks) and 3 (redo
+  idempotence at page/tree level) are RE-DEFERRED to
+  Stage 6: Stage 5's assembly was completed entirely at
+  the model/content level (the model's `Content` is the
+  finite-map abstraction those items would refine), and
+  neither item is on the critical path of what Stage 5
+  owed; both belong with the refinement work Stage 6
+  already owns.
+- Cluster D (IO-level refinement): RE-DEFERRED to Stage 6,
+  unchanged in content — its four items need the
+  refinement definitions Stage 6 builds for Theorem A's
+  transfer, and Stage 5's model-level completion did not
+  create them. See the Round 7 note at Cluster D.
+- Two findings inside `WalInvariants` worth recording:
+  the transaction-registry invariant needs a Checkpoint
+  exception (`checkpointRecord` carries `txId = 0`, which
+  never begins — the literal "every WAL record's tx has an
+  info" is false after any checkpoint), and the
+  id-boundedness items are stated under the no-wrap trace
+  bound above.
 
 ## Stage 6 — Theorem A assembly (isolation)
 
@@ -1294,6 +1552,22 @@ dispositioned under items 4 and 6).
 - [ ] Theorem A assembled over the interleaving model, with the
       single mutex platform assumption as the only non-derived
       hypothesis.
+- [ ] (Adoption obligation from Stage 5, Ryo 2026-12-01)
+      Derive `DurableStateOk` for the implementation's real
+      crash states: as part of the refinement, show that the
+      durable content a real crash can leave — per-page
+      write-back under the WAL rule and page LSNs — satisfies
+      `DurableStateOk` for the decodable prefix extracted from
+      the durable WAL. The model's `Step.flushDb` is unchanged
+      and its over-approximation is recorded
+      (`durableStateOk_not_derivable`), so this derivation
+      must come from the implementation side, not the model.
+- [ ] (Adoption obligation from Stage 5, Ryo 2026-12-01)
+      Derive `WellFormed` for real executions' durable WALs
+      from `Tx.appendRecord`'s validation (key/value sizes
+      checked before any record is appended), discharging
+      hypothesis (iv) of the adopted `TheoremB` at the
+      implementation level.
 
 ## Axiom audit log
 
@@ -1460,3 +1734,72 @@ dispositioned under items 4 and 6).
   in-process, and its outcome falls under Theorem B's
   durable-prefix quantification); `Proofs/Model.lean` is
   unchanged, as is every implementation file.
+- Round 7 (2026-11-30): audit extended to 190 theorems —
+  the 22 additions (DecodePrefix: `decodePrefixFuel_irrel`,
+  `decodeValidPrefix_walBytesOf_eq`,
+  `decodePrefixFuel_spec`; WalEvolution:
+  `evolveContent_lookup_eq_effFold`,
+  `effFold_lookup_eq_committed_of_quiescent`,
+  `effFold_lookup_last`; SegmentFacts:
+  `committedStateFrom_lookup_last`,
+  `firstBefores_first_update`; AnalysisScan:
+  `replayStart_spec`, `ckptOffset_eq`,
+  `scanFuel_eq_decodeValidPrefix`; WalInvariants:
+  `walInv_of_execution`, `quiescent_content_eq_committed`,
+  `execution_append_step_at`; TheoremBCounterexamples:
+  `theoremB_false`, `recover_order_counterexample`,
+  `durableStateOk_not_derivable`,
+  `segConsistent_false_for_execution_segment`;
+  TheoremBCounterexamplesPure:
+  `recover_order_counterexample_init_nil`; RecoveryTheorem:
+  `theoremB_recover_lookup`, `theoremB_rebuild_of_init_nil`,
+  `theoremB_strongest_true`) each depend on a SUBSET of
+  `[propext, Classical.choice, Quot.sound]`: across all 190
+  audited theorems, 161 use the full set, 12 use
+  `[propext, Quot.sound]`, 15 use `[propext]` only, and 2
+  use no axioms at all; no `sorryAx`, no native-code axiom
+  anywhere. Full `lake build` green (179 jobs); test suite
+  unchanged at 1,281,142 checks / 0 failures. Stage 5's
+  headline outcome is a falsification: `Model.TheoremB` as
+  stated is FALSE (rebuild conjunct for nonempty `init`;
+  list-level recover conjunct even at `init = []`),
+  reachable `DurableStateOk` is refuted for the model
+  (`Step.flushDb` has no WAL-rule side condition), and
+  `SegConsistent` is refuted for execution segments; the
+  strongest true restatement is proved as
+  `RecoveryTheorem.theoremB_strongest_true` (lookup-level
+  recover equality; rebuild against
+  `committedStateFrom []`; `DurableStateOk` as hypothesis;
+  `WellFormed` and no-wrap side conditions) — adoption is
+  a decision point for Ryo, recorded in the Stage 5
+  section. The round's work was divided among eight
+  parallel workers plus one fix worker (three
+  `WalInvariants` call sites adjusted to the landed
+  `WalEvolution` signatures), one new module each in
+  isolated copies; `Proofs/Model.lean` changed only in doc
+  comments (diff-verified: definitions and statements
+  byte-identical); no implementation file was touched.
+- Round 7 adoption (2026-12-01): Ryo adopted the strongest
+  true form as Theorem B (option 3: differences (i) and (ii)
+  as statement hygiene; (iii) `DurableStateOk` and (iv)
+  `WellFormed` kept as hypotheses, their implementation-side
+  derivations assigned to Stage 6 as the two adoption
+  obligations recorded in the Stage 6 section; `Step.flushDb`
+  untouched). `Model.TheoremB` was amended to exactly
+  `theoremB_strongest_true`'s proposition — the statement
+  change is AUTHORIZED by this decision — plus the
+  mechanically required `import Proofs.LogRecordCodec` in
+  Model.lean, and `theoremB_false` was restated against the
+  verbatim original form (`TheoremBOriginalForm`) in
+  `Proofs/TheoremBCounterexamples.lean`. Audit extended to
+  191 theorems — the one addition
+  (`RecoveryTheorem.theoremB : Model.TheoremB`, which
+  typechecks directly against
+  `theoremB_strongest_true`) depends on `[propext,
+  Classical.choice, Quot.sound]`: across all 191 audited
+  theorems, 162 use the full set, 12 use `[propext,
+  Quot.sound]`, 15 use `[propext]` only, and 2 use no axioms
+  at all; no `sorryAx`, no native-code axiom anywhere. Full
+  `lake build` green (179 jobs); test suite unchanged at
+  1,281,142 checks / 0 failures. No implementation file was
+  touched.
