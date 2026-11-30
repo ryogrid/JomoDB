@@ -49,22 +49,22 @@ def logRecordHeaderSize : Nat := 21
 def logRecordMinSize : Nat := 25
 def checkpointRecordSize : Nat := 33
 
-private def pushU16 (a : Array UInt8) (v : UInt16) : Array UInt8 :=
+def pushU16 (a : Array UInt8) (v : UInt16) : Array UInt8 :=
   a.push (v &&& 0xFF).toUInt8 |>.push ((v >>> 8) &&& 0xFF).toUInt8
 
-private def pushU32 (a : Array UInt8) (v : UInt32) : Array UInt8 :=
+def pushU32 (a : Array UInt8) (v : UInt32) : Array UInt8 :=
   pushU16 (pushU16 a (v &&& 0xFFFF).toUInt16) ((v >>> 16) &&& 0xFFFF).toUInt16
 
-private def pushU64 (a : Array UInt8) (v : UInt64) : Array UInt8 :=
+def pushU64 (a : Array UInt8) (v : UInt64) : Array UInt8 :=
   pushU32 (pushU32 a (v &&& 0xFFFFFFFF).toUInt32) ((v >>> 32) &&& 0xFFFFFFFF).toUInt32
 
-private def pushBytes (a : Array UInt8) (data : ByteArray) : Array UInt8 := Id.run do
+def pushBytes (a : Array UInt8) (data : ByteArray) : Array UInt8 := Id.run do
   let mut a := a
   for i in [0:data.size] do
     a := a.push data[i]!
   return a
 
-private def pushImage (a : Array UInt8) (img : Option ByteArray) : Array UInt8 :=
+def pushImage (a : Array UInt8) (img : Option ByteArray) : Array UInt8 :=
   match img with
   | none => a.push 0
   | some v => pushBytes (pushU16 (a.push 1) v.size.toUInt16) v
@@ -95,20 +95,20 @@ structure DecodedRecord where
   deriving Inhabited
 
 -- Bounds-checked reader helpers over the body span.
-private def readU8 (body : ByteArray) (pos : Nat) : Option (UInt8 × Nat) :=
+def readU8 (body : ByteArray) (pos : Nat) : Option (UInt8 × Nat) :=
   if pos + 1 > body.size then none else some (body[pos]!, pos + 1)
 
-private def readU16 (body : ByteArray) (pos : Nat) : Option (UInt16 × Nat) :=
+def readU16 (body : ByteArray) (pos : Nat) : Option (UInt16 × Nat) :=
   if pos + 2 > body.size then none else some (loadU16 body pos, pos + 2)
 
-private def readU64 (body : ByteArray) (pos : Nat) : Option (UInt64 × Nat) :=
+def readU64 (body : ByteArray) (pos : Nat) : Option (UInt64 × Nat) :=
   if pos + 8 > body.size then none else some (loadU64 body pos, pos + 8)
 
-private def readTake (body : ByteArray) (pos n : Nat) : Option (ByteArray × Nat) :=
+def readTake (body : ByteArray) (pos n : Nat) : Option (ByteArray × Nat) :=
   if pos + n > body.size then none
   else some (body.extract pos (pos + n), pos + n)
 
-private def readImage (body : ByteArray) (pos : Nat) :
+def readImage (body : ByteArray) (pos : Nat) :
     Option (Option ByteArray × Nat) := do
   let (kind, p1) ← readU8 body pos
   if kind == 0 then

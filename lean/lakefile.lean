@@ -22,6 +22,14 @@ extern_lib «jomodb-posix» pkg := do
 lean_lib JomoDB where
   roots := #[`JomoDB]
 
+/-- The formal-proof development (see TODO-PROOF.md): theorems about
+the implementation above, in `Proofs/`, rooted at `Proofs.lean`.
+Proofs are part of the default build so a `sorry` or a broken proof
+fails `lake build` like any other compile error. -/
+@[default_target]
+lean_lib Proofs where
+  roots := #[`Proofs]
+
 /-- The test-suite modules (harness + one module per C++ test
 program), claimed so the `jomodb-test` executable can import them. -/
 lean_lib JomoDBTest where

@@ -79,22 +79,22 @@ def storeU64 (img : ByteArray) (off : Nat) (v : UInt64) : ByteArray :=
   storeU32 img (off + 4) ((v >>> 32) &&& 0xFFFFFFFF).toUInt32
 
 -- Header field offsets (02 section 3.1).
-private def offType : Nat := 0
-private def offFlags : Nat := 1
-private def offLevel : Nat := 2
-private def offCellCount : Nat := 4
-private def offContentStart : Nat := 6
-private def offPageLsn : Nat := 8
-private def offRightLink : Nat := 16
-private def offHighKeyLen : Nat := 24
-private def offChecksum : Nat := 28
+def offType : Nat := 0
+def offFlags : Nat := 1
+def offLevel : Nat := 2
+def offCellCount : Nat := 4
+def offContentStart : Nat := 6
+def offPageLsn : Nat := 8
+def offRightLink : Nat := 16
+def offHighKeyLen : Nat := 24
+def offChecksum : Nat := 28
 
-private def flagInitialized : UInt8 := 1
+def flagInitialized : UInt8 := 1
 
 /-- CRC-32C of the whole page with the checksum field treated as
 zero (02 section 3.1): three spans, the field contributes four zero
 bytes. -/
-private def pageChecksum (img : ByteArray) : UInt32 :=
+def pageChecksum (img : ByteArray) : UInt32 :=
   let crc := Crc32c.fresh.updateRange img 0 offChecksum
   let crc := crc.updateRange ⟨#[0, 0, 0, 0]⟩ 0 4
   let crc := crc.updateRange img (offChecksum + 4)
@@ -113,7 +113,7 @@ structure MetaPage where
   createdWithVersion : UInt64 := 0
   deriving DecidableEq, Repr, Inhabited
 
-private def metaChecksumOff : Nat := 4084
+def metaChecksumOff : Nat := 4084
 
 /-- Writes the fields into a fresh image (fully overwritten) and
 seals the checksum (CRC-32C of bytes [0, 4084), stored at 4084). -/
