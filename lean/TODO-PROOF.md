@@ -50,6 +50,11 @@ and Ryo decides any that change the meaning of the goals.
    true reading; a phantom-free (serializable-read) reading is
    expected to be false, in which case Stage 0 must exhibit the
    counterexample execution and adopt the ANSI reading explicitly.
+   RESOLVED BY EVIDENCE (round 2, 2026-11-30): the phantom is
+   real — see the Stage 0 phantom item below for the pinned
+   counterexample execution. The ANSI reading is adopted in
+   `Proofs/Model.lean` (`TheoremA`), flagged there and here as
+   **adopted, pending Ryo's confirmation**.
 2. **Multithreading semantics.** Exclusion in the implementation
    comes from `Std.Mutex` / `Std.SharedMutex`, whose semantics sit
    outside Lean's proof system (the same situation as the JisakuDB
@@ -81,6 +86,12 @@ untouched. The remaining `private` helpers in `Page.lean`
 `insertCell`) will need the same treatment when Stage 2 reaches
 cell-level page proofs.
 
+Round 2 (2026-11-30): those five helpers in `JomoDB/Page.lean`
+(`slotsBegin`, `slotOffset`, `writeSlot`, `cellSizeAt`,
+`insertCell`) had `private` dropped for the Stage 1 cell-level
+proofs — again visibility only, verified by diff to be exactly
+those five removals, no body changes.
+
 ## Environment notes (round 1, for future proof work)
 
 - Lean core only: the package has no Batteries/Mathlib dependency.
@@ -107,30 +118,84 @@ cell-level page proofs.
 
 ## Stage 0 — Statement formalization
 
-- [ ] Operational model of execution: thread interleavings at the
+- [x] Operational model of execution: thread interleavings at the
       granularity the mutexes make atomic (each `Std.Mutex` /
       `Std.SharedMutex` critical section in Db/Tx/BufferPool/
       LogManager/LockManager code is one step); state = DbInner
       components + file contents.
-- [ ] The single platform assumption for mutex exclusion, stated
+      Round 2: `Proofs/Model.lean` — `State` (content incl.
+      uncommitted in-place writes, lock table, per-tx info, WAL
+      as a list of the implementation's own `LogRecord`s, durable
+      pair), the inductive `Step` relation with observations in
+      the `Label`s, and `Execution` (finite label lists). An
+      inductive relation was chosen over a step function because
+      Stage 6's invariant induction needs each case's
+      grant/conflict hypotheses in the constructor.
+- [x] The single platform assumption for mutex exclusion, stated
       once, with an inventory of every critical section it covers.
-- [ ] Theorem A stated precisely over the model: observable
+      Round 2: `Model.PlatformMutexAtomicity` — every realizable
+      observable trace is a model `Execution`; it is a
+      ∀-quantified antecedent of `TheoremA`, not an axiom, and no
+      definition uses it. Inventory (verified against the code,
+      recorded in the module docstring): BufferPool pool mutex +
+      per-frame shared latches; LockManager's 64 stripe mutexes;
+      LogManager append/flush mutexes; DbInner allocatorMutex,
+      closeMutex, registryMutex, rootLatch, nextTxId;
+      DiskManager walEnd.
+- [x] Theorem A stated precisely over the model: observable
       histories of committed transactions, the ANSI REPEATABLE
       READ reading (no dirty reads, no non-repeatable reads;
       phantoms permitted) — or the outcome of the phantom
       investigation below.
-- [ ] Phantom investigation: determine whether a phantom-free
+      Round 2: `Model.TheoremA` = `NoDirtyReads` (every get/scan
+      observation equals the speculative committed-prefix fold of
+      the trace: own latest write, else committed-prefix value,
+      else initial) ∧ `NoNonRepeatableReads` (two reads of one
+      key by one tx with no intervening own write agree), under
+      the `PlatformMutexAtomicity` antecedent. ANSI reading
+      adopted on the phantom evidence below — **pending Ryo's
+      confirmation**.
+- [x] Phantom investigation: determine whether a phantom-free
       reading can hold under the ScanRange locking discipline;
       if false, land the executable counterexample and record the
       decision here.
-- [ ] Theorem B stated precisely: crash = abandonment at an
+      Round 2: the phantom-free reading is FALSE. Executable
+      counterexample pinned as regression tests in
+      `Test/TxTest.lean`: `phantomInsertAppearsOnRescan` — T1
+      scans [a,d) → [a=va, c=vc]; T2 inserts the new key b and
+      commits; T1's rescan returns [a=va, b=vb, c=vc]. The
+      positive counterpart is pinned too:
+      `readKeyStableAgainstConcurrentWriter` — T2's put to a key
+      T1 has read is denied (`TxAborted`, NoWait) and T1's
+      re-read is unchanged, i.e. non-repeatable reads are
+      excluded by the same discipline. Decision: ANSI RR reading
+      adopted (see risk (1)); Theorem A's statement permits
+      phantoms by construction.
+- [x] Theorem B stated precisely: crash = abandonment at an
       arbitrary model step; durable state = file contents; the
       recovered state equals the committed-prefix state as of the
       last valid-prefix end / last checkpoint, per D18.
+      Round 2: `Model.TheoremB` — for every `Execution` and its
+      crash-point durable state satisfying `DurableStateOk`,
+      both `recover` (redo committed after-images from just past
+      the last Checkpoint in the decodable valid prefix, per-key
+      loser undo on the segment) and `recoverRebuild` (D8(b):
+      committed replay from 0 into empty content) equal
+      `committedStateFrom init (decodeValidPrefix walBytes)`,
+      where the valid prefix is computed by iterating the
+      implementation's own `decodeLogRecord`.
 - [ ] Relate the model to the code: an abstraction/refinement
       argument (or an executable interpreter over the model that
       the Db/Tx operations are shown to follow), so the theorems
       are about the implementation and not only about the model.
+      Round 2 partial: the per-operation correspondence
+      (model step ↔ Tx.lean / Recovery.lean / Open.lean path) is
+      inventoried in `Proofs/Model.lean`'s closing section, and
+      the model records its known gaps there (the commit-failure
+      path has no model step; `DurableStateOk`'s two facts are
+      stated, not yet derived from the per-page flush/WAL-rule
+      mechanics). The refinement argument itself remains open —
+      it is a Stage 5/6 obligation, not discharged here.
 
 ## Stage 1 — Codec foundations (`Proofs/Bytes.lean`, `Proofs/Crc.lean`, `Proofs/PageCodec.lean`, `Proofs/LogRecordCodec.lean`)
 
@@ -150,10 +215,19 @@ cell-level page proofs.
       append splitting) — needed by Stage 2 watermark arguments.
       Proved in round 1: `Crc32c.updateRange_split`,
       `Crc32c.update_append`, `crc32c_append`.
-- [ ] CRC-32C: the standard test vector
+- [x] CRC-32C: the standard test vector
       `crc32c "123456789" = 0xE3069283` by symbolic evaluation
       (table-entry lemmas + the fold characterization); `decide`
       cannot reduce the loop (see environment notes).
+      Round 2: proved in `Proofs/CrcVector.lean`
+      (`crc32c_test_vector`, with one-step lemmas
+      `Crc32c.update_single` / `Crc32c.updateRange_one`). The
+      blocker was the table itself: `crc32cTable` is built by
+      `Array.map` over `Array.range 256`, which does not
+      kernel-reduce; rewriting a concrete lookup symbolically
+      through the table's definition leaves `buildEntry idx`,
+      whose 8 `crcStep` iterations do reduce. Only the 9 visited
+      entries are evaluated.
 - [x] Page codec: meta page round trip
       (`decodeMetaPage (encodeMetaPage mp) = .ok mp`).
 - [x] Page codec: tree-page seal/verify round trip
@@ -163,11 +237,34 @@ cell-level page proofs.
 - [x] Page codec: `TreePage.init` accessor round trips (type,
       level, cellCount, contentStart, pageLsn, rightLink, highKey)
       under the documented precondition `highKey.size ≤ maxKeySize`.
-- [ ] Page codec: cell-level round trips (`insertLeafCell` /
+- [x] Page codec: cell-level round trips (`insertLeafCell` /
       `leafCell`, `insertInternalCell` / `internalCell`,
       `eraseCell`, `compact`) — Stage 2 will need these; requires
       de-privatizing the remaining Page helpers (see visibility
       note).
+      Round 2: proved slot-wise in `Proofs/PageCodec.lean` under
+      the invariant bundle `TreePage.CellInv` (satisfied by
+      `TreePage.init`: `cellInv_init`): `insertLeafCell_roundtrip`
+      (read-back at pos, cellCount +1, slots below pos unchanged,
+      slots above shifted by one), `insertInternalCell_roundtrip`
+      (analogous), `eraseCell_roundtrip` (cellCount −1, remaining
+      sequence = old sequence with element pos dropped). Scope
+      limits, stated plainly: (i) inserts are proved for the
+      no-compaction branch of `insertCell` (the insert fits the
+      current free gap), with key/value sizes < 65536 (the u16
+      length fields); (ii) `compact` is proved only for
+      `cellCount ≤ 1` (`compact_roundtrip_le_one`) — the general
+      case's loop state (accumulating offsets array + scratch
+      page) made the induction disproportionate this round; see
+      the follow-up item below. FALSE as stated, per the
+      falsification protocol: the UNRESTRICTED insert round trip
+      — `insertLeafCell` can return `none`; executable
+      counterexample proved as `insertLeafCell_oversize_none`
+      (a 5000-byte value into the empty init leaf page).
+- [ ] Page codec: `compact` round trip for general `cellCount`,
+      and the compact-first branch of `insertCell` (gap too
+      small but `fits` after compaction) — the two scope limits
+      of the round-2 cell proofs, owed to Stage 2.
 - [x] LogRecord codec: exact round-trip characterization
       (`decodeLogRecord (encodeLogRecord r) = .ok ⟨normalize r, _⟩`
       under the per-type well-formedness conditions), where
@@ -182,11 +279,18 @@ cell-level page proofs.
       `Proofs/LogRecordCodec.lean`.
 - [x] LogRecord codec: identity on canonical records
       (non-carried fields already default).
-- [ ] LogRecord codec: converse — every byte string `decodeLogRecord`
+- [x] LogRecord codec: converse — every byte string `decodeLogRecord`
       accepts is the encoding of its decoded record (prefix form:
       `encodeLogRecord d.record = bs.extract 0 d.totalLength`).
       Needed by Stage 5 (the valid prefix consists of genuine
       records).
+      Round 2: proved as `encodeLogRecord_of_decode` in
+      `Proofs/LogRecordCodec.lean`. No false class: every
+      accepted class re-encodes exactly (Checkpoint bodies are
+      exactly 8 bytes, Commit/Abort bodies empty, Update bodies
+      parse exactly to their end, image flags are 0/1, and the
+      stored total is a u32 load's `toNat`, hence < 2^32, so the
+      re-encoded length field cannot truncate).
 
 ## Stage 2 — Storage foundations
 
@@ -234,6 +338,12 @@ cell-level page proofs.
 - [ ] Every public Tx path is covered by the audit — no path
       reads or writes without the discipline above (check_usable
       ordering, poisoned-Db behaviour included).
+- [ ] Put's per-operation leaf-limit rejection path: the check
+      runs after the exclusive lock is taken and the before-image
+      read, leaving the tx active and holding X with nothing
+      logged (noted in Proofs/Model.lean's Step docstring during
+      the round-2 review); audit its exact lock/write-set state
+      against the model.
 
 ## Stage 5 — Theorem B assembly (crash recovery)
 
@@ -285,3 +395,15 @@ cell-level page proofs.
   `[propext, Classical.choice, Quot.sound]` — no `sorryAx`, no
   native-code axiom. Full `lake build` green; test suite
   unchanged at 1,281,111 checks / 0 failures.
+- Round 2 (2026-11-30): audit extended to 31 theorems — the 10
+  additions (`crc32c_test_vector`, `Crc32c.update_single`,
+  `Crc32c.updateRange_one`, `TreePage.cellInv_init`,
+  `insertLeafCell_roundtrip`, `insertInternalCell_roundtrip`,
+  `eraseCell_roundtrip`, `compact_roundtrip_le_one`,
+  `insertLeafCell_oversize_none`, `encodeLogRecord_of_decode`)
+  each depend on exactly `[propext, Classical.choice,
+  Quot.sound]`; the 21 round-1 entries are unchanged. Full
+  `lake build` green (incl. the new `Proofs/Model.lean` Stage 0
+  definitions — definitions only, nothing to audit); test suite
+  at 1,281,142 checks / 0 failures (+31 from the two pinned
+  phantom regression tests in `Test/TxTest.lean`).

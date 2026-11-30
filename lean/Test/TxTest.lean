@@ -584,6 +584,81 @@ def manyKeysWithSmallPool (h : Harness) : IO Unit := do
   checkOk h (← db2.shutdown) "many: shutdown 2"
   cleanup (← scratchPath "many")
 
+/-- Phantom investigation (proof project, Stage 0): scanRange
+takes a shared lock only on each key it actually returns (F4),
+so a concurrent transaction can insert a NEW key inside the
+scanned range and commit, and the key then appears in the
+first transaction's re-scan — the phantom is REAL under this
+locking discipline (ANSI REPEATABLE READ permits phantoms;
+nothing here claims serializable range protection). This test
+pins the observed behavior exactly. -/
+def phantomInsertAppearsOnRescan (h : Harness) : IO Unit := do
+  let db ← openFresh h "phantom"
+  commitKv h db "a" "va"
+  commitKv h db "c" "vc"
+  match ← db.begin with
+  | .error e => check h false s!"phantom: begin t1 ({e.error})"
+  | .ok t1 =>
+    match ← t1.scanRange (bytesOf "a") (bytesOf "d") with
+    | .error e => check h false s!"phantom: r1 ok ({e.error})"
+    | .ok r1 =>
+      checkEq h r1.size 2 "phantom: r1 size"
+      if r1.size == 2 then
+        checkBytes h r1[0]!.key (bytesOf "a") "phantom: r1[0] key"
+        checkBytes h r1[0]!.value (bytesOf "va")
+          "phantom: r1[0] value"
+        checkBytes h r1[1]!.key (bytesOf "c") "phantom: r1[1] key"
+        checkBytes h r1[1]!.value (bytesOf "vc")
+          "phantom: r1[1] value"
+    -- T2 inserts the previously absent "b", inside T1's range.
+    -- T1 holds shared locks on "a" and "c" only, so the insert
+    -- conflicts with nothing and commits.
+    match ← db.begin with
+    | .error e => check h false s!"phantom: begin t2 ({e.error})"
+    | .ok t2 =>
+      checkOk h (← t2.put (bytesOf "b") (bytesOf "vb"))
+        "phantom: t2 put b"
+      checkOk h (← t2.commit) "phantom: t2 commit"
+    -- The re-scan sees the phantom: "b" appears between the
+    -- keys T1 already read.
+    match ← t1.scanRange (bytesOf "a") (bytesOf "d") with
+    | .error e => check h false s!"phantom: r2 ok ({e.error})"
+    | .ok r2 =>
+      checkEq h r2.size 3 "phantom: r2 size (phantom b appears)"
+      if r2.size == 3 then
+        checkBytes h r2[0]!.key (bytesOf "a") "phantom: r2[0] key"
+        checkBytes h r2[1]!.key (bytesOf "b") "phantom: r2[1] key"
+        checkBytes h r2[1]!.value (bytesOf "vb")
+          "phantom: r2[1] value"
+        checkBytes h r2[2]!.key (bytesOf "c") "phantom: r2[2] key"
+    checkOk h (← t1.rollback) "phantom: t1 rollback"
+  checkOk h (← db.shutdown) "phantom: shutdown"
+
+/-- Non-repeatable-read counterpart to the phantom test: a key
+that was actually read (shared lock held) cannot be changed
+by a concurrent writer — the writer's exclusive request is
+denied no-wait and its transaction is force-aborted, so the
+reader re-reads the same value. Pins the observed behavior. -/
+def readKeyStableAgainstConcurrentWriter (h : Harness) :
+    IO Unit := do
+  let db ← openFresh h "nrr"
+  commitKv h db "a" "va"
+  commitKv h db "c" "vc"
+  match ← db.begin with
+  | .error e => check h false s!"nrr: begin t1 ({e.error})"
+  | .ok t1 =>
+    check h ((← getOpt h t1 "a") == some "va") "nrr: v1 is va"
+    match ← db.begin with
+    | .error e => check h false s!"nrr: begin t2 ({e.error})"
+    | .ok t2 =>
+      checkErr h (← t2.put (bytesOf "a") (bytesOf "changed"))
+        .TxAborted "nrr: t2 put on read key aborts"
+    check h ((← getOpt h t1 "a") == some "va") "nrr: v2 still va"
+    checkOk h (← t1.rollback) "nrr: t1 rollback"
+  check h ((← committedGet h db "a") == some "va")
+    "nrr: a still va after"
+  checkOk h (← db.shutdown) "nrr: shutdown"
+
 def run (h : Harness) : IO Unit := do
   basicCommitAndReopen h
   ownWritesVisibleAndEmptyValue h
@@ -599,5 +674,7 @@ def run (h : Harness) : IO Unit := do
   closedDbAnswers h
   walFailurePoisonsDb h
   manyKeysWithSmallPool h
+  phantomInsertAppearsOnRescan h
+  readKeyStableAgainstConcurrentWriter h
 
 end Test.TxTest

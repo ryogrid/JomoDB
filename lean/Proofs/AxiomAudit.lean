@@ -8,6 +8,7 @@ TODO-PROOF.md. See the "Axiom audit log" there.
 -/
 import Proofs.Bytes
 import Proofs.Crc
+import Proofs.CrcVector
 import Proofs.PageCodec
 import Proofs.LogRecordCodec
 
@@ -40,3 +41,22 @@ import Proofs.LogRecordCodec
 -- identity on canonical records.
 #print axioms JomoDB.Proofs.decode_encode
 #print axioms JomoDB.Proofs.decode_encode_of_canonical
+
+-- Round 2 additions.
+-- CRC-32C: the standard test vector and its one-step lemmas.
+#print axioms JomoDB.Proofs.crc32c_test_vector
+#print axioms JomoDB.Proofs.Crc32c.update_single
+#print axioms JomoDB.Proofs.Crc32c.updateRange_one
+
+-- Page codec: cell-level round trips (insert/erase/compact),
+-- the invariant bundle, and the oversize counterexample.
+#print axioms JomoDB.Proofs.TreePage.cellInv_init
+#print axioms JomoDB.Proofs.insertLeafCell_roundtrip
+#print axioms JomoDB.Proofs.insertInternalCell_roundtrip
+#print axioms JomoDB.Proofs.eraseCell_roundtrip
+#print axioms JomoDB.Proofs.compact_roundtrip_le_one
+#print axioms JomoDB.Proofs.insertLeafCell_oversize_none
+
+-- LogRecord codec: the decode converse (every accepted byte
+-- string is the encoding of its decoded record, prefix form).
+#print axioms JomoDB.Proofs.encodeLogRecord_of_decode

@@ -230,7 +230,7 @@ def highKeyLength (img : ByteArray) : Nat :=
 def highKey (img : ByteArray) : ByteArray :=
   img.extract headerSize (headerSize + highKeyLength img)
 
-private def slotsBegin (img : ByteArray) : Nat :=
+def slotsBegin (img : ByteArray) : Nat :=
   headerSize + highKeyLength img
 
 /-- The free gap between the end of the slot array and
@@ -238,14 +238,14 @@ content_start. Holes left by erased cells are not included. -/
 def freeSpace (img : ByteArray) : Nat :=
   contentStart img - (slotsBegin img + slotSize * cellCount img)
 
-private def slotOffset (img : ByteArray) (slot : Nat) : Nat :=
+def slotOffset (img : ByteArray) (slot : Nat) : Nat :=
   (loadU16 img (slotsBegin img + slotSize * slot)).toNat
 
-private def writeSlot (img : PageImage) (slot : Nat) (offset : Nat) :
+def writeSlot (img : PageImage) (slot : Nat) (offset : Nat) :
     PageImage :=
   storeU16 img (slotsBegin img + slotSize * slot) offset.toUInt16
 
-private def cellSizeAt (img : ByteArray) (offset : Nat) : Nat :=
+def cellSizeAt (img : ByteArray) (offset : Nat) : Nat :=
   let k := (loadU16 img offset).toNat
   if type img == .leaf then
     let v := (loadU16 img (offset + 2)).toNat
@@ -320,7 +320,7 @@ def compact (img : PageImage) : PageImage := Id.run do
   out := storeU16 out offContentStart write.toUInt16
   return out
 
-private def insertCell (img : PageImage) (pos : Nat)
+def insertCell (img : PageImage) (pos : Nat)
     (content : ByteArray) : Option PageImage := Id.run do
   let mut img := img
   if content.size + slotSize > freeSpace img then

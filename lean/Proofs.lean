@@ -13,6 +13,8 @@ theorems at build time.
 -/
 import Proofs.Bytes
 import Proofs.Crc
+import Proofs.CrcVector
 import Proofs.PageCodec
 import Proofs.LogRecordCodec
+import Proofs.Model
 import Proofs.AxiomAudit

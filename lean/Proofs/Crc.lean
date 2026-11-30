@@ -7,8 +7,10 @@ namespace JomoDB.Proofs
 CRC-32C facts: `Crc32c.updateRange` depends only on the bytes it
 reads, and feeding a concatenation equals feeding the parts in
 sequence. Proved by unfolding the range loop into a `List.foldl`
-over `List.range` and inducting on the range. No numeric test
-vector is attempted (`crc32c` does not kernel-reduce).
+over `List.range` and inducting on the range. The numeric test
+vector lives in `Proofs/CrcVector.lean` (proved symbolically:
+`crc32c` does not kernel-reduce as a whole, but its table lookups
+do after rewriting through the table's definition).
 -/
 
 /-- Loop characterization of `Crc32c.updateRange`: the state after
