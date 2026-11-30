@@ -191,6 +191,9 @@ Key design points:
   file descriptors (`::pread` / `::pwrite` / `::fsync`) behind the
   disk manager.
 
+## Implementation Overview
+- [deepwiki of JomoDB](https://deepwiki.com/ryogrid/JomoDB)
+
 ## REPL client
 
 `jomodb-cli <dbfile>` opens (or creates) a database and starts a
