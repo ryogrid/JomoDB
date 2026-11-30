@@ -13,10 +13,14 @@ import Proofs.PageCodec
 import Proofs.LogRecordCodec
 import Proofs.TreeInv
 import Proofs.TreeCorrect
+import Proofs.KeyOrder
+import Proofs.TreeFacts
 import Proofs.TreeCorrectSplit
 import Proofs.TreeCorrectScan
+import Proofs.TreePreserve
 import Proofs.LsnWal
 import Proofs.RecoveryFacts
+import Proofs.LockManager
 
 -- Bytes: split/join identities and load/store round trips.
 #print axioms JomoDB.Proofs.u16_split_join
@@ -140,3 +144,78 @@ import Proofs.RecoveryFacts
 #print axioms JomoDB.Proofs.absScan_before_start
 #print axioms JomoDB.Proofs.absScan_after_end
 #print axioms JomoDB.Proofs.absScan_sorted
+
+-- Round 4 additions.
+-- compareBytes order characterisation (Cluster B): the
+-- LinOrder package for ByteArray and its bridge to lexCmp.
+#print axioms JomoDB.Proofs.compareLinOrder
+#print axioms JomoDB.Proofs.compareBytes_eq_lexCmp
+#print axioms JomoDB.Proofs.compareBytes_self
+#print axioms JomoDB.Proofs.compareBytes_neg
+#print axioms JomoDB.Proofs.compareBytes_eq_zero_iff
+#print axioms JomoDB.Proofs.compareBytes_le_trans
+#print axioms JomoDB.Proofs.keyLt_compareLinOrder
+#print axioms JomoDB.Proofs.keyLe_compareLinOrder
+
+-- InTree/AbsTree basic facts (Cluster F), including the
+-- singleton falsification counterexample.
+#print axioms JomoDB.Proofs.inTree_children
+#print axioms JomoDB.Proofs.inTree_child_inv
+#print axioms JomoDB.Proofs.inTree_succ_iff
+#print axioms JomoDB.Proofs.intree_level
+#print axioms JomoDB.Proofs.intree_level_of_treeInv
+#print axioms JomoDB.Proofs.intree_level_child
+#print axioms JomoDB.Proofs.singletonCounterexample_not_treeInv
+#print axioms JomoDB.Proofs.treeInv_singleton
+
+-- Split page-image composition assemblies (Cluster C).
+#print axioms JomoDB.Proofs.buildLeafImage_eq_buildFinal
+#print axioms JomoDB.Proofs.leafSeq_buildLeafImage
+#print axioms JomoDB.Proofs.pageLocalInv_buildLeafImage
+#print axioms JomoDB.Proofs.pageLocalInv_buildLeafImage_some
+#print axioms JomoDB.Proofs.splitLeaf_page_postconditions
+
+-- Scan window/decomposition forms (Cluster E remainders).
+#print axioms JomoDB.Proofs.mem_flatten_take_mono
+#print axioms JomoDB.Proofs.locateLeaf_mono
+#print axioms JomoDB.Proofs.list_window
+#print axioms JomoDB.Proofs.absScan_window
+#print axioms JomoDB.Proofs.absScan_decomp_single
+#print axioms JomoDB.Proofs.absScan_decomp
+#print axioms JomoDB.Proofs.filter_lt_eq_takeWhile
+#print axioms JomoDB.Proofs.filter_ge_eq_dropWhile
+#print axioms JomoDB.Proofs.filter_scanPred
+#print axioms JomoDB.Proofs.absScan_start_leaf
+#print axioms JomoDB.Proofs.absScan_end_leaf
+
+-- Tree-wide preservation over AbsTree (Cluster A): the
+-- leafChain characterisation and its proved components, the
+-- located erase/insert preservation, the split-link step to
+-- TreeInvMid, and the root split in TreeInvWeak form (with
+-- the strong form's falsification).
+#print axioms JomoDB.Proofs.treeInv_leafChain_def
+#print axioms JomoDB.Proofs.leafChain_leaf_sorted
+#print axioms JomoDB.Proofs.keyLt_of_rightLink_step
+#print axioms JomoDB.Proofs.treeInv_absErase
+#print axioms JomoDB.Proofs.treeInv_absInsert_noSplit
+#print axioms JomoDB.Proofs.treeInv_split_link
+#print axioms JomoDB.Proofs.treeInv_to_weak
+#print axioms JomoDB.Proofs.treeInv_root_split
+#print axioms JomoDB.Proofs.treeInv_root_split_not_strong
+#print axioms JomoDB.Proofs.pageLocalInv_insertInternalCell
+
+-- Lock-manager foundations (Stage 3): the tryAcquire pure
+-- core and its agreement with the model, conflict exclusion
+-- over reachable states, hold-to-end, stripe facts.
+#print axioms JomoDB.Proofs.acquireTable_granted_iff
+#print axioms JomoDB.Proofs.acquireTable_eq_lockAcquire
+#print axioms JomoDB.Proofs.acquireTable_denied
+#print axioms JomoDB.Proofs.acquireTable_point_update
+#print axioms JomoDB.Proofs.stripeIndex_lt
+#print axioms JomoDB.Proofs.conflictFree_empty
+#print axioms JomoDB.Proofs.conflictFree_lockAcquire
+#print axioms JomoDB.Proofs.conflictFree_lockReleaseAll
+#print axioms JomoDB.Proofs.reachable_conflictFree
+#print axioms JomoDB.Proofs.lockReleaseAll_other
+#print axioms JomoDB.Proofs.lockReleaseAll_self
+#print axioms JomoDB.Proofs.holder_persists

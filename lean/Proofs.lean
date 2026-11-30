@@ -19,8 +19,12 @@ import Proofs.LogRecordCodec
 import Proofs.Model
 import Proofs.TreeInv
 import Proofs.TreeCorrect
+import Proofs.KeyOrder
+import Proofs.TreeFacts
 import Proofs.TreeCorrectSplit
 import Proofs.TreeCorrectScan
+import Proofs.TreePreserve
 import Proofs.LsnWal
 import Proofs.RecoveryFacts
+import Proofs.LockManager
 import Proofs.AxiomAudit

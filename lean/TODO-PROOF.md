@@ -102,6 +102,11 @@ had already de-privatized. (One non-removal recorded in
 over the expression `maxTxIdOf recs + 1` it is applied to,
 not over `freshMeta` itself.)
 
+Round 4 (2026-11-30): no `private` removals in any
+implementation file — verified by diffing every worker copy
+against the pre-round tree: the only changed files are the
+six proof modules listed in the audit log below.
+
 ## Environment notes (round 1, for future proof work)
 
 - Lean core only: the package has no Batteries/Mathlib dependency.
@@ -468,6 +473,44 @@ not over `freshMeta` itself.)
       (slot 0 is the child pointer); the theorems carry
       `1 ≤ pos`, the only calling pattern. No implementation
       invariant I1–I4 as coded was falsified.
+      Round 4 (2026-11-30): Cluster F's basic facts proved
+      (`Proofs/TreeFacts.lean`: `inTree_children` forward +
+      inversion, `intree_level`, and `treeInv_singleton` in
+      corrected form — see the Cluster F remainder item for
+      its falsification). Cluster A is PARTIALLY assembled in
+      `Proofs/TreePreserve.lean`: the owed definitions
+      (`AbsTree.update`, fuelled `AbsTree.dfsLeaves`,
+      `AbsTree.leafChain`), `treeInv_leafChain_def`,
+      `treeInv_absErase` and `treeInv_absInsert_noSplit`
+      (located erase / no-split insert preserve `TreeInv`),
+      the split-link step `treeInv_split_link` into the
+      weakened intermediate invariant `TreeInvMid`, the
+      page-level posting component
+      `pageLocalInv_insertInternalCell`, and the root split
+      `treeInv_root_split` — the last in `TreeInvWeak` form
+      (leaf-root case), for the reason flagged next. Still
+      open: `treeInv_leafChain_chainInv` (FALSIFIED over
+      `TreeInv` as defined — see the Cluster A remainder
+      item) and `treeInv_split_post` step (ii) (exact
+      signature fixed there, targeting `TreeInvWeak`).
+      DEFINITION ISSUE FLAGGED FOR RYO: `TreeInv.i3_link`
+      (Round 3, `Proofs/TreeInv.lean`) demands the right-link
+      target be `InTree` at the source's routed HIGH bound,
+      but the checker (`Test/TreeChecker.lean`) verifies only
+      successor LOW = source highKey plus chain = DFS order —
+      and indeed the strong clause already fails for an
+      ordinary two-leaf tree (the target's own routed high
+      is `none`, not the source's high — the next-separator
+      case needs ≥ 3 leaves on the level), and is
+      falsified by proof for the root-split case
+      (`treeInv_root_split_not_strong`). The checker-faithful
+      clause is the existential form used by `TreeInvWeak`
+      (`∃ high₂, InTree t id₂ (some (highKey …)) high₂ depth
+      ∧ level eq`). Round 4 did NOT edit `TreeInv.lean`:
+      whether to redefine `TreeInv.i3_link` to the
+      checker-faithful form (and re-prove the preservation
+      items against the corrected predicate) is Ryo's
+      decision. The checkbox stays open.
 - [ ] B-link search/insert/delete correctness against a finite-map
       model (move-right, split posting, no merge on delete).
       Round 3, PARTIAL: (a) the move-right search lemma is
@@ -485,6 +528,17 @@ not over `freshMeta` itself.)
       the `compareBytes` instantiation of the order package is
       Cluster B below; scan/range semantics are Cluster E
       below (partly proved in `Proofs/TreeCorrectScan.lean`).
+      Round 4 (2026-11-30): the (b)-level debts are now
+      discharged — Cluster B landed (`Proofs/KeyOrder.lean`:
+      `compareBytes` IS the lexicographic linear order;
+      `compareLinOrder` instantiates the `LinOrder` package
+      at `ByteArray`, so § MoveRight / § ChainOps now apply
+      to real keys), Cluster C's page-image assemblies landed
+      (see its remainder item), and Cluster E is complete in
+      full (see its remainder item). What remains of this
+      item is exactly (c): the IO-level refinement, Cluster D
+      below, whose items carry per-item justifications. The
+      checkbox stays open for (c).
 
 ### Stage 2 remainder items (Round 3 snapshot, 2026-11-30)
 
@@ -524,7 +578,92 @@ proving, as the inventory notes.
       order, and its flatten is the tree's finite-map
       content). The Cluster A worker produced no output before
       the round-3 snapshot; all six items are untouched.
-- [ ] Cluster B — `compareBytes` order characterisation (the
+      Round 4 (2026-11-30), in `Proofs/TreePreserve.lean`
+      (2,491 lines) — per sub-item:
+      * Definitions: DONE — `AbsTree.update` as specified;
+        `AbsTree.dfsLeaves` (fuelled DFS; fuel = root level
+        suffices by `i4_levels`) and `AbsTree.leafChain` over
+        it; also `AbsTree.installRootTree`.
+      * `treeInv_leafChain_def`: PROVED (both membership
+        directions against `InTree` at leaf type, plus the
+        flatten characterisation), via a relativized
+        `SubTree` reachability with `dfsLeaves_sound` /
+        `subTree_dfsLeaves`.
+      * `treeInv_absErase`: PROVED in the fixed located form
+        (located leaf + valid position; no further side
+        conditions).
+      * `treeInv_absInsert_noSplit`: PROVED in the fixed
+        located form (PageCodec roundtrip hypotheses,
+        neighbour-key conditions, the inserted key in the
+        leaf's routed range for every derivation, and the key
+        absent from every `InTree` leaf).
+      * `treeInv_leafChain_chainInv`: FALSIFIED over
+        `TreeInv` as defined, per the falsification protocol.
+        `i2_range` constrains leaf keys only against routed
+        bounds; nothing constrains a separator against its
+        page's own routed range when the neighbouring subtree
+        is keyless, so a `TreeInv` tree can have leaf chain
+        `[[90], [], [5], []]` (counterexample shape documented
+        in `TreePreserve.lean`'s header: root `Q` internal
+        level 2 with internal children `P`, `R` at level 1;
+        `P`'s leaves `{90}`, `{}` under separator `[95]`,
+        `R`'s leaves `{5}`, `{}` under separator `[10]`, and
+        `Q`'s separator `[3]`; hand-checked against every
+        `TreeInv` field; not machine-built). Strongest
+        true components PROVED: `leafChain_leaf_sorted`
+        (every leaf of the chain is internally `KeyLt`-sorted)
+        and `keyLt_of_rightLink_step` (keys strictly increase
+        along one right-link step, under explicit
+        LinOrder-agreement hypotheses). The full claim needs
+        an invariant `TreeInv` does not state — separator keys
+        within the page's routed range (the "internal form"
+        of I2) — plus Cluster B's transitivity to assemble
+        the steps; whether to add that field to `TreeInv` is
+        Ryo's decision (see the item-5 flag). NOT checked.
+      * `treeInv_split_post`: step (i) PROVED —
+        `treeInv_split_link` into the weakened intermediate
+        invariant `TreeInvMid` (defined there: `TreeInv` with
+        `i2_high`/`i3_end` exempting the split source,
+        `i3_link` for the source replaced by the explicit
+        (src, sib) facts, the sibling's fields carried
+        explicitly; the sibling range's lower bound in the
+        honest disjunction form). The split's page-image
+        postconditions are hypotheses (Cluster C's
+        `splitLeaf_page_postconditions` supplies them).
+        Step (ii) NOT proved: its strong form is FALSE for
+        the same `i3_link` reason as `treeInv_root_split`
+        below; the page-level component is PROVED
+        (`pageLocalInv_insertInternalCell`, full `PageLocalInv`
+        preservation for a no-compaction `insertInternalCell`
+        at slot ≥ 1). The remaining theorem's exact signature
+        is FIXED (statement settled, proof not assembled;
+        conclusion `TreeInvWeak (t₂.update par parImg')`,
+        hypotheses: `TreeInvMid t₂ src sib splitKey`, the
+        located parent at slot with
+        `(internalCell (t₂.imgOf par) (slot-1)).child = src`,
+        the `insertInternalCell` roundtrip hypotheses,
+        separator-neighbour conditions, and the unique-parent
+        factorisation `hsrcpar`); the two remaining
+        obligations are a decomposition lemma for derivations
+        in the updated tree and its forward mirror for `i3`
+        targets. The fixed signature is recorded here, in
+        this Cluster A note. NOT checked.
+      * `treeInv_root_split`: the strong form is FALSIFIED BY
+        PROOF — `treeInv_root_split_not_strong` (after
+        installRoot, the sibling's only derivation has routed
+        high `none`, while `i3_link` for the source demands
+        it at `some splitKey`). PROVED in the strongest true
+        form: `treeInv_root_split` into `TreeInvWeak`
+        (leaf-root case; `TreeInvWeak` = `TreeInv` with
+        `i3_link` weakened to the checker-faithful
+        `∃ high₂` form; `treeInv_to_weak` proved). The
+        internal-root case was not attempted. NOT checked as
+        originally sketched (the sketch named `TreeInv`).
+      The Cluster A checkbox stays open: two sub-items are
+      falsified as sketched (with strongest true forms
+      proved), one step remains unproved with its exact
+      signature fixed.
+- [x] Cluster B — `compareBytes` order characterisation (the
       order debt: everything in `TreeCorrect` is over an
       abstract `LinOrder`; `TreeInv` uses `KeyLt`/`KeyLe` from
       `compareBytes` directly). Statements:
@@ -537,7 +676,21 @@ proving, as the inventory notes.
       KeyLe a b ↔ compareLinOrder.le a b`.
       The Cluster B worker produced no output before the
       snapshot; all three items are untouched.
-- [ ] Cluster C remainders — split page-image composition.
+      Round 4 (2026-11-30): DONE in `Proofs/KeyOrder.lean`.
+      Route: the loop is characterised by an early-exit scan
+      state (`scanRes`), bridged to a list lexicographic
+      comparison (`compareBytes_eq_lexCmp :
+      compareBytes a b = lexCmp a.data.toList b.data.toList`),
+      and the order theory is proved on `lexCmp` and
+      transported (`compareBytes_self`, `compareBytes_neg`,
+      `compareBytes_eq_zero_iff`, `compareBytes_le_trans`).
+      `compareLinOrder` carries all field proofs; the two iff
+      lemmas are `Iff.rfl` by construction. No false claim
+      encountered: `compareBytes` as implemented is a linear
+      order. The order debt is discharged — § MoveRight /
+      § ChainOps of `TreeCorrect` now instantiate at
+      `ByteArray`.
+- [x] Cluster C remainders — split page-image composition.
       Proved infrastructure is in
       `Proofs/TreeCorrectSplit.lean` (`BuildOk`/`StepOk` step
       predicates for `Tree.buildLeafImage`'s loop;
@@ -564,7 +717,24 @@ proving, as the inventory notes.
       y.1` until Cluster B supplies `KeyLe` reflexivity). The
       fourth Cluster C item (compact-first round trips) is
       discharged by PageCodec (Stage 1 item above).
-- [ ] Cluster F remainders — `InTree`/`AbsTree` basic facts
+      Round 4 (2026-11-30): DONE — all three assemblies are
+      proved in `Proofs/TreeCorrectSplit.lean`:
+      `buildLeafImage_eq_buildFinal` (the implementation's
+      loop equals the deterministic `buildFinal` iterate
+      under `BuildOk`; the bridge is a proved `forIn`
+      congruence, since the two step functions elaborate to
+      different auxiliaries) and `leafSeq_buildLeafImage`;
+      `pageLocalInv_buildLeafImage` (plus the `some`-form
+      `pageLocalInv_buildLeafImage_some`);
+      `splitLeaf_page_postconditions` (a 14-way conjunction
+      over exactly `splitLeaf`'s two `buildLeafImage` calls:
+      both sequence identities, high keys and right links as
+      assigned, range facts on both sides, `PageLocalInv`
+      for both pages; the right page's lower bound kept in
+      the disjunction form — with Cluster B now landed, the
+      `KeyLe` strengthening is available as future cleanup,
+      not needed by any consumer yet). No falsifications.
+- [x] Cluster F remainders — `InTree`/`AbsTree` basic facts
       (the fourth item, `treeInv_leafChain_def`, is listed
       under Cluster A): `inTree_children` — SCHEMATIC (a
       reachable internal page's j-th child is `InTree` at
@@ -579,7 +749,27 @@ proving, as the inventory notes.
       is not too strong — a root leaf's highKey must be empty,
       which `PageLocalInv` alone may not give). The Cluster F
       worker produced no output before the snapshot.
-- [ ] Cluster E remainders — scan/range semantics.
+      Round 4 (2026-11-30): DONE in `Proofs/TreeFacts.lean`.
+      `inTree_children` proved in forward and inversion forms
+      (plus `inTree_succ_iff`); `intree_level` proved from
+      the bare `i4_levels` hypothesis (plus the `TreeInv`
+      wrapper and the child corollary `intree_level_child`).
+      `treeInv_singleton`: the frozen signature is FALSE as
+      stated, per the falsification protocol —
+      `PageLocalInv` gives neither missing fact, and the
+      counterexample is machine-checked:
+      `singletonCounterexample_localInv` /
+      `singletonCounterexample_type` (the image
+      `TreePage.init .leaf 0 ⟨#[0]⟩` satisfies the frozen
+      hypotheses) with `singletonCounterexample_not_treeInv`
+      (its stored high key `⟨#[0]⟩` violates `i2_high` at the
+      root). Strongest true form PROVED as
+      `treeInv_singleton` with the two added hypotheses
+      `(TreePage.highKey img).isEmpty = true` (witnessed
+      necessary by the counterexample) and
+      `TreePage.rightLink img = 0` (exactly what `i3_end`
+      demands).
+- [x] Cluster E remainders — scan/range semantics.
       Proved in `Proofs/TreeCorrectScan.lean`: `absScan`
       (definition), `absScan_eq`, `absScan_leafwise`,
       `absScan_append`, `absScan_singleton`,
@@ -631,6 +821,16 @@ proving, as the inventory notes.
       (fun e => o.ltB e.1 hi)` (with `p` and the located-leaf
       getElem terms as in the parked draft, recorded in full
       in the round-3 working copy's original file).
+      Round 4 (2026-11-30): DONE — all eleven statements are
+      proved in `Proofs/TreeCorrectScan.lean` with the exact
+      frozen signatures above (no hypothesis changes, no
+      falsifications), mined from the round-3 draft with its
+      defects fixed (the two `conv_lhs` uses replaced;
+      `if_pos`/`if_neg` applied to the condition proofs
+      directly; `List.filter_filter`'s predicate order
+      handled by `filter_congr` + `Bool.and_comm`; the
+      window assembly's association corrected). Cluster E is
+      complete in full.
 - [ ] Cluster D — IO-level refinement (the Stage 5/6
       boundary; deliberately schematic, listed so the boundary
       is explicit): `leafLowerBound_eq` (`Tree.leafLowerBound`'s
@@ -646,18 +846,82 @@ proving, as the inventory notes.
       refinement definitions, which do not exist yet; depends
       on Clusters A, B, C, E landing first (or being assumed
       as hypotheses).
+      Round 4 (2026-11-30): NOT attempted — left unchecked
+      for Stage 5/6, with per-item justification now that
+      Clusters A, B, C, E have landed:
+      `leafLowerBound_eq` — the function is pure, but the
+      statement's content (the sorted position in `leafSeq`)
+      only becomes a theorem about the implementation when
+      composed with the descent that consumes it, and its
+      binary-search invariant needs Cluster B's order theory
+      (landed this round) composed with `locateLoop`'s
+      latch-coupled IO — that composition is the refinement,
+      not a page-level fact; `locateLoop_spec` —
+      `Tree.locateLoop` is a `partial def` over IO with latch
+      coupling, so its statement needs the execution/refinement
+      relation Stage 5/6 builds; `absTree_of_pool` — needs a
+      definition of pool-state abstraction (resident frames
+      ↔ `AbsTree`) that does not exist yet; `tree_ops_model`
+      — the composition of all of the above with the IO
+      operations, definitionally downstream of the other
+      three.
 
 ## Stage 3 — Lock-manager foundations
 
-- [ ] Stripe state machine: per-key conflict exclusion (two
+- [x] Stripe state machine: per-key conflict exclusion (two
       holders of conflicting modes on one key is impossible),
       derived from the 64-stripe FNV-1a table in LockManager.lean.
-- [ ] NoWait semantics: a conflicting request fails immediately
+      Round 4 (2026-11-30): DONE in `Proofs/LockManager.lean`.
+      `acquireCore`/`acquireTable` are the branch-for-branch
+      pure core of `LockManager.tryAcquire` over the model's
+      `LockTable` (Proofs/Model.lean); `ConflictFree` (no two
+      distinct-tx holders of one key with a conflicting mode
+      pair) holds of the empty table and is preserved by
+      `lockAcquire`/`lockReleaseAll`, hence of every state
+      reachable under the `LockStep` step system
+      (`reachable_conflictFree`). Striping side:
+      `stripeIndex_lt` (every key lands in one of the 64
+      stripes; the hash value is never inspected) and
+      `acquireTable_point_update` (an acquire touches only
+      its own key's holder list); the header records the
+      correspondence — all operations on one key go through
+      the single stripe `stripeIndex k`, whose mutex is the
+      serialisation the platform assumption covers.
+- [x] NoWait semantics: a conflicting request fails immediately
       (returns denial) rather than blocking, in the state machine.
-- [ ] Locks are released only at transaction end (commit/abort
+      Round 4: DONE — `acquireTable_granted_iff` (granted iff
+      `Model.canAcquire` passes: the state machine has no
+      third outcome), `acquireTable_eq_lockAcquire` (success
+      is exactly the model's acquire, in-place S→X upgrade
+      and no-downgrade included) and `acquireTable_denied`
+      (denial returns the table UNCHANGED). The pure core is
+      a total function — there is no blocking outcome to
+      model. This also upgrades Round 2's reviewed
+      correspondence between `canAcquire`/`lockAcquire` and
+      the code to a proved one; no discrepancy was found in
+      any corner.
+- [x] Locks are released only at transaction end (commit/abort
       paths), never mid-transaction.
-- [ ] Fairness/liveness is out of scope for Theorems A/B; note
+      Round 4: DONE — `holder_persists` over
+      `LockReachNoRelease tx` traces (acquires by anyone,
+      releaseAll only by other transactions): a transaction's
+      holder entries are never removed except by its own
+      releaseAll; `lockReleaseAll_other` (another tx's
+      release leaves tx's entries membership-identical) and
+      `lockReleaseAll_self` (after its own releaseAll the tx
+      holds nothing). The header records the call-site
+      correspondence: the code's `releaseAll` takes an
+      explicit key list and `Tx` calls it (from the
+      commit/abort release path only) with `st.lockKeys`,
+      which tracks every successful first acquisition — so
+      code-release-all is model-release-all at the call
+      sites.
+- [x] Fairness/liveness is out of scope for Theorems A/B; note
       starvation-freedom is not claimed.
+      Round 4: recorded in `Proofs/LockManager.lean`'s header
+      in substance: NoWait has no fairness guarantee, none is
+      needed for Theorems A/B, and none is claimed — Stage 3
+      proves safety properties only.
 
 ## Stage 4 — Tx discipline (audit against Tx.lean's actual paths)
 
@@ -765,3 +1029,47 @@ proving, as the inventory notes.
   `sorryAx`, no native-code axiom anywhere. Full `lake build`
   green (143 jobs); test suite unchanged at 1,281,142 checks /
   0 failures.
+- Round 4 (2026-11-30): audit extended to 142 theorems — the
+  54 additions (KeyOrder: `compareLinOrder`,
+  `compareBytes_eq_lexCmp`, `compareBytes_self`,
+  `compareBytes_neg`, `compareBytes_eq_zero_iff`,
+  `compareBytes_le_trans`, `keyLt_compareLinOrder`,
+  `keyLe_compareLinOrder`; TreeFacts: `inTree_children`,
+  `inTree_child_inv`, `inTree_succ_iff`, `intree_level`,
+  `intree_level_of_treeInv`, `intree_level_child`,
+  `singletonCounterexample_not_treeInv`, `treeInv_singleton`;
+  TreeCorrectSplit: `buildLeafImage_eq_buildFinal`,
+  `leafSeq_buildLeafImage`, `pageLocalInv_buildLeafImage`,
+  `pageLocalInv_buildLeafImage_some`,
+  `splitLeaf_page_postconditions`; TreeCorrectScan: the 11
+  window/decomposition forms; TreePreserve:
+  `treeInv_leafChain_def`, `leafChain_leaf_sorted`,
+  `keyLt_of_rightLink_step`, `treeInv_absErase`,
+  `treeInv_absInsert_noSplit`, `treeInv_split_link`,
+  `treeInv_to_weak`, `treeInv_root_split`,
+  `treeInv_root_split_not_strong`,
+  `pageLocalInv_insertInternalCell`; LockManager:
+  `acquireTable_granted_iff`, `acquireTable_eq_lockAcquire`,
+  `acquireTable_denied`, `acquireTable_point_update`,
+  `stripeIndex_lt`, `conflictFree_empty`,
+  `conflictFree_lockAcquire`, `conflictFree_lockReleaseAll`,
+  `reachable_conflictFree`, `lockReleaseAll_other`,
+  `lockReleaseAll_self`, `holder_persists`) each depend on a
+  SUBSET of `[propext, Classical.choice, Quot.sound]`: across
+  all 142 audited theorems, 115 use the full set, 10 use
+  `[propext, Quot.sound]`, 15 use `[propext]` only, and 2 use
+  no axioms at all; no `sorryAx`, no native-code axiom
+  anywhere. Full `lake build` green (151 jobs); test suite
+  unchanged at 1,281,142 checks / 0 failures. The round's
+  work was divided among six parallel workers from the
+  start (Clusters A, B, C, E, F and Stage 3, one module file
+  each in isolated copies); Cluster D was assessed and left
+  to Stage 5/6 with per-item justifications. Falsifications
+  recorded this round: `treeInv_singleton`'s frozen
+  signature (Cluster F; corrected form proved),
+  `treeInv_leafChain_chainInv` over `TreeInv` as defined
+  (Cluster A; strongest components proved), and the strong
+  form of `treeInv_root_split` (Cluster A; falsified by
+  proof, `TreeInvWeak` form proved) — the last two trace to
+  the `TreeInv.i3_link` definition issue flagged for Ryo in
+  the Stage 2 item-5 note.
