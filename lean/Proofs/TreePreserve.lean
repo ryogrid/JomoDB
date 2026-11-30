@@ -47,27 +47,37 @@ preservation statements over `AbsTree` / `TreeInv`.
   DFS leaves' sequences), `leafChain_leaf_sorted` (each leaf is
   internally sorted), and `keyLt_of_rightLink_step` (the
   consecutive-step order fact along a right link, over an
-  explicitly agreed `LinOrder`).  The full chain statement is
-  recorded as falsified, not silently weakened.
+  explicitly agreed `LinOrder`).  The full chain statement
+  was recorded as falsified over the Round 4 predicate, not
+  silently weakened.  Resolution (Round 5): Ryo also decided
+  (2026-11-30) to add the missing separator-range field
+  `i2_sep_range` to `TreeInv`, and the full chain statement
+  is now PROVED as `treeInv_leafChain_chainInv` in
+  `Proofs/TreeChainInv.lean`, assembled from exactly the
+  components above plus the new field.
 
-* `TreeInv.i3_link` is **stronger than the implementation's
-  invariant**: it demands the right-link target be derivable
-  at `(some (highKey source), source's high, source's depth)`,
-  i.e. the target must inherit the source's routed *high*
-  bound.  The checker (`Test/TreeChecker.lean`) verifies only
-  that the right-link chain equals the DFS order and that each
-  page's stored high key equals its successor's routed *low*
-  bound.  After any split, the split page's routed high
-  becomes the split key while its sibling's routed high is the
-  split page's old bound, so the demanded derivation does not
-  exist: `treeInv_root_split_not_strong` below proves
-  `¬ TreeInv` for the root-split tree under exactly the
-  hypotheses of the root-split assembly.  The strongest true
-  form is `TreeInvWeak` (same fields, `i3_link` weakened to
-  "target derivable at `(some (highKey source), high₂, depth)`
-  for some `high₂`"), with `treeInv_to_weak` recording
-  `TreeInv → TreeInvWeak`.  This also blocks item 5's posting
-  step in its strong form, for the same reason.
+* `TreeInv.i3_link` was originally stated in a **stronger
+  form than the implementation's invariant**: it demanded
+  the right-link target be derivable at `(some (highKey
+  source), source's high, source's depth)`, i.e. the target
+  had to inherit the source's routed *high* bound.  The
+  checker (`Test/TreeChecker.lean`) verifies only that the
+  right-link chain equals the DFS order and that each page's
+  stored high key equals its successor's routed *low* bound.
+  Round 4 falsified the strong clause by proof: after any
+  split, the split page's routed high becomes the split key
+  while its sibling's routed high is the split page's old
+  bound, so the demanded derivation does not exist.  Ryo
+  decided (2026-11-30) to redefine `i3_link` to the
+  checker-faithful existential form — the target derivable
+  at `(some (highKey source), high₂, depth)` for some
+  `high₂`, at the same level — and Round 5 applied that
+  redefinition in `Proofs/TreeInv.lean`.  `TreeInvWeak`
+  below, Round 4's weakened copy, is now equal in strength
+  to `TreeInv` (`treeInv_weak_iff`), and the Round 4
+  falsification `treeInv_root_split_not_strong` is removed
+  as obsolete: the falsity was a defect of the old clause,
+  not of the implementation's trees.
 
 * The split-posting assembly (item 5) is proved for step (i):
   the linking step of a two-way *leaf* split
@@ -80,28 +90,26 @@ preservation statements over `AbsTree` / `TreeInv`.
   cluster's.  Step (ii) — posting the separator into the
   located parent — is proved at page level
   (`pageLocalInv_insertInternalCell`, with
-  `cellInv_insertFinal_internal` and `pairwise_insert_middle`)
-  but its tree-level assembly into `TreeInvWeak` is **not**
-  completed in this module: it still needs the precise
-  decomposition/forward pair for `InTree` under
-  `insertInternalCell` at the parent (slot-shifted children
-  keep their bounds; `src`'s high becomes the split key; the
-  new slot derives `sib` at `(some splitKey, src's old high)`),
-  whose statements are fixed in TODO-PROOF.md's Cluster A
-  note.  The
-  strong form is false regardless, per the previous note.
+  `cellInv_insertFinal_internal` and `pairwise_insert_middle`),
+  and its tree-level assembly into `TreeInv` is now proved
+  as `treeInv_split_post` in `Proofs/TreeSplitPost.lean`
+  (Round 5), via the decomposition/forward pair for `InTree`
+  under `insertInternalCell` at the parent
+  (`inTree_post_decomp` / `inTree_post_fwd`: slot-shifted
+  children keep their bounds; `src`'s high becomes the split
+  key; the new slot derives `sib` at `(some splitKey, src's
+  old high)`), using `TreeInvMid`'s Round 5 fields
+  (`i2_sep_range`, `src_key_range`, `sib_link_end`).
 
 * The root-split assembly (item 6) is proved for the case the
   implementation's `installRoot` is reached with a *leaf* root
   (`splitLevel = 0`): `treeInv_root_split` gives
-  `TreeInvWeak` of the installed tree (the new root's two
+  `TreeInv` of the installed tree (the new root's two
   children are the split leaf and its sibling, both leaves, so
   the new tree's `InTree` is enumerated directly by
-  `inTree_rootSplit_decomp`), and
-  `treeInv_root_split_not_strong` gives the falsification of
-  the strong form.  The internal-root case (the split page's
-  subtree re-bounds along its rightmost spine under the new
-  root) is not assembled here.
+  `inTree_rootSplit_decomp`).  The internal-root case (the
+  split page's subtree re-bounds along its rightmost spine
+  under the new root) is not assembled here.
 -/
 
 -- ------------------------------------------------------------------
@@ -547,7 +555,7 @@ theorem treeInv_absErase (t : AbsTree) (h : TreeInv t)
       InTree (t.update id (TreePage.eraseCell (t.imgOf id) pos)) x low high d ↔
         InTree t x low high d :=
     inTree_update_leaf htype htype'
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro p lp hp dp hp'
     by_cases hpid : p = id
     · subst hpid
@@ -576,6 +584,21 @@ theorem treeInv_absErase (t : AbsTree) (h : TreeInv t)
 
     · rw [AbsTree.update_ne _ _ _ hpid] at htp hk
       exact h.i2_range _ _ _ _ hpT htp k hk
+  · intro p lp hp dp hp' htp i hi1 hi2
+    have hpT := htr.mp hp'
+    have htT : TreePage.type (t.imgOf p) = PageType.internal := by
+      rw [← update_eraseCell_type t id pos hinv p]
+      exact htp
+    have hne : p ≠ id := by
+      intro he
+      subst he
+      rw [htype] at htT
+      cases htT
+    have eimg : (t.update id (TreePage.eraseCell (t.imgOf id) pos)).imgOf
+        p = t.imgOf p := AbsTree.update_ne _ _ _ hne
+    rw [eimg] at hi2
+    rw [eimg]
+    exact h.i2_sep_range p lp hp dp hpT htT i hi1 hi2
   · intro p₁ l₁ h₁ d₁ p₂ l₂ h₂ d₂ hp₁ hp₂ ht₁ ht₂ hne k hk hk₂
     have hp₁T := htr.mp hp₁
     have hp₂T := htr.mp hp₂
@@ -601,13 +624,13 @@ theorem treeInv_absErase (t : AbsTree) (h : TreeInv t)
   · intro p lp hp dp hp' q hq hq0
     have hpT := htr.mp hp'
     rw [update_eraseCell_rightLink t id pos p] at hq
-    have hold := h.i3_link p lp hp dp hpT q hq hq0
-    refine ⟨?_, ?_⟩
+    obtain ⟨h₂, hder, hlev⟩ := h.i3_link p lp hp dp hpT q hq hq0
+    refine ⟨h₂, ?_, ?_⟩
     · rw [update_eraseCell_highKey t id pos hinv p]
-      exact htr.mpr hold.1
+      exact htr.mpr hder
     · rw [update_eraseCell_level t id pos q,
         update_eraseCell_level t id pos p]
-      exact hold.2
+      exact hlev
   · intro p lp dp hp'
     have hpT := htr.mp hp'
     rw [update_eraseCell_rightLink t id pos p]
@@ -914,7 +937,7 @@ theorem treeInv_absInsert_noSplit (t : AbsTree) (h : TreeInv t)
     · subst hp
       rw [AbsTree.update_self, hfin, type_insertFinal _ _ _ hinv hfree]
     · rw [AbsTree.update_ne _ _ _ hp]
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro p lp hp dp hp'
     by_cases hpid : p = id
     · subst hpid
@@ -938,6 +961,21 @@ theorem treeInv_absInsert_noSplit (t : AbsTree) (h : TreeInv t)
       | inr hk => exact h.i2_range _ _ _ _ hpT htype k hk
     · rw [AbsTree.update_ne _ _ _ hpid] at htp hk
       exact h.i2_range _ _ _ _ hpT htp k hk
+  · intro p lp hp dp hp' htp i hi1 hi2
+    have hpT := htr.mp hp'
+    have htT : TreePage.type (t.imgOf p) = PageType.internal := by
+      rw [← htypeT p]
+      exact htp
+    have hne : p ≠ id := by
+      intro he
+      subst he
+      rw [htype] at htT
+      cases htT
+    have eimg : (t.update id img').imgOf p = t.imgOf p :=
+      AbsTree.update_ne _ _ _ hne
+    rw [eimg] at hi2
+    rw [eimg]
+    exact h.i2_sep_range p lp hp dp hpT htT i hi1 hi2
   · intro p₁ l₁ h₁ d₁ p₂ l₂ h₂ d₂ hp₁ hp₂ ht₁ ht₂ hne k hk hk₂
     have hp₁T := htr.mp hp₁
     have hp₂T := htr.mp hp₂
@@ -984,12 +1022,12 @@ theorem treeInv_absInsert_noSplit (t : AbsTree) (h : TreeInv t)
   · intro p lp hp dp hp' q hq hq0
     have hpT := htr.mp hp'
     rw [hlink p] at hq
-    have hold := h.i3_link p lp hp dp hpT q hq hq0
-    refine ⟨?_, ?_⟩
+    obtain ⟨h₂, hder, hlev⟩ := h.i3_link p lp hp dp hpT q hq hq0
+    refine ⟨h₂, ?_, ?_⟩
     · rw [hkey p]
-      exact htr.mpr hold.1
+      exact htr.mpr hder
     · rw [hlvl q, hlvl p]
-      exact hold.2
+      exact hlev
   · intro p lp dp hp'
     have hpT := htr.mp hp'
     rw [hlink p]
@@ -1258,7 +1296,7 @@ theorem keyLt_of_rightLink_step {o : LinOrder ByteArray}
     (hlink : TreePage.rightLink (t.imgOf a) = b) (hb0 : b ≠ 0)
     {x y : ByteArray} (hx : x ∈ leafKeys (t.imgOf a))
     (hy : y ∈ leafKeys (t.imgOf b)) : o.lt x y := by
-  obtain ⟨hb, hlvl⟩ := h.i3_link a la ha da hIna b hlink hb0
+  obtain ⟨_, hb, hlvl⟩ := h.i3_link a la ha da hIna b hlink hb0
   have htb : TreePage.type (t.imgOf b) = PageType.leaf := by
     cases hc : TreePage.type (t.imgOf b) with
     | leaf => exact rfl
@@ -1382,6 +1420,19 @@ support, replaced by explicit facts:
   `sib`, not yet DFS-reachable); every other page keeps the
   DFS-successor form.
 * `src_range`: `src`'s keys lie in `[low, splitKey)`.
+* `i2_sep_range`: `TreeInv`'s separator-range clause, with
+  no exemption — the mid tree differs from `t` only at the
+  two leaf pages `src`/`sib`, so an internal page's image
+  and derivation are unchanged and the clause transports
+  from `TreeInv` verbatim.
+* `src_key_range`: the split key itself lies in `src`'s
+  routed range.  This is *not* recoverable from the other
+  clauses when `pos = 0`: then `src`'s retained half is
+  empty, so `src_range` is vacuous about `splitKey`, and
+  `sib_range` only bounds `sib`'s keys from below by it.
+  It is needed downstream (the root-split case reads the
+  new root's separator against the root's own range, and
+  the general posting step will need it likewise).
 * The sibling, not yet reachable, carries its facts
   explicitly: `sib_local`/`sib_type`/`sib_level`/`sib_high`/
   `sib_link` (its page data), `sib_range` (its keys are at or
@@ -1389,7 +1440,11 @@ support, replaced by explicit facts:
   stated without `compareBytes` self-comparison, cf.
   TreeCorrectSplit's honest weakening), `sib_disjoint`
   (its keys are strictly above `src`'s), and `sib_absent`
-  (its keys occur in no other reachable leaf). -/
+  (its keys occur in no other reachable leaf).
+* `sib_link_end`: sib's end-of-chain fact, needed by the
+  posting step's `i3_end` case; it holds because sib
+  inherits src's old right link, which the pre-split
+  `i3_end` forces to 0 whenever src is rightmost. -/
 structure TreeInvMid (t : AbsTree) (src sib : PageId)
     (splitKey : ByteArray) : Prop where
   local_inv : ∀ id low high depth, InTree t id low high depth →
@@ -1403,8 +1458,14 @@ structure TreeInvMid (t : AbsTree) (src sib : PageId)
   i2_range : ∀ id low high depth, InTree t id low high depth →
     TreePage.type (t.imgOf id) = PageType.leaf → id ≠ src →
     ∀ k ∈ leafKeys (t.imgOf id), InRange k low high
+  i2_sep_range : ∀ id low high depth, InTree t id low high depth →
+    TreePage.type (t.imgOf id) = PageType.internal →
+    ∀ i, 1 ≤ i → i < TreePage.cellCount (t.imgOf id) →
+    InRange (TreePage.internalCell (t.imgOf id) i).key low high
   src_range : ∀ low high depth, InTree t src low high depth →
     ∀ k ∈ leafKeys (t.imgOf src), InRange k low (some splitKey)
+  src_key_range : ∀ low high depth, InTree t src low high depth →
+    InRange splitKey low high
   i1_unique : ∀ id₁ low₁ high₁ depth₁ id₂ low₂ high₂ depth₂,
     InTree t id₁ low₁ high₁ depth₁ → InTree t id₂ low₂ high₂ depth₂ →
     TreePage.type (t.imgOf id₁) = PageType.leaf →
@@ -1434,13 +1495,17 @@ structure TreeInvMid (t : AbsTree) (src sib : PageId)
      | none => (TreePage.highKey (t.imgOf sib)).isEmpty)
   sib_i3 : ∀ low high depth, InTree t src low high depth →
     ∀ q, TreePage.rightLink (t.imgOf sib) = q → q ≠ 0 →
-    InTree t q (some (TreePage.highKey (t.imgOf sib))) high depth ∧
-    TreePage.level (t.imgOf q) = TreePage.level (t.imgOf sib)
+    ∃ high₂, InTree t q (some (TreePage.highKey (t.imgOf sib)))
+        high₂ depth ∧
+      TreePage.level (t.imgOf q) = TreePage.level (t.imgOf sib)
+  sib_link_end : ∀ low depth, InTree t src low none depth →
+    TreePage.rightLink (t.imgOf sib) = 0
   i3_link : ∀ id low high depth, InTree t id low high depth →
     ∀ id₂, TreePage.rightLink (t.imgOf id) = id₂ → id₂ ≠ 0 →
     (id = src ∧ id₂ = sib) ∨
-    (InTree t id₂ (some (TreePage.highKey (t.imgOf id))) high depth ∧
-     TreePage.level (t.imgOf id₂) = TreePage.level (t.imgOf id))
+    (∃ high₂, InTree t id₂ (some (TreePage.highKey (t.imgOf id)))
+        high₂ depth ∧
+      TreePage.level (t.imgOf id₂) = TreePage.level (t.imgOf id))
   i3_end : ∀ id low depth, InTree t id low none depth → id ≠ src →
     TreePage.rightLink (t.imgOf id) = 0
   i4_levels : ∀ id low high depth, InTree t id low high depth →
@@ -1557,11 +1622,12 @@ theorem treeInv_split_link (t : AbsTree) (h : TreeInv t)
         rw [hpp]
   refine {
     local_inv := ?_, i2_high := ?_, src_high := ?_, i2_range := ?_,
-    src_range := ?_, i1_unique := ?_, sib_local := ?_,
+    i2_sep_range := ?_, src_range := ?_, src_key_range := ?_,
+    i1_unique := ?_, sib_local := ?_,
     sib_type := ?_, sib_level := ?_, sib_range := ?_,
     sib_disjoint := ?_, sib_absent := ?_, sib_high_end := ?_,
-    sib_high := ?_, sib_i3 := ?_, i3_link := ?_,
-    i3_end := ?_, i4_levels := ?_ }
+    sib_high := ?_, sib_i3 := ?_, sib_link_end := ?_,
+    i3_link := ?_, i3_end := ?_, i4_levels := ?_ }
   · intro p l hh d hp
     have hp0 := htr.mp hp
     by_cases hps : p = src
@@ -1594,6 +1660,23 @@ theorem treeInv_split_link (t : AbsTree) (h : TreeInv t)
       rw [if_neg hne, if_neg hpb] at hpp
       rw [hpp] at hk hty
       exact h.i2_range p l hh d hp0 hty k hk
+  · intro p l hh d hp hty i hi1 hi2
+    have hp0 := htr.mp hp
+    have hps : p ≠ src := by
+      intro he
+      subst he
+      rw [himgSrc, hsrcType] at hty
+      cases hty
+    have hpb : p ≠ sib := by
+      intro he
+      subst he
+      rw [himgSib, hsibType] at hty
+      cases hty
+    have hpp := himg p
+    rw [if_neg hps, if_neg hpb] at hpp
+    rw [hpp] at hty hi2
+    rw [hpp]
+    exact h.i2_sep_range p l hh d hp0 hty i hi1 hi2
   · intro l hh d hp k hk
     have hp0 := htr.mp hp
     rw [himgSrc] at hk
@@ -1603,6 +1686,10 @@ theorem treeInv_split_link (t : AbsTree) (h : TreeInv t)
     refine ⟨hrold.1, ?_⟩
     exact pairwise_take_lt_drop (leafKeys (t.imgOf src)) pos
       hsorted k hk splitKey hskmem
+  · intro l hh d hp
+    have hp0 := htr.mp hp
+    exact h.i2_range src l hh d hp0 htype splitKey
+      (List.mem_of_mem_drop hskmem)
   · intro p₁ l₁ hh₁ d₁ p₂ l₂ hh₂ d₂ hp₁ hp₂ ht₁ ht₂ hne k hk₁ hk₂
     have hp₁0 := htr.mp hp₁
     have hp₂0 := htr.mp hp₂
@@ -1713,14 +1800,15 @@ theorem treeInv_split_link (t : AbsTree) (h : TreeInv t)
   · intro l hh d hp q hlink hq0
     have hp0 := htr.mp hp
     rw [himgSib, hsibLink] at hlink
-    have hold := h.i3_link src l hh d hp0 q hlink hq0
+    obtain ⟨h₂, hder, hlev⟩ := h.i3_link src l hh d hp0 q hlink
+      hq0
     have hq2 : InTree ((t.update src srcImg').update sib sibImg) q
         (some (TreePage.highKey
           (((t.update src srcImg').update sib sibImg).imgOf sib)))
-        hh d := by
+        h₂ d := by
       rw [himgSib, hsibHigh]
-      exact htr.mpr hold.1
-    refine ⟨hq2, ?_⟩
+      exact htr.mpr hder
+    refine ⟨h₂, hq2, ?_⟩
     have hlvlq : TreePage.level
         (((t.update src srcImg').update sib sibImg).imgOf q) =
         TreePage.level (t.imgOf q) := by
@@ -1728,12 +1816,17 @@ theorem treeInv_split_link (t : AbsTree) (h : TreeInv t)
       · rw [hqs, himgSrc, hsrcLevel]
       · by_cases hqb : q = sib
         · subst hqb
-          exact (hfresh _ _ _ hold.1).elim
+          exact (hfresh _ _ _ hder).elim
         · have hqq := himg q
           rw [if_neg hqs, if_neg hqb] at hqq
           rw [hqq]
     rw [hlvlq, himgSib, hsibLevel]
-    exact hold.2
+    exact hlev
+  · intro l d hp
+    have hp0 := htr.mp hp
+    have hold := h.i3_end src l d hp0
+    rw [himgSib, hsibLink]
+    exact hold
   · intro p l hh d hp q hlink hq0
     have hp0 := htr.mp hp
     by_cases hps : p = src
@@ -1746,14 +1839,15 @@ theorem treeInv_split_link (t : AbsTree) (h : TreeInv t)
       · have hpp := himg p
         rw [if_neg hps, if_neg hpb] at hpp
         rw [hpp] at hlink
-        have hold := h.i3_link p l hh d hp0 q hlink hq0
+        obtain ⟨h₂, hder, hlev⟩ := h.i3_link p l hh d hp0 q hlink
+          hq0
         have hold' : InTree t q
             (some (TreePage.highKey
               (((t.update src srcImg').update sib sibImg).imgOf p)))
-            hh d := by
+            h₂ d := by
           rw [hpp]
-          exact hold.1
-        refine Or.inr ⟨htr.mpr hold', ?_⟩
+          exact hder
+        refine Or.inr ⟨h₂, htr.mpr hold', ?_⟩
         have hlvlq : TreePage.level
             (((t.update src srcImg').update sib sibImg).imgOf q) =
             TreePage.level (t.imgOf q) := by
@@ -1761,12 +1855,12 @@ theorem treeInv_split_link (t : AbsTree) (h : TreeInv t)
           · rw [hqs, himgSrc, hsrcLevel]
           · by_cases hqb : q = sib
             · subst hqb
-              exact (hfresh _ _ _ hold.1).elim
+              exact (hfresh _ _ _ hder).elim
             · have hqq := himg q
               rw [if_neg hqs, if_neg hqb] at hqq
               rw [hqq]
         rw [hlvlq, hpp]
-        exact hold.2
+        exact hlev
   · intro p l d hp hne
     have hp0 := htr.mp hp
     by_cases hpb : p = sib
@@ -1801,23 +1895,23 @@ theorem inTree_depth_zero {t : AbsTree} {x low high}
   cases h with
   | root => exact ⟨rfl, rfl, rfl⟩
 
-/-- **The checker-faithful weakening of `TreeInv`.**
-`TreeInv.i3_link` requires the right-link target to be
-derivable at `(some (highKey source), source's high,
-source's depth)` — the target must inherit the source's
-routed *high* bound.  The checker (`Test/TreeChecker.lean`)
-verifies no such thing: it checks that the right-link chain
-equals the DFS order and that each page's stored high key
-equals its successor's routed *low* bound.  And indeed the
-strong form is false for the implementation's trees: after
-any split, the split page's routed high becomes the split
-key while its new sibling's routed high is the split page's
-old bound, so the demanded derivation of the sibling does
-not exist (proved as `treeInv_root_split_not_strong` below
-for the root case).  `TreeInvWeak` is `TreeInv` with exactly
-that clause weakened to the checker's content: the target
-is derivable at `(some (highKey source), high₂, depth)` for
-*some* `high₂`, at the same depth and level. -/
+/-- **The checker-faithful form of `TreeInv` (Round 4).**
+Round 4 introduced this structure as `TreeInv` with exactly
+the `i3_link` clause weakened to the checker's content: the
+right-link target is derivable at
+`(some (highKey source), high₂, depth)` for *some* `high₂`,
+at the same depth and level — the target need not inherit
+the source's routed *high* bound, which the checker
+(`Test/TreeChecker.lean`) never verifies (it checks that
+the right-link chain equals the DFS order and that each
+page's stored high key equals its successor's routed *low*
+bound).  In Round 5, `TreeInv.i3_link` itself was redefined
+to this existential form (Ryo's decision, 2026-11-30), so
+`TreeInvWeak` is now **equal in strength** to `TreeInv`:
+the two structures have identical field types, and
+`treeInv_weak_iff` records the equivalence.  The structure
+is retained as the named checker-faithful reading from
+Round 4; the redefinition absorbed its weakening. -/
 structure TreeInvWeak (t : AbsTree) : Prop where
   local_inv : ∀ id low high depth, InTree t id low high depth →
     PageLocalInv (t.imgOf id)
@@ -1828,6 +1922,10 @@ structure TreeInvWeak (t : AbsTree) : Prop where
   i2_range : ∀ id low high depth, InTree t id low high depth →
     TreePage.type (t.imgOf id) = PageType.leaf →
     ∀ k ∈ leafKeys (t.imgOf id), InRange k low high
+  i2_sep_range : ∀ id low high depth, InTree t id low high depth →
+    TreePage.type (t.imgOf id) = PageType.internal →
+    ∀ i, 1 ≤ i → i < TreePage.cellCount (t.imgOf id) →
+    InRange (TreePage.internalCell (t.imgOf id) i).key low high
   i1_unique : ∀ id₁ low₁ high₁ depth₁ id₂ low₂ high₂ depth₂,
     InTree t id₁ low₁ high₁ depth₁ → InTree t id₂ low₂ high₂ depth₂ →
     TreePage.type (t.imgOf id₁) = PageType.leaf →
@@ -1844,18 +1942,39 @@ structure TreeInvWeak (t : AbsTree) : Prop where
     (TreePage.level (t.imgOf id)).toNat + depth =
       (TreePage.level (t.imgOf t.root)).toNat
 
-/-- The strong invariant implies the checker-faithful one
-(witness `high₂ := high`). -/
+/-- `TreeInv` implies its checker-faithful Round 4 copy;
+since the Round 5 redefinition the two have identical
+field types, so this is a field copy. -/
 theorem treeInv_to_weak {t : AbsTree} (h : TreeInv t) :
     TreeInvWeak t where
   local_inv := h.local_inv
   i2_high := h.i2_high
   i2_range := h.i2_range
+  i2_sep_range := h.i2_sep_range
   i1_unique := h.i1_unique
-  i3_link := fun id l hh d hIn q hl hq =>
-    ⟨hh, h.i3_link id l hh d hIn q hl hq⟩
+  i3_link := h.i3_link
   i3_end := h.i3_end
   i4_levels := h.i4_levels
+
+/-- The converse field copy: after the Round 5
+redefinition of `TreeInv.i3_link`, `TreeInvWeak` and
+`TreeInv` have identical field types. -/
+theorem treeInv_of_weak {t : AbsTree} (h : TreeInvWeak t) :
+    TreeInv t where
+  local_inv := h.local_inv
+  i2_high := h.i2_high
+  i2_range := h.i2_range
+  i2_sep_range := h.i2_sep_range
+  i1_unique := h.i1_unique
+  i3_link := h.i3_link
+  i3_end := h.i3_end
+  i4_levels := h.i4_levels
+
+/-- After the Round 5 redefinition, `TreeInvWeak` is
+equal in strength to `TreeInv`. -/
+theorem treeInv_weak_iff {t : AbsTree} :
+    TreeInvWeak t ↔ TreeInv t :=
+  ⟨treeInv_of_weak, treeInv_to_weak⟩
 
 -- ------------------------------------------------------------------
 -- Item 6: root split (leaf-root case)
@@ -2045,11 +2164,11 @@ theorem inTree_rootSplit_sib (t₂ : AbsTree)
   rw [e1, e2, e3] at hc
   exact hc
 
-/-- **Item 6 (strongest true form): root split, leaf-root
-case.**  Installing the new root over the mid-split state
-preserves the checker-faithful invariant `TreeInvWeak`.
-(The strong `TreeInv` is *not* preserved — see
-`treeInv_root_split_not_strong`.)  The page facts about
+/-- **Item 6: root split, leaf-root case.**  Installing
+the new root over the mid-split state preserves `TreeInv`
+itself (leaf-root case; under the Round 5 checker-faithful
+`i3_link`, the installed tree satisfies the full
+invariant).  The page facts about
 `rootImg` are `Tree.installRoot`'s postconditions: a
 two-cell internal page at level `src.level + 1` whose slot 0
 points at `src`, slot 1 at `sib` under the separator
@@ -2079,7 +2198,7 @@ theorem treeInv_root_split (t₂ : AbsTree)
       (TreePage.internalCell rootImg 1).key = splitKey)
     (hrootHigh : TreePage.highKey rootImg = ByteArray.empty)
     (hrootLink : TreePage.rightLink rootImg = 0) :
-    TreeInvWeak (t₂.installRootTree rootId rootImg) := by
+    TreeInv (t₂.installRootTree rootId rootImg) := by
   have hTimgRoot : (t₂.installRootTree rootId rootImg).imgOf
       rootId = rootImg :=
     AbsTree.installRootTree_imgOf_self _ _ _
@@ -2107,6 +2226,7 @@ theorem treeInv_root_split (t₂ : AbsTree)
     rootId rootImg hrootType hrootCount hcell1
   refine {
     local_inv := ?_, i2_high := ?_, i2_range := ?_,
+    i2_sep_range := ?_,
     i1_unique := ?_, i3_link := ?_, i3_end := ?_,
     i4_levels := ?_ }
   · intro x l hh d hx
@@ -2157,6 +2277,18 @@ theorem treeInv_root_split (t₂ : AbsTree)
       · have hlt' : compareBytes splitKey k < 0 := hlt
         show compareBytes splitKey k ≤ 0
         omega
+  · intro x l hh d hx hty i hi1 hi2
+    rcases hdecomp hx with ⟨e1, e2, e3, -⟩ | ⟨e1, -, -, -⟩ |
+      ⟨e1, -, -, -⟩
+    · rw [e1, hTimgRoot, hrootCount] at hi2
+      have hi : i = 1 := by omega
+      subst hi
+      rw [e2, e3, e1, hTimgRoot, hcell1.2]
+      exact ⟨trivial, trivial⟩
+    · rw [e1, hTimgSrc, hsrcLeaf] at hty
+      cases hty
+    · rw [e1, hTimgSib, hmid.sib_type] at hty
+      cases hty
   · intro x₁ l₁ hh₁ d₁ x₂ l₂ hh₂ d₂ hx₁ hx₂ ht₁ ht₂ hne k
       hk₁ hk₂
     rcases hdecomp hx₁ with ⟨e1, -, -, -⟩ | ⟨e1, -, -, -⟩ |
@@ -2200,8 +2332,9 @@ theorem treeInv_root_split (t₂ : AbsTree)
       · rw [hTimgSib, e1, hTimgSrc]
         exact hmid.sib_level none none 0 hsrcT2
     · rw [e1, hTimgSib] at hlink
-      have hz := inTree_depth_zero
-        (hmid.sib_i3 none none 0 hsrcT2 q hlink hq0).1
+      obtain ⟨_h₂, hder, _hlev⟩ := hmid.sib_i3 none none 0 hsrcT2 q
+        hlink hq0
+      have hz := inTree_depth_zero hder
       cases hz.2.1
   · intro x l d hx
     rcases hdecomp hx with ⟨e1, -, -, -⟩ | ⟨e1, -, e3, -⟩ |
@@ -2212,10 +2345,10 @@ theorem treeInv_root_split (t₂ : AbsTree)
     · rw [e1, hTimgSib]
       by_cases hq : TreePage.rightLink (t₂.imgOf sib) = 0
       · exact hq
-      · have hz := inTree_depth_zero
-          (hmid.sib_i3 none none 0 hsrcT2 _
-            (rfl : TreePage.rightLink (t₂.imgOf sib) =
-              TreePage.rightLink (t₂.imgOf sib)) hq).1
+      · obtain ⟨_h₂, hder, _hlev⟩ := hmid.sib_i3 none none 0 hsrcT2 _
+          (rfl : TreePage.rightLink (t₂.imgOf sib) =
+            TreePage.rightLink (t₂.imgOf sib)) hq
+        have hz := inTree_depth_zero hder
         cases hz.2.1
   · intro x l hh d hx
     rcases hdecomp hx with ⟨e1, -, -, e4⟩ | ⟨e1, -, -, e4⟩ |
@@ -2236,62 +2369,6 @@ theorem treeInv_root_split (t₂ : AbsTree)
         hTimgRoot, hrootLevel]
     · rw [e1, e4, hTimgSib, AbsTree.installRootTree_root,
         hTimgRoot, hmid.sib_level none none 0 hsrcT2, hrootLevel]
-
-/-- **Item 6, falsification of the strong form.**  Under the
-same hypotheses, the root-split tree does *not* satisfy
-`TreeInv`: its `i3_link` clause, applied to `src` (whose
-right link is `sib ≠ 0`), demands a derivation of `sib` at
-high bound `some splitKey` — `src`'s new routed high —
-while the decomposition shows `sib`'s only derivation has
-high bound `none`.  So `treeInv_root_split` with conclusion
-`TreeInv` is false as sketched; `treeInv_root_split` above
-proves the strongest true form.  The same obstruction
-applies to item 5's posting step: after posting, `src`'s
-routed high is the split key while `sib`'s is `src`'s old
-bound. -/
-theorem treeInv_root_split_not_strong (t₂ : AbsTree)
-    (src sib : PageId) (splitKey : ByteArray)
-    (hmid : TreeInvMid t₂ src sib splitKey)
-    (hroot : t₂.root = src)
-    (hsrcLeaf : TreePage.type (t₂.imgOf src) = PageType.leaf)
-    (hsrcLink : TreePage.rightLink (t₂.imgOf src) = sib)
-    (hsib0 : sib ≠ 0) (hsibne : sib ≠ src)
-    (rootId : PageId)
-    (hneSrc : rootId ≠ src) (hneSib : rootId ≠ sib)
-    (rootImg : PageImage)
-    (hrootType : TreePage.type rootImg = PageType.internal)
-    (hrootCount : TreePage.cellCount rootImg = 2)
-    (hcell0 : (TreePage.internalCell rootImg 0).child = src)
-    (hcell1 : (TreePage.internalCell rootImg 1).child = sib ∧
-      (TreePage.internalCell rootImg 1).key = splitKey) :
-    ¬ TreeInv (t₂.installRootTree rootId rootImg) := by
-  have hTimgSrc : (t₂.installRootTree rootId rootImg).imgOf src =
-      t₂.imgOf src :=
-    AbsTree.installRootTree_imgOf_ne _ _ _ hneSrc.symm
-  have hhkSrc : TreePage.highKey
-      ((t₂.installRootTree rootId rootImg).imgOf src) =
-      splitKey := by
-    rw [hTimgSrc]
-    exact hmid.src_high
-  have hdecomp : ∀ {x l hh d},
-      InTree (t₂.installRootTree rootId rootImg) x l hh d →
-      (x = rootId ∧ l = none ∧ hh = none ∧ d = 0) ∨
-      (x = src ∧ l = none ∧ hh = some splitKey ∧ d = 1) ∨
-      (x = sib ∧ l = some splitKey ∧ hh = none ∧ d = 1) :=
-    inTree_rootSplit_decomp t₂ src sib splitKey
-      hmid hsrcLeaf rootId hneSrc hneSib rootImg hrootCount
-      hcell0 hcell1
-  have hstepSrc := inTree_rootSplit_src t₂ src sib splitKey
-    rootId rootImg hrootType hrootCount hcell0 hcell1.2
-  intro hT
-  have h3 := hT.i3_link src none (some splitKey) 1 hstepSrc sib
-    (by rw [hTimgSrc]; exact hsrcLink) hsib0
-  rw [hhkSrc] at h3
-  rcases hdecomp h3.1 with ⟨e1, -, -, -⟩ | ⟨e1, -, -, -⟩ |
-    ⟨e1, -, e3, -⟩
-  · exact hneSib e1.symm
-  · exact hsibne e1
-  · cases e3
 
 -- ------------------------------------------------------------------
 -- Item 5, step (ii): page-level posting facts

@@ -18,6 +18,8 @@ import Proofs.TreeFacts
 import Proofs.TreeCorrectSplit
 import Proofs.TreeCorrectScan
 import Proofs.TreePreserve
+import Proofs.TreeChainInv
+import Proofs.TreeSplitPost
 import Proofs.LsnWal
 import Proofs.RecoveryFacts
 import Proofs.LockManager
@@ -190,19 +192,30 @@ import Proofs.LockManager
 
 -- Tree-wide preservation over AbsTree (Cluster A): the
 -- leafChain characterisation and its proved components, the
--- located erase/insert preservation, the split-link step to
--- TreeInvMid, and the root split in TreeInvWeak form (with
--- the strong form's falsification).
+-- leafChain ChainInv assembly (proved in Round 5 via the new
+-- i2_sep_range field), the located erase/insert preservation,
+-- the split-link step to TreeInvMid, the split-posting
+-- assembly (TreeSplitPost), the root split (leaf-root case;
+-- conclusion is TreeInv itself since the Round 5
+-- redefinition of i3_link to the checker-faithful
+-- existential form), and the TreeInv/TreeInvWeak
+-- equivalence.
 #print axioms JomoDB.Proofs.treeInv_leafChain_def
+#print axioms JomoDB.Proofs.treeInv_leafChain_chainInv
 #print axioms JomoDB.Proofs.leafChain_leaf_sorted
 #print axioms JomoDB.Proofs.keyLt_of_rightLink_step
 #print axioms JomoDB.Proofs.treeInv_absErase
 #print axioms JomoDB.Proofs.treeInv_absInsert_noSplit
 #print axioms JomoDB.Proofs.treeInv_split_link
 #print axioms JomoDB.Proofs.treeInv_to_weak
+#print axioms JomoDB.Proofs.treeInv_of_weak
+#print axioms JomoDB.Proofs.treeInv_weak_iff
 #print axioms JomoDB.Proofs.treeInv_root_split
-#print axioms JomoDB.Proofs.treeInv_root_split_not_strong
 #print axioms JomoDB.Proofs.pageLocalInv_insertInternalCell
+#print axioms JomoDB.Proofs.inTree_post_decomp
+#print axioms JomoDB.Proofs.inTree_post_fwd
+#print axioms JomoDB.Proofs.treeInv_split_post_with_sib_link_end
+#print axioms JomoDB.Proofs.treeInv_split_post
 
 -- Lock-manager foundations (Stage 3): the tryAcquire pure
 -- core and its agreement with the model, conflict exclusion

@@ -24,6 +24,8 @@ import Proofs.TreeFacts
 import Proofs.TreeCorrectSplit
 import Proofs.TreeCorrectScan
 import Proofs.TreePreserve
+import Proofs.TreeChainInv
+import Proofs.TreeSplitPost
 import Proofs.LsnWal
 import Proofs.RecoveryFacts
 import Proofs.LockManager

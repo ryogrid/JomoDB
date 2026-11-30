@@ -1099,6 +1099,16 @@ checker's form.  Read clause by clause:
   every key in the subtree routed through a page lies in the
   page's range — follows by induction over `InTree`, since child
   ranges are subranges; the leaf form is what the checker tests).
+* `i2_sep_range`: every separator key of a reachable internal
+  page — the keys of its cells at slots ≥ 1, exactly the keys
+  `InTree` uses as child low bounds — lies in the page's own
+  routed range `[low, high)` (I2, separator form).  Added in
+  Round 5 per Ryo's decision (2026-11-30): without it, a
+  separator can sit outside its page's range whenever the
+  neighbouring subtree is keyless, which is exactly the gap
+  that falsified `treeInv_leafChain_chainInv` in Round 4
+  (there, page `P` is routed `[none, [3])` yet stores the
+  separator `[95]`).
 * `i1_unique`: I1's tree-wide part — a key occurs in at most one
   reachable leaf.  (Within a leaf, uniqueness is the strict
   pairwise order of `LeafSorted`; across leaves this clause is
@@ -1108,8 +1118,15 @@ checker's form.  Read clause by clause:
   at the same level and the same depth whose routed low bound is
   exactly this page's stored high key; and a page with no routed
   high bound (rightmost on its level) has right link `0`.
-  Together with `i2_high` this says the right-link chain of a
-  level steps through the level's nodes in key order.
+  The target's own routed high bound is *not* constrained (it is
+  existentially quantified): this is exactly what the checker
+  verifies (successor low = source high key, plus chain = DFS
+  order).  Round 3 originally stated the stronger form — the
+  target derivable at the *source's* routed high bound — which
+  Round 4 falsified by proof (it already fails for an ordinary
+  two-leaf tree; see `treeInv_root_split_not_strong`, Round 4,
+  since removed).  Redefined to this checker-faithful form in
+  Round 5 per Ryo's decision (2026-11-30).
 * `i4_levels`: I4 — a page's level plus its DFS depth is the
   root's level (so children sit exactly one level down, leaves —
   level 0 by `PageShape` — all sit at depth = root level: uniform
@@ -1126,6 +1143,10 @@ structure TreeInv (t : AbsTree) : Prop where
   i2_range : ∀ id low high depth, InTree t id low high depth →
     TreePage.type (t.imgOf id) = PageType.leaf →
     ∀ k ∈ leafKeys (t.imgOf id), InRange k low high
+  i2_sep_range : ∀ id low high depth, InTree t id low high depth →
+    TreePage.type (t.imgOf id) = PageType.internal →
+    ∀ i, 1 ≤ i → i < TreePage.cellCount (t.imgOf id) →
+    InRange (TreePage.internalCell (t.imgOf id) i).key low high
   i1_unique : ∀ id₁ low₁ high₁ depth₁ id₂ low₂ high₂ depth₂,
     InTree t id₁ low₁ high₁ depth₁ → InTree t id₂ low₂ high₂ depth₂ →
     TreePage.type (t.imgOf id₁) = PageType.leaf →
@@ -1133,8 +1154,9 @@ structure TreeInv (t : AbsTree) : Prop where
     ∀ k, k ∈ leafKeys (t.imgOf id₁) → k ∉ leafKeys (t.imgOf id₂)
   i3_link : ∀ id low high depth, InTree t id low high depth →
     ∀ id₂, TreePage.rightLink (t.imgOf id) = id₂ → id₂ ≠ 0 →
-    InTree t id₂ (some (TreePage.highKey (t.imgOf id))) high depth ∧
-    TreePage.level (t.imgOf id₂) = TreePage.level (t.imgOf id)
+    ∃ high₂, InTree t id₂ (some (TreePage.highKey (t.imgOf id)))
+        high₂ depth ∧
+      TreePage.level (t.imgOf id₂) = TreePage.level (t.imgOf id)
   i3_end : ∀ id low depth, InTree t id low none depth →
     TreePage.rightLink (t.imgOf id) = 0
   i4_levels : ∀ id low high depth, InTree t id low high depth →

@@ -244,13 +244,16 @@ leaf page forms a `TreeInv` tree provided its stored high key
 is empty (as `i2_high` at the root, whose routed high bound is
 `none`, demands) and its right link is `0` (as `i3_end`
 demands).  Both extra hypotheses are necessary in general —
-the first by `singletonCounterexample_not_treeInv` above. -/
+the first by `singletonCounterexample_not_treeInv` above.
+The `i2_sep_range` field is vacuous here: the only page is a
+leaf, so no page satisfies its internal-type hypothesis. -/
 theorem treeInv_singleton (img : PageImage) (h : PageLocalInv img)
     (ht : TreePage.type img = PageType.leaf)
     (hhk : (TreePage.highKey img).isEmpty = true)
     (hrl : TreePage.rightLink img = 0) :
     TreeInv { imgOf := fun _ => img, root := 0 } := by
   refine { local_inv := ?_, i2_high := ?_, i2_range := ?_,
+           i2_sep_range := ?_,
            i1_unique := ?_, i3_link := ?_, i3_end := ?_,
            i4_levels := ?_ }
   · intro id low high d hin
@@ -262,6 +265,11 @@ theorem treeInv_singleton (img : PageImage) (h : PageLocalInv img)
   · intro id low high d hin _ k _
     obtain ⟨rfl, rfl, rfl, rfl⟩ := singleton_inTree ht hin
     exact ⟨trivial, trivial⟩
+  · intro id low high d hin htype i _ _
+    obtain ⟨rfl, rfl, rfl, rfl⟩ := singleton_inTree ht hin
+    have hti : TreePage.type img = PageType.internal := htype
+    rw [ht] at hti
+    cases hti
   · intro id₁ low₁ high₁ d₁ id₂ low₂ high₂ d₂ h₁ h₂ _ _ hne k _ _
     obtain ⟨rfl, -, -, -⟩ := singleton_inTree ht h₁
     obtain ⟨rfl, -, -, -⟩ := singleton_inTree ht h₂

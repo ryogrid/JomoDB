@@ -510,7 +510,37 @@ six proof modules listed in the audit log below.
       whether to redefine `TreeInv.i3_link` to the
       checker-faithful form (and re-prove the preservation
       items against the corrected predicate) is Ryo's
-      decision. The checkbox stays open.
+      decision.
+      Round 5 (2026-11-30): BOTH definition decisions were
+      made by Ryo and applied. (1) `TreeInv.i3_link` is
+      redefined to the checker-faithful existential form in
+      `Proofs/TreeInv.lean`; the preservation suite is
+      re-proved against the corrected predicate
+      (`treeInv_absErase`, `treeInv_absInsert_noSplit`,
+      `treeInv_leafChain_def`, `treeInv_split_link`,
+      `treeInv_root_split` — the last now concluding
+      `TreeInv` itself, leaf-root case); `TreeInvWeak` is
+      now equal in strength to `TreeInv`
+      (`treeInv_weak_iff`), and
+      `treeInv_root_split_not_strong` is REMOVED — the
+      falsification is resolved: the old strong clause was
+      the defect, not the implementation's trees. (2) The
+      internal-I2 field `i2_sep_range` (every separator key
+      of a reachable internal page lies in the page's own
+      routed range) is added to `TreeInv` (mirrored in
+      `TreeInvWeak`; `TreeInvMid` gains `i2_sep_range`,
+      `src_key_range`, and `sib_link_end`); with it,
+      `treeInv_leafChain_chainInv` is PROVED
+      (`Proofs/TreeChainInv.lean`, at the concrete
+      `compareLinOrder` instance) — the Round 4
+      counterexample (Q sep [3], P sep [95], R sep [10])
+      now fails `TreeInv` at P, since [95] ∉ [none, [3]).
+      `treeInv_split_post` step (ii) is also PROVED
+      (`Proofs/TreeSplitPost.lean`; `hsrcpar` in the
+      unique-parent factorisation form — the bounds-only
+      phrasing was shown insufficient, see the Cluster A
+      note). The checkbox stays open for the internal-root
+      case of the root split, which remains unassembled.
 - [ ] B-link search/insert/delete correctness against a finite-map
       model (move-right, split posting, no merge on delete).
       Round 3, PARTIAL: (a) the move-right search lemma is
@@ -620,6 +650,18 @@ proving, as the inventory notes.
         of I2) — plus Cluster B's transitivity to assemble
         the steps; whether to add that field to `TreeInv` is
         Ryo's decision (see the item-5 flag). NOT checked.
+        Round 5 (2026-11-30): Ryo decided to add the field
+        (`i2_sep_range`), and the statement is now PROVED as
+        `treeInv_leafChain_chainInv` in
+        `Proofs/TreeChainInv.lean`, in the concrete form
+        `@ChainInv ByteArray ByteArray compareLinOrder
+        t.leafChain` (no global `LinOrder ByteArray`
+        instance exists in the development; at
+        `compareLinOrder`, `<ₒ` is `KeyLt` definitionally).
+        Assembled by induction over the fuelled DFS from the
+        proved components (`leafChain_leaf_sorted`,
+        range containment using `i2_sep_range` at internal
+        nodes, Cluster B's order theory). DISCHARGED.
       * `treeInv_split_post`: step (i) PROVED —
         `treeInv_split_link` into the weakened intermediate
         invariant `TreeInvMid` (defined there: `TreeInv` with
@@ -648,6 +690,41 @@ proving, as the inventory notes.
         in the updated tree and its forward mirror for `i3`
         targets. The fixed signature is recorded here, in
         this Cluster A note. NOT checked.
+        Round 5 (2026-11-30): PROVED as
+        `treeInv_split_post` in `Proofs/TreeSplitPost.lean`,
+        conclusion `TreeInv` (the corrected predicate). The
+        two obligations landed as `inTree_post_decomp` and
+        `inTree_post_fwd`. Two phrasing points, both
+        flagged in the module header: (i) `hsrcpar` is used
+        in the unique-parent factorisation form (every
+        child-edge derivation of `src` has parent `par` at
+        slot `slot - 1`, with the bounds above) — the
+        bounds-only phrasing is insufficient over abstract
+        `AbsTree`: it admits a second parent pointing at
+        `src` with matching bounds, whose stale derivation
+        breaks `i2_high` after posting, and it does not
+        imply `slot - 1 < cellCount`; the bounds form is
+        recovered as the proved lemma
+        `src_bounds_of_factorisation`. (ii) The assembly
+        first closed modulo one extra hypothesis `hsibEnd`
+        (`i3_end` at `sib` does not follow from Round 4's
+        `TreeInvMid` — countermodel shape in
+        TreeSplitPost.lean's header); it was discharged by
+        adding the field `sib_link_end` to `TreeInvMid`
+        (proved in `treeInv_split_link`), and the headline
+        theorem `treeInv_split_post` carries no extra
+        hypothesis beyond the shared section context,
+        which includes `hfreshSib : ∀ l hh d,
+        ¬ InTree t₂ sib l hh d` — the split sibling's
+        freshness, flagged here as it is in the module
+        header (item (3)): it is not part of the fixed
+        signature's hypothesis list and does not follow
+        from `TreeInvMid` (`sib_absent` forces only that
+        a derivable `sib` would be keyless); it is the
+        same fact `treeInv_root_split` carries explicitly,
+        and it is true of the real split, where `sib` is
+        a freshly allocated page. DISCHARGED with that
+        disclosure.
       * `treeInv_root_split`: the strong form is FALSIFIED BY
         PROOF — `treeInv_root_split_not_strong` (after
         installRoot, the sibling's only derivation has routed
@@ -659,10 +736,28 @@ proving, as the inventory notes.
         `∃ high₂` form; `treeInv_to_weak` proved). The
         internal-root case was not attempted. NOT checked as
         originally sketched (the sketch named `TreeInv`).
+        Round 5 (2026-11-30): after the `i3_link`
+        redefinition, `treeInv_root_split` is restated and
+        proved with conclusion `TreeInv` itself (leaf-root
+        case) — the originally sketched form — and
+        `treeInv_root_split_not_strong` is removed (the
+        falsification is resolved by the redefinition).
+        The internal-root case remains unattempted: the one
+        open Cluster A sub-item.
       The Cluster A checkbox stays open: two sub-items are
       falsified as sketched (with strongest true forms
       proved), one step remains unproved with its exact
       signature fixed.
+      Round 5 (2026-11-30): the checkbox now stays open for
+      exactly one sub-item — the internal-root case of
+      `treeInv_root_split`. All other sub-items are
+      discharged: definitions DONE; `treeInv_leafChain_def`,
+      `treeInv_absErase`, `treeInv_absInsert_noSplit`
+      PROVED (re-proved against the corrected predicate);
+      `treeInv_split_post` steps (i) + (ii) PROVED;
+      `treeInv_leafChain_chainInv` PROVED (after
+      `i2_sep_range` was added); `treeInv_root_split`
+      PROVED into `TreeInv` (leaf-root case).
 - [x] Cluster B — `compareBytes` order characterisation (the
       order debt: everything in `TreeCorrect` is over an
       abstract `LinOrder`; `TreeInv` uses `KeyLt`/`KeyLe` from
@@ -1073,3 +1168,39 @@ proving, as the inventory notes.
   proof, `TreeInvWeak` form proved) — the last two trace to
   the `TreeInv.i3_link` definition issue flagged for Ryo in
   the Stage 2 item-5 note.
+- Round 5 (2026-11-30): audit at 148 theorems — one removal
+  (`treeInv_root_split_not_strong`, obsolete after the
+  `i3_link` redefinition) and seven additions
+  (`treeInv_of_weak`, `treeInv_weak_iff`,
+  `treeInv_leafChain_chainInv`, `inTree_post_decomp`,
+  `inTree_post_fwd`,
+  `treeInv_split_post_with_sib_link_end`,
+  `treeInv_split_post`), each depending on a SUBSET of
+  `[propext, Classical.choice, Quot.sound]`: across all 148
+  audited theorems, 121 use the full set, 10 use
+  `[propext, Quot.sound]`, 15 use `[propext]` only, and 2
+  use no axioms at all; no `sorryAx`, no native-code axiom
+  anywhere. Full `lake build` green (155 jobs); test suite
+  unchanged at 1,281,142 checks / 0 failures. The round
+  applied Ryo's two definition decisions as a shared-base
+  revision first (the `TreeInv.i3_link` redefinition to the
+  checker-faithful existential form, and the new
+  `TreeInv.i2_sep_range` field), then re-proved the
+  preservation suite against the corrected predicate in
+  parallel worker waves (TreePreserve, TreeFacts, then
+  TreeChainInv and TreeSplitPost as new modules). The
+  split-post worker was stopped once and restarted when the
+  second decision landed mid-round (its base went stale);
+  the restart cost was one partial module draft, and the
+  restarted worker completed both recorded obligations.
+  Net effect on the two Round 4 falsifications:
+  `treeInv_root_split`'s strong form is now simply
+  `treeInv_root_split` (the falsification is resolved —
+  the old clause was the defect), and
+  `treeInv_leafChain_chainInv` is proved (the new field
+  excludes the Round 4 counterexample at P: [95] ∉
+  [none, [3])). `treeInv_root_split`'s hypothesis list is
+  unchanged from Round 4; only its conclusion strengthened
+  (`TreeInvWeak` → `TreeInv`). Cluster A remains open only
+  for the internal-root case of the root split. No
+  implementation file was touched; no `private` removals.
