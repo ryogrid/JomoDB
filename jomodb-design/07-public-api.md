@@ -18,15 +18,26 @@ a `Tx` may not.
 class Db {
   public:
     static std::expected<Db, ErrorState> open(std::string_view filepath);
+    static std::expected<Db, ErrorState> open_with_options(
+        std::string_view filepath, const Options& options);
     std::expected<void, ErrorState> shutdown() const;
     // Db is a copyable handle (shared_ptr inside); all member
     // functions are const and thread-safe (section 4).
+};
+
+struct Options {
+    std::size_t frame_count = 1024;  // buffer pool frames
 };
 ```
 
 - `Db::open` opens the database at `filepath` if it exists (running
   recovery first, `05-wal-and-recovery.md`), or initializes a new one
   if it does not (R18). The WAL file is `filepath + ".wal"`.
+- `Db::open_with_options` is the same open with explicit options
+  (decision D4): `Options` is a plain struct with default member
+  initializers whose one field, `frame_count`, sets the buffer pool
+  size (`04-buffer-pool.md` section 1). `Db::open` is the wrapper
+  that uses the defaults.
 - On failure it returns an error result: `Error::Io` (files cannot be
   created/opened) or `Error::Corrupt` (exactly one of the two files
   exists, or the files are inconsistent in a way the rebuild below
@@ -269,9 +280,9 @@ The contract below is therefore **documented**, and is enforced only
 where the language allows (move-only `Tx`) — the rest is on the caller,
 exactly as with the standard library's own containers.
 
-- `Db` is thread-safe. Its member functions (`begin`, `shutdown`,
-  `close`) are `const` and may be called from any thread at any
-  time; all shared state is behind the internal synchronization of
+- `Db` is thread-safe. Its member functions (`begin`, `shutdown`)
+  are `const` and may be called from any thread at any time; all
+  shared state is behind the internal synchronization of
   `01-architecture.md` section 3. Share one `Db` across threads by
   reference, or copy the handle (copies share the same internal
   state) if shared ownership is needed.

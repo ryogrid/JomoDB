@@ -31,7 +31,7 @@ All integers little-endian. Each record:
 | 0 | 4 | total length | length of the whole record including this field and the CRC; lets a scanner step record to record |
 | 4 | 1 | record type | 1 = Update, 2 = Commit, 3 = Abort, 4 = Checkpoint |
 | 5 | 8 | transaction ID | |
-| 13 | 8 | prev LSN | LSN of this transaction's previous record; 0 = none (first record of the transaction). Chains a transaction's records for undo |
+| 13 | 8 | prev LSN | LSN of this transaction's previous record; 0 = none (first record of the transaction) |
 | 21 | … | type-specific body | below |
 | len-4 | 4 | CRC-32C | over all preceding bytes of the record |
 
@@ -116,6 +116,15 @@ transaction: after `tx.commit()` returns success, the transaction's changes
 survive a crash, because recovery will find the Commit record and redo
 the updates.
 
+If appending the Commit record or flushing it fails, the transaction
+is marked aborted and its locks are released, but no runtime rollback
+is attempted: its changes remain applied in the in-memory tree state,
+and the WAL content at the next recovery decides the transaction's
+outcome. The failure latches the log manager's sticky I/O error, so
+the `Db` is poisoned — `Db::begin` fails with `Error::Io` and every
+operation on a still-active transaction returns `Error::Io` — until
+the database is reopened.
+
 **Rollback** (explicit, or forced by an abort): undo the write set in
 reverse order using the before-images (through normal tree operations,
 each stamped with a fresh page LSN — but no new WAL records are written
@@ -138,8 +147,10 @@ the Update records' before-images. Both paths converge to the same
 logical state.
 
 **Shutdown**: `Db::shutdown` (`07-public-api.md` section 1) appends
-nothing while it aborts the active transactions — each is closed by
-the ordinary Abort record of the rollback protocol above. Only after
+nothing while it aborts the active transactions — each transaction
+with a write set is closed by the ordinary Abort record of the
+rollback protocol above, and a read-only transaction appends no
+record. Only after
 the last abort, the zero-active verification, the write-back of all
 dirty pages, and the DB-file sync does it append a single Checkpoint
 record (section 2) and flush the WAL up to and including that record.
@@ -290,13 +301,13 @@ Invariant: `flushed_lsn <= written_lsn <= next_lsn`.
   may write the same bytes to the same offsets; the bytes are
   identical, so the duplication is harmless. Called (a) at commit,
   (b) by the buffer pool before writing back a dirty page (WAL
-  rule), (c) at `Db::shutdown` and `Db::close`. The WAL rule consequence, stated once
+  rule), (c) at `Db::shutdown` and by the internal close protocol. The WAL rule consequence, stated once
   here: a page write-back may treat an LSN
   as durable only via `flushed_lsn`, which never covers bytes not
   yet written to the file.
 - Flushing is never done per append: an append by itself performs no
   sync, and flushing happens only at commit, under the WAL rule, at
-  shutdown, and at close. A commit's flush carries every record
+  shutdown, and in the internal close protocol. A commit's flush carries every record
   buffered up to its Commit record — including other transactions'
   records — so
   concurrent committers are batched incidentally (group commit,
@@ -332,6 +343,10 @@ transaction whose Commit record is torn away is a loser). Build:
   the valid prefix (0 when there is none). Checkpoint records are
   otherwise stepped over like any other record and enter neither
   set: they belong to no transaction.
+- `max_tx_id`: the largest transaction ID appearing in the valid
+  prefix. `Db::open` seeds its next transaction ID above this value
+  and above the meta page's counter, so an ID already present in
+  the log is not reused.
 
 Also record `valid_log_end` = offset just past the last valid record. New
 appends after recovery start at `valid_log_end` (the torn tail is simply

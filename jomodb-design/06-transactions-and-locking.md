@@ -10,15 +10,27 @@ happens:
 
 - `tx.commit()` -> **committed**: append the Commit record, flush the
   WAL past it, release all locks, discard the write set.
-- `tx.rollback()` -> **aborted**: append an Abort record (its LSN is
-  the one the undo stamps on the pages it dirties, section 4), undo
-  the write set (section 4), release all locks.
+- `tx.rollback()` -> **aborted**: for a transaction with a write
+  set, append an Abort record (its end offset is the stamp the undo
+  applies to the pages it dirties, section 4), undo the write set
+  (section 4), and release all locks. A transaction with no write
+  set appends no Abort record.
 - A no-wait lock conflict, an `Error::BufferFull` from the buffer pool,
-  or an I/O error during any operation -> **aborted**, forced: the
+  or an I/O error during a data operation -> **aborted**, forced: the
   library performs the same steps as rollback immediately (R16), and the
   operation that triggered the abort returns an error result
   (`Error::TxAborted`) (or the specific I/O error) instead of its
   normal result.
+
+Commit failure is the exception to forced rollback: if appending or
+flushing the Commit record fails, `tx.commit()` marks the
+transaction aborted and releases its locks, but runs no runtime
+undo and leaves its changes applied in memory. The WAL content at
+the next recovery decides the transaction's outcome. The failure
+latches the log manager's sticky I/O error, so the `Db` is
+poisoned: `Db::begin` fails with `Error::Io` and every operation
+on a still-active transaction returns `Error::Io` until the
+database is reopened.
 
 After the terminal transition the `Tx` object is inert: every method on
 it returns an error result (`Error::TxNotActive`). A `Tx` object is
@@ -126,15 +138,16 @@ waits cannot deadlock (R15).
 
 ## 3. Abort semantics (R16)
 
-When any operation of an active transaction cannot proceed — lock
-conflict, `Error::BufferFull`, I/O error — the library, before
+When a data operation of an active transaction cannot proceed —
+lock conflict, `Error::BufferFull`, I/O error — the library, before
 returning the error to the caller:
 
 1. Marks the transaction aborted (no further operations will run).
-2. Appends an Abort record (the **Rollback** passage of
-   `05-wal-and-recovery.md` section 3 for the flush discipline).
-   This comes before the undo: the record's
-   LSN is the one the rollback stamps on the pages it dirties.
+2. If the write set is non-empty, appends an Abort record (the
+   **Rollback** passage of `05-wal-and-recovery.md` section 3 for
+   the flush discipline). This comes before the undo: the record's
+   end offset is the stamp the rollback applies to the pages it
+   dirties. A transaction with no write set appends no Abort record.
 3. Rolls back its write set (section 4).
 4. Releases all its locks.
 5. Returns an error result (`Error::TxAborted`) for a lock conflict
@@ -144,7 +157,9 @@ returning the error to the caller:
 
 The caller may then start a fresh transaction with `Db::begin` and retry
 the whole unit of work if it wishes; retry policy is the application's
-business, the library never retries internally.
+business, the library never retries internally. A latched WAL I/O
+error is the exception: the `Db` is poisoned and `Db::begin`
+returns `Error::Io` until the database is reopened.
 
 Tree errors during `Put`/`Delete` take the same abort path. This
 includes a separator posting that fails after the triggering key was
@@ -171,8 +186,14 @@ is the true pre-transaction state.
 Rollback uses raw tree operations (no lock acquisition — the transaction
 still holds all its locks, so no other transaction can be touching these
 keys) and does not write new Update records; the Abort record covers
-recovery. Pages dirtied by rollback are stamped with the Abort record's
-LSN as described in `05-wal-and-recovery.md`.
+recovery. Pages dirtied by rollback are stamped with the Abort
+record's end offset; if that record cannot be appended, they are
+stamped with the end offset of the transaction's last appended
+record, as described in `05-wal-and-recovery.md`.
+
+This runtime undo is not used for a failed commit (section 1):
+the failed transaction's changes stay applied in memory, and
+recovery resolves its outcome from the WAL.
 
 If rollback itself hits an I/O error, the transaction is still released
 (locks released, state = aborted) and the error is reported; recovery at

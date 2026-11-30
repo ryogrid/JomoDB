@@ -21,7 +21,7 @@ every point that the requirements leave open is collected in
 | `02-files-and-pages.md` | The two files (DB file, WAL file), the meta page, and the exact 4 KiB page layouts. Derives the maximum key and value sizes. |
 | `03-b-link-tree.md` | The B-link tree container: invariants, search / insert / delete / scan procedures, latch protocol, splits, root handling. Based on the reference implementation `ryogrid/bptree-with-cursor`. |
 | `04-buffer-pool.md` | Buffer pool frames, page table, pinning and latching rules, Clock victim selection, write-back and the WAL rule. |
-| `05-wal-and-recovery.md` | WAL record format, LSN assignment, commit protocol, and the recovery procedure (analysis / logical redo / logical undo). No checkpoints, no log truncation. |
+| `05-wal-and-recovery.md` | WAL record format, LSN assignment, commit protocol, and the recovery procedure (analysis / logical redo / logical undo). No log truncation. |
 | `06-transactions-and-locking.md` | Transaction lifecycle and the SS2PL-NoWait lock manager: lock modes, no-wait abort semantics, interaction with page latches, phantom behaviour. |
 | `07-public-api.md` | The library API (`Db::open`, `Db::begin`, `Tx::put/get/delete_/scan_range/commit/rollback`), the public error type, and the thread-safety contract. |
 | `08-client-repl.md` | The simple client application with a REPL interface: commands, behaviour, example session. |
@@ -37,14 +37,15 @@ every point that the requirements leave open is collected in
   (POSIX file descriptors: `::open`, `::pread`, `::pwrite`, `::fsync`) used
   for file I/O and sync-to-disk, which ISO C++ does not provide; see decision
   D2 in `10-open-decisions.md`.
-- Platform: x64 Linux only.
+- Platform: x86-64 Linux and AArch64 macOS.
 - One database namespace; entries are (key, value) pairs; keys are unique.
 - Keys are UTF-8 strings, compared bytewise (UTF-8 byte order equals
   code-point order). Values are byte strings that fit in one page; the exact
   maximum is derived in `02-files-and-pages.md` (absolute ceiling 4,025 bytes;
   guaranteed minimum capacity 1,978 bytes for any legal key).
 - Storage: exactly two files — the DB file and the append-only WAL file. The
-  WAL file is never truncated. No checkpoints. No mmap.
+  WAL file is never truncated; Checkpoint records mark the recovery
+  point inside the log without shortening it. No mmap.
 - All access goes through transactions. Transactions run concurrently, one
   `Tx` object per transaction. The `Db` handle is safe to share between
   threads (a documented contract backed by internal synchronization); a `Tx`

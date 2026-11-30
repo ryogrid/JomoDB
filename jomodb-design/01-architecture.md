@@ -38,7 +38,7 @@ only; no component reaches around a layer.
    files        | Disk manager                              |  02-files-and-pages.md
                 |  - DB file: positioned read/write of      |
                 |    whole pages                            |
-                |  - WAL file: append writes, ::fsync       |
+                |  - WAL file: append writes, sync          |
                 +-------------------------------------------+
 ```
 
@@ -48,8 +48,10 @@ only; no component reaches around a layer.
   I/O (`::pread` / `::pwrite`); appends record bytes to the WAL file
   (`::pwrite` at the tracked end offset — appends are serialized by the
   log manager, so this is exactly append semantics) and syncs
-  (`::fsync`) on request. ISO C++ offers no fsync and no portable way to
-  obtain a file descriptor from `std::fstream` / `std::FILE`, so this
+  on request (the durability barrier: `::fsync` on Linux,
+  `fcntl(F_FULLFSYNC)` on macOS — decision D16). ISO C++ offers no
+  fsync and no portable way to obtain a file descriptor from
+  `std::fstream` / `std::FILE`, so this
   one component uses the platform C interface — not a third-party
   library; see decision D2 in `10-open-decisions.md`. Contains no
   caching and no policy.
@@ -330,7 +332,7 @@ gate.
 | Design primitive | Facility |
 |---|---|
 | Positioned read/write of whole pages | POSIX `::pread` / `::pwrite` on a file descriptor (disk manager; D2) |
-| fsync / fdatasync | POSIX `::fsync` / `::fdatasync` (the design uses `::fsync`; see `05-wal-and-recovery.md`) |
+| fsync / fdatasync | POSIX `::fsync` / `::fdatasync` on Linux; on macOS `fcntl(F_FULLFSYNC)` for both (with `::fsync` as the fallback for filesystems without support), because Darwin has no `::fdatasync` and its `::fsync` does not flush the drive cache (decision D16). The library's flush paths use the full-sync entry point; see `05-wal-and-recovery.md` |
 | Mutex / read-write latch / condition variable | `std::mutex`, `std::shared_mutex`, `std::condition_variable` |
 | Atomics | `std::atomic` (`std::atomic<std::uint64_t>`, `std::atomic<bool>`) |
 | Spawnable OS threads with shared memory | `std::thread` — used by tests and host applications only; the library spawns none |
@@ -344,11 +346,7 @@ reads and writes only. Toolchain policy: C++23 with GCC >= 13 or
 Clang >= 17, built by CMake >= 3.20; no compiler extensions are used.
 Dialect naming, stated plainly: the project is C++23, selected in
 CMake as `CMAKE_CXX_STANDARD 23` (which passes `-std=c++23` to
-GCC 13) with `CMAKE_CXX_EXTENSIONS OFF`. (An earlier draft of these
-documents designated the language "C++22" — the "C++22-era draft
-mode (C++2b)". That designation was wrong — there is no published
-C++22 standard — and was corrected on 2026-11-29; the CMake setting
-itself never changed.)
+GCC 13) with `CMAKE_CXX_EXTENSIONS OFF`.
 
 ## 7. Ownership and RAII design
 

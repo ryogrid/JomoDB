@@ -6,11 +6,11 @@ The buffer pool caches DB file pages in memory. It is the only path
 between the B-link tree and the DB file: the tree never calls the disk
 manager directly.
 
-- Number of frames: fixed at `Db::open` time. The public API is
-  `Db::open(filepath)` with no size parameter (R18), so the frame count
-  is the compiled-in default `DEFAULT_FRAME_COUNT = 1024` (4 MiB of page
-  data). Making it configurable is decision D4 in
-  `10-open-decisions.md`.
+- Number of frames: fixed when the database is opened, from
+  `Options::frame_count`. `Db::open(filepath)` uses the default
+  `kDefaultFrameCount = 1024` (4 MiB of page data);
+  `Db::open_with_options(filepath, options)` supplies another count
+  (decision D4).
 - Frame size is exactly `PAGE_SIZE` (4096) bytes of page data, plus
   bookkeeping stored outside the page bytes.
 
@@ -113,18 +113,19 @@ Fetch steps:
      (`Error::BufferFull`). Mark the victim `evicting = true` and
      reserve it with `pin_count = 1`, then release `pool_mutex`. The
      victim's old page **stays mapped** in the page table while
-     eviction is in progress: a concurrent fetch of that old page sees
-     the `evicting` flag and waits (below), instead of missing and
-     loading a second, stale copy of the page from disk.
+     eviction is in progress, and the reserved frame is also claimed
+     for `page_id` in the page table: a concurrent fetch of either
+     page sees the `evicting` flag and waits (below), instead of
+     missing and loading a second copy of either page from disk.
 2. Eviction/loading path (no `pool_mutex` held): if the victim is
    dirty, write back its old page first (section 5) — the old mapping
    is still in place and marked `evicting`, so no other frame can load
    the same page meanwhile. Then, under `pool_mutex`, remove the old
-   page's mapping, map `page_id` to this frame with `loading = true`,
-   and clear `evicting`. Read the requested page from the DB file into
-   the frame. Verify the page checksum; a mismatch is
-   `Error::Corrupt`. Clear `loading` under `pool_mutex` and notify the
-   load condition variable.
+   page's mapping, set the frame's page to `page_id` with
+   `loading = true`, and clear `evicting`. Read the requested page
+   from the DB file into the frame. Verify the page checksum; a
+   mismatch is `Error::Corrupt`. Clear `loading` under `pool_mutex`
+   and notify the load condition variable.
 3. Acquire the frame latch in `latch_mode` and return the guard.
 
 Concurrent fetches of the same page: the `loading` and `evicting`
@@ -168,11 +169,12 @@ loop:
 
 ## 5. Write-back and the WAL rule
 
-A dirty victim is written back before reuse; dirty pages are also
-written back opportunistically at `Db::close` (all dirty frames
-flushed, then the WAL flushed — after a clean close, recovery at the
-next open is a no-op verification pass). There is no background flush
-thread and no checkpoint (R9).
+A dirty victim is written back before reuse. Termination also
+writes back every dirty frame and syncs the DB file: `Db::shutdown`
+then appends its Checkpoint record and flushes the WAL before
+closing the files, while the internal close protocol instead
+flushes the WAL through `next_lsn` before closing them. There is
+no background flush thread and no periodic checkpoint (R9).
 
 Write-back of a page with page LSN `L` must obey the WAL rule:
 
@@ -196,7 +198,9 @@ eventually, and any page lost by an OS crash is reconstructed by WAL
 redo at the next open, because the WAL record for every change on that
 page was synced before the change could be acknowledged and the WAL
 rule guarantees the log was flushed before the page was ever written.
-A final `::fsync` of the DB file is issued at `Db::close`. (If
+Both termination protocols sync the DB file after writing back
+dirty pages — `Db::shutdown` before it appends the Checkpoint
+record, and the internal close before it flushes the WAL. (If
 the OS loses a *torn* page — a partially written 4 KiB block — the
 checksum detects it; the page's exact prior content is not
 reconstructible, but the database is: `Db::open` rebuilds the

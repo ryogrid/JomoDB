@@ -22,9 +22,8 @@ without embellishment.
   access, so file I/O uses the POSIX file-descriptor interface of the
   fixed target platform; this is recorded as decision D2 in
   `10-open-decisions.md`, not treated as a third-party library.)
-- R3. Target platforms are x64 Linux and AArch64 macOS (the macOS
-  target was added 2026-11-29; decision D16 in
-  `10-open-decisions.md`).
+- R3. Target platforms are x64 Linux and AArch64 macOS (decision
+  D16 in `10-open-decisions.md`).
 - R4. mmap must not be used. All file access goes through explicit
   read/write system calls on file descriptors.
 
@@ -37,7 +36,7 @@ without embellishment.
   algorithm.
 - R7. JomoDB creates exactly two files: the DB file and the WAL log file.
 - R8. The log file is append-only and is never truncated.
-- R9. Checkpoints are not implemented.
+- R9. Periodic checkpoints are not implemented.
 - R10. WAL is performed: update records are written to the log before the
   corresponding data pages may reach the DB file, and recovery restores the
   logical state of the store. Byte-identical restoration of pages is not
@@ -76,7 +75,13 @@ without embellishment.
   `Tx` handle is not thread-safe and is move-only.
   - `Db::open(filepath)` — opens the database if it exists, initializes
     it if it does not; returns a `Db` object.
+  - `Db::open_with_options(filepath, options)` — as `Db::open`, with
+    caller-chosen options (for example the buffer-pool frame count).
   - `Db::begin()` — returns a `Tx` object for a new transaction.
+  - `Db::shutdown()` — the graceful stop and the only public
+    termination operation: it refuses new transactions, aborts the
+    active ones, flushes and syncs the database file, and appends a
+    Checkpoint record to the WAL.
   - `Tx::put(key, val)` — inserts, or overwrites the value if the key
     already exists.
   - `Tx::get(key)` — returns the value for a key.
@@ -105,7 +110,7 @@ implementation does not grow them by accident.
 - No multiple namespaces / column families / tables.
 - No replication, no networking, no server mode. JomoDB is an embedded
   library linked into the host process.
-- No checkpoints and no log truncation (R8, R9): the WAL file grows without
+- No periodic checkpoints and no log truncation (R8, R9): the WAL file grows without
   bound for the life of the database. This is an accepted consequence of the
   requirements, recorded here so it is a decision and not a surprise.
 - No page compaction or merge-on-delete: as in the reference implementation,

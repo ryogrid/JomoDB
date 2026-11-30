@@ -204,6 +204,12 @@ memory bandwidth — lock-manager, latch, or pool-mutex contention
 showing up as the limiter is a failure of the D15 requirement, not a
 passing result.
 
+The scaling item is the one acceptance item that remains open: on
+the development VM the disjoint-key workload already saturates the
+VM's shared ~1.5-CPU quota at 2 threads, so near-linear scaling
+cannot be demonstrated there; it is left to a run on an unquota'd
+machine (see `bench/RESULTS.md` and `TODO.md`).
+
 Size estimate: ~300 lines of fixes + tests.
 
 ## Phase 5 — REPL client and end-to-end tests
@@ -260,4 +266,4 @@ Size estimate: ~250 lines.
 | ThreadSanitizer builds run roughly an order of magnitude slower | Phase 4 evidence is gathered at reduced volume | TSan run uses reduced iteration counts but the full contention shapes; the 100-consecutive-run acceptance on the plain build carries the volume |
 | No-wait abort rates under hot-key contention make the stress test flaky | test noise | contention tests assert bounded completion with retries, not zero aborts; aborts are correct behaviour |
 | Unbounded WAL growth surprises users | operational | documented as a requirement consequence (R8/R9) in README and in `00-overview-and-requirements.md`; no silent fix attempted |
-| Torn DB page after power loss is unrecoverable | data loss in a rare path | documented limitation (`05-wal-and-recovery.md` section 7); decision D8 records the full-rebuild fallback as possible future work (superseded 2026-11-29: D8 was decided (b) with automatic fallback and implemented as Phase 7; current text is `05-wal-and-recovery.md` section 7) |
+| Torn DB page after power loss | the torn page's content is lost from the DB file | `Db::open` rebuilds the DB file automatically by replaying the WAL's valid prefix (decision D8(b), implemented as Phase 7; `05-wal-and-recovery.md` section 7); the residual exposure is a torn page together with an empty or missing WAL, where the open fails with `Error::Corrupt` rather than fabricating an empty database |

@@ -38,8 +38,9 @@ the disk manager's small RAII file class: `::open`, `::pread`,
 C++ provides **no** sync-to-disk operation, and no portable way to
 obtain a file descriptor from `std::fstream` or `std::FILE`, so a
 pure-ISO-C++ implementation cannot make commit durability promises at
-all. The route taken is the platform C interface of the fixed target
-(x64 Linux, R3) — it is part of the operating system's ABI, not a
+all. The route taken is the platform C interface of the fixed targets
+(x86-64 Linux and AArch64 macOS; R3 as extended by D16) — it is
+part of the operating system's ABI, not a
 third-party library, and it is the same class of solution an earlier
 version of this design used via FFI in a language whose standard
 library likewise lacked fsync. Positioned I/O (`::pread`/`::pwrite`)
@@ -92,7 +93,7 @@ Affects: `07-public-api.md` section 1.
 count is the compiled-in default of 1,024 frames (4 MiB).
 
 **Options.**
-- (a) Fixed default only (current design).
+- (a) Fixed default only.
 - (b) Add an options struct with a second open function:
   `Db::open_with_options(filepath, Options{ .frame_count = N })`,
   where `Options` is a plain struct with default member initializers,
@@ -101,9 +102,10 @@ count is the compiled-in default of 1,024 frames (4 MiB).
   required signature.
 - (c) Read an environment variable at open.
 
-**Recommendation:** (a) for the first implementation; (b) if tuning is
-ever needed. (c) is rejected: hidden configuration in a library is a
-debugging trap.
+**Recommendation:** (b): `Db::open` keeps the required signature as
+the default-options wrapper, and tuning uses `Db::open_with_options`
+with `Options{ .frame_count = N }` (default 1,024 frames). (c) is
+rejected: hidden configuration in a library is a debugging trap.
 
 Affects: `04-buffer-pool.md` section 1, `07-public-api.md`.
 
