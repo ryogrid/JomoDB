@@ -53,12 +53,12 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include "db_inner.hpp"
-#include "disk_manager.hpp"
-#include "file.hpp"
+#include "core/db_inner.hpp"
+#include "storage/disk_manager.hpp"
+#include "storage/file.hpp"
 #include "jomodb/jomodb.hpp"
-#include "log_manager.hpp"
-#include "tree.hpp"
+#include "wal/log_manager.hpp"
+#include "tree/tree.hpp"
 #include "tree_checker.hpp"
 
 namespace {

@@ -6,7 +6,7 @@
 #include <string>
 
 #include "jomodb/jomodb.hpp"
-#include "lock_manager.hpp"
+#include "tx/lock_manager.hpp"
 
 namespace {
 

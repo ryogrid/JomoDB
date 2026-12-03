@@ -6,8 +6,18 @@ instruction — its first incarnation pointed at the openrouter-lene line).
 
 ## Ground rules (from the commission)
 
-- The public embedded API (`include/jomodb/jomodb.hpp`) stays unchanged.
-  Everything internal may be redesigned.
+- The public embedded API (`include/jomodb/jomodb.hpp`) stays unchanged,
+  except the size-limit constants (see the next rule).
+- Keys and values are byte arrays. The maximum size of each is
+  10 GB by default and changeable through the config file (owner's
+  correction, 2026-12-03). This supersedes the old in-page limits
+  (key 1,024 B; value 1,978 B guaranteed) and the OD-1 decision:
+  overflow storage for oversized keys and values is now required.
+- The library's memory use by transactions is capped by a soft limit
+  over the SUM of all transactions' working memory, changeable
+  through the config file (owner, 2026-12-03; default chosen by
+  Muse: 256 MiB). Exceeding the limit spills transaction data to
+  disk instead of failing the transaction.
 - Concurrency control becomes MVCC combined with 2PL, with deadlock
   detection. The WAL/recovery becomes ARIES (with an active transaction
   table). The log is truncated; checkpoints write full page images (FPI);
@@ -43,12 +53,28 @@ instruction — its first incarnation pointed at the openrouter-lene line).
       instruction; the system stays an embedded library
 - [x] D8 Design review by an independent agent; findings applied
 
+## Phase D2 — design revision for configurable sizes (2026-12-03)
+
+- [x] D2-1 `design-mvcc/06-overflow-storage.md` — overflow storage for
+      oversized keys and values (index representation of huge keys,
+      overflow chains, WAL/FPI/vacuum interaction)
+- [x] D2-2 Revise 00 (limits framing; config keys for max key/value
+      size) and 01 (cell format and capacity sections; OD-1 superseded)
+- [x] D2-3 Revise 03 (WAL records for overflow pages; logging of very
+      large values) and 05 (vacuum/FSM for overflow chains)
+- [x] D2-4 `design-mvcc/07-memory-limit-and-spill.md` — transaction
+      memory accounting (sum over all transactions), the soft limit,
+      and the spill-out mechanism; config key added to 00's registry
+- [x] D2-5 Review of the revision; findings applied
+- [x] Config implementation gains the size keys and the memory-limit
+      key (Phase 0 follow-up)
+
 ## Phase 0 — groundwork
 
-- [ ] Reorganise `src/` into hierarchical directories per D1, keeping the
+- [x] Reorganise `src/` into hierarchical directories per D1, keeping the
       build green (ctest 20/20) at every step
-- [ ] Config file loader with the shipped default config
-- [ ] Text logger (levels, rotation policy per D1)
+- [x] Config file loader with the shipped default config
+- [x] Text logger (levels, rotation policy per D1)
 
 ## Phase 1 — WAL and recovery (ARIES)
 
@@ -62,6 +88,7 @@ instruction — its first incarnation pointed at the openrouter-lene line).
 ## Phase 2 — MVCC + 2PL + deadlock detection
 
 - [ ] Version storage and visibility per D2
+- [ ] Transaction memory accounting + spill-out per D2-4
 - [ ] Lock manager rework: 2PL over versioned entries per D2
 - [ ] Deadlock detector per D3 (background + on-wait checks)
 - [ ] Concurrency tests: snapshot reads, write conflicts, deadlock cycles

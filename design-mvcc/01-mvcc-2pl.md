@@ -112,21 +112,32 @@ locates the key's cell chain in its leaf and evaluates visibility
 (section 5). No other component duplicates version data.
 
 The leaf cell format of `jomodb-design/02` section 3.2 gains two
-fields (this is a page-format change; the format-version bump in
-the meta page is handled by `03`):
+fields, and its length fields widen (this is a page-format
+change; the format-version bump in the meta page is handled by
+`03`):
 
 | Size | Field | Notes |
 |---|---|---|
-| 2 | key length `K` | 1..1024, as today |
-| 2 | value length `V` | 0..4009, see section 3.3 |
+| 8 | key length `K` | the full length of the key; keys are byte arrays bounded by `storage.max_key_bytes` (section 3.3) |
+| 8 | key chain head | PageID of the key overflow chain; 0 iff the whole key is stored in this cell (`06-overflow-storage.md` section 3.1) |
+| 8 | value length `V` | the full length of the value; bounded by `storage.max_value_bytes` (section 3.3) |
+| 8 | value chain head | PageID of the value overflow chain; 0 iff the whole value is stored in this cell (`06-overflow-storage.md` section 3.1) |
 | 8 | creator transaction ID | the transaction that created this version; 0 = frozen (section 4.3) |
 | 8 | deleter transaction ID | the transaction that deleted or superseded-by-delete this version; 0 = not deleted |
-| K | key bytes | |
-| V | value bytes | |
+| varies | key bytes, or an in-page key prefix plus an overflow reference | the full key when it fits the cell; an oversized key lives in an overflow chain, and the cell carries a prefix for ordering plus the reference (`06-overflow-storage.md`) |
+| varies | value bytes, or an overflow reference | the full value when it fits the cell; an oversized value lives in an overflow chain the cell references (`06-overflow-storage.md`) |
 
-Cell content size = `20 + K + V`. Internal-node cells are
-unchanged: separators are routing fences, not versions
-(`jomodb-design/03` section 7's reasoning is untouched).
+Cell content size is `48 + K + V` when the key and the value are
+both stored in the cell. A cell that references overflow storage
+carries only the prefix bytes and the chain-head field in place
+of the full key or value, so its size stays small however large
+`K` or `V` is; the chain layout belongs to
+`06-overflow-storage.md`.
+Internal-node cells are unchanged in kind: separators are
+routing fences, not versions (`jomodb-design/03` section 7's
+reasoning is untouched) — though a separator for an oversized
+key is likewise a prefix with an overflow reference, as `06`
+specifies.
 
 Chain layout rules:
 
@@ -164,8 +175,12 @@ Chain layout rules:
   Rejected for this design's scale: it adds a second page type,
   cross-page chain walks under latches, and split/vacuum
   interactions, to save leaf space that the workload does not
-  obviously need. If version chains prove long in practice, this
-  is the first extension to revisit (OD-4).
+  obviously need. (This alternative is about relocating older
+  *versions*; it is distinct from the overflow storage of
+  `06-overflow-storage.md`, which holds an oversized key or value
+  belonging to any version, newest included.) If version chains
+  prove long in practice, this is the first extension to revisit
+  (OD-4).
 - **In-page chains (chosen).** One storage authority (the page),
   one latch discipline (the tree's), WAL/FPI/ARIES treatment
   unchanged in kind — a version is bytes in a page, logged by
@@ -173,32 +188,47 @@ Chain layout rules:
   retained version occupies a full cell in the leaf, which is
   what vacuum (`05`) exists to reclaim.
 
-### 3.3 Consequence for the size limits
+### 3.3 Size limits: configuration-driven, with overflow storage
 
-The cell overhead grows from 4 to 20 bytes. Re-running the
-derivation of `jomodb-design/02` section 5 with
-`LEAF_CELL_OVERHEAD = 20`:
+Keys and values are byte arrays, and their size limits are
+configuration, not consequences of the page format:
 
-- Absolute ceiling: `V <= 4026 - K - HK - 16`, so **4,009 bytes**
-  (was 4,025).
-- Guaranteed capacity: worst legal case `K = 1024, HK = 1024`
-  gives **1,962 bytes** (was 1,978).
-- The per-operation limit check in `Tx::put` gains the same 16
-  bytes; values well below the ceiling are unaffected in
-  practice — the change binds only within 16 bytes of the old
-  limits.
+- The maximum key size is `storage.max_key_bytes` and the
+  maximum value size is `storage.max_value_bytes`
+  (`00-overview.md` section 4.4). Each defaults to **10 GB**
+  (10,737,418,240 bytes). The public header's `kMaxKeySize` and
+  `kMaxValueSize` constants are the compiled-in form of those
+  defaults; a configuration file overrides them at open time
+  (the owner's decision of 2026-12-03; `00` section 1). The
+  per-operation limit checks compare against the configured
+  maxima from the open `Config`, not against constants baked
+  into the cell format.
+- No fixed in-page size guarantee remains. Whether a version's
+  key and value sit inside the leaf cell depends only on whether
+  they fit the cell; a key or value too large for the cell is
+  stored in an overflow chain, and the cell carries a reference
+  (plus, for a key, an in-page prefix for ordering), as
+  specified in `06-overflow-storage.md`. A version chain
+  therefore mixes the two shapes freely: small values are
+  in-page cells, large ones are cells whose payload is a chain
+  reference. The fixed cell fields of section 3.1 (48 bytes: two
+  length fields, the key/value chain-head fields, and the
+  creator/deleter IDs) decide only where
+  the in-page/overflow boundary falls on a given page, never
+  whether a key or value is accepted.
 
-The public header is unchanged, and its published constant
-`kMaxValueSize = 1978` states a guarantee ("any value of at most
-1,978 bytes is accepted for any legal key in any leaf") that the
-new cell format cannot honour in the single worst corner
-(`K = 1024`, high key 1024, `V` in 1963..1978). This document does
-not silently narrow a public guarantee: the conflict is recorded
-as open decision **OD-1** for the owner, with the in-page design
-above as the recommendation (the corner requires a maximum-size
-key, a maximum-size high key, and a near-maximum value at once).
-Until OD-1 is decided, implementers must not treat the 1,978
-guarantee as still proven.
+This replaces the fixed-limit derivation of the old design
+(1,024-byte keys; a 1,978-byte guaranteed value capacity with a
+4,025-byte ceiling, both derived from what fits in one leaf).
+The earlier open decision OD-1 — whether to accept a reduced
+1,962-byte guarantee so that the version metadata could live in
+the cell — was decided in favour of accepting the reduction and
+then superseded the same day (2026-12-03) by the owner's
+size-model correction above: under configuration-driven limits
+with overflow storage, there is no fixed guaranteed in-page size
+left for the metadata to eat into. The version metadata design
+itself is unchanged: creator and deleter IDs still live in the
+cell (section 4.1).
 
 ## 4. Version metadata and transaction status
 
@@ -539,17 +569,19 @@ pinned horizon observable.
 
 ## 11. Open decisions
 
-- **OD-1 — Value-size guarantee vs in-cell metadata.** The
-  16 added metadata bytes reduce the guaranteed value capacity
-  from 1,978 to 1,962 and the absolute ceiling from 4,025 to
-  4,009 (section 3.3), while the public header's `kMaxValueSize`
-  still publishes 1,978. Options: (a) accept the reduction
-  (recommended; the affected corner needs a 1,024-byte key, a
-  1,024-byte high key, and a ≥1,963-byte value simultaneously);
-  (b) keep the guarantee by moving version metadata out of the
-  cell into a separate version store — contradicts the direction
-  fixed in `00`/`03` and reintroduces the dual-authority costs of
-  section 3.2. Needs the owner's call.
+- **OD-1 — Value-size guarantee vs in-cell metadata. SUPERSEDED
+  2026-12-03 by the owner's size-model correction.** OD-1 asked
+  whether the guaranteed value capacity should shrink from 1,978
+  to 1,962 bytes so the version metadata could live in the cell;
+  the owner first accepted the reduction, then replaced the
+  question the same day: keys and values are byte arrays whose
+  maxima are configuration (`storage.max_key_bytes` /
+  `storage.max_value_bytes` in `00` section 4.4), each defaulting
+  to 10 GB, with oversized keys and values held in overflow
+  storage (`06-overflow-storage.md`). No fixed guaranteed in-page
+  size remains (section 3.3), so there is nothing left to decide
+  here. The in-cell version metadata itself (sections 3.1 and
+  4.1) is unaffected.
 - **OD-2 — Should reads also lock?** Alternative: `Get`/
   `ScanRange` take shared locks held to commit (strict 2PL over
   versions), restoring full serializability and eliminating

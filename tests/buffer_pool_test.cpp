@@ -16,10 +16,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include "buffer_pool.hpp"
-#include "disk_manager.hpp"
-#include "file.hpp"
-#include "page.hpp"
+#include "storage/buffer_pool.hpp"
+#include "storage/disk_manager.hpp"
+#include "storage/file.hpp"
+#include "storage/page.hpp"
 
 namespace {
 

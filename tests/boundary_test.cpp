@@ -19,7 +19,7 @@
 #include <unistd.h>
 
 #include "jomodb/jomodb.hpp"
-#include "page.hpp"  // kAbsoluteMaxValueSize (02 section 5)
+#include "storage/page.hpp"  // kAbsoluteMaxValueSize (02 section 5)
 
 namespace {
 

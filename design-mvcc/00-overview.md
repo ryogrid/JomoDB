@@ -15,6 +15,8 @@ The detailed designs live in the sibling documents:
 | `03-wal-checkpoint-meta.md` | WAL record set, full page images (FPI), checkpoint protocol, log truncation, meta page format, fast restart |
 | `04-aries-recovery.md` | ARIES analysis (ATT/DPT), redo, undo with CLR, restart cases |
 | `05-vacuum-and-fsm.md` | Free space map, vacuum algorithm and scheduling inputs |
+| `06-overflow-storage.md` | Overflow chains for oversized keys and values |
+| `07-memory-limit-and-spill.md` | Transaction memory budget (soft limit) and the spill file |
 
 ## 1. What changes and what does not
 
@@ -25,15 +27,25 @@ The detailed designs live in the sibling documents:
   `Db::shutdown`, `Tx::put` / `get` / `delete_` / `scan_range` /
   `commit` / `rollback`, the `Error` taxonomy, and
   `std::expected<T, ErrorState>` returns. Existing host programs and the
-  REPL (`jomodb-cli`) keep working without modification. One
-  caveat, stated plainly: the header file is not edited in this
-  round, so some of its doc comments still describe the
-  pre-enhancement behaviour (the old locking and recovery design)
-  in places. The declarations and the semantics they attach to are
-  unchanged; the comments are known-stale wording. See OD-7.
-- The data model: one namespace of unique UTF-8 keys (at most 1,024
-  bytes) mapped to byte-string values (guaranteed limit 1,978 bytes),
-  stored in a B-link tree over 4 KiB pages behind a Clock buffer pool.
+  REPL (`jomodb-cli`) keep working without modification. Two
+  points about the header itself, stated plainly. First, its size
+  constants change value — the owner's decision of 2026-12-03:
+  `kMaxKeySize` and `kMaxValueSize` stay in the header as the
+  compiled-in **default** key and value size limits, and both
+  become 10 GB (10,737,418,240 bytes), replacing 1,024 and 1,978;
+  the configuration keys `storage.max_key_bytes` and
+  `storage.max_value_bytes` (section 4.4) override them at open
+  time. The new values take effect when the size work is
+  implemented. Second, apart from those two constants the header
+  file is not edited in this round, so some of its doc comments
+  still describe the pre-enhancement behaviour (the old locking
+  and recovery design) in places. The declarations and the
+  semantics they attach to are unchanged; the comments are
+  known-stale wording. See OD-7.
+- The data model: one namespace of unique byte-array keys mapped
+  to byte-array values, stored in a B-link tree over 4 KiB pages
+  behind a Clock buffer pool. The size limits on keys and values
+  are part of what changes in this round; see the list below.
 - The implementation constraints: C++23, standard library + STL only,
   readability over performance, thorough comments, no discouraged
   classical C++ features (no raw owning pointers, no C-style casts, no
@@ -59,6 +71,19 @@ R8, R9, R15 and the corresponding non-goals of
   offset 0.
 - A free space map (FSM) tracks reusable space in pages.
 - Vacuum reclaims dead MVCC versions and empty space, on a schedule.
+- Key and value sizes are configuration-driven. Both are byte
+  arrays; the maximum size of each is 10 GB by default and is set
+  by `storage.max_key_bytes` / `storage.max_value_bytes`
+  (section 4.4). A key or value too large for a leaf cell is held
+  in overflow storage — chains of overflow pages referenced from
+  the cell (`06-overflow-storage.md`). This supersedes the old
+  fixed limits (keys at most 1,024 bytes; values guaranteed to
+  1,978 bytes) by the owner's correction of 2026-12-03.
+- Keys are arbitrary byte strings: the old design's UTF-8
+  validation of keys is dropped (the same byte-array correction).
+  Bytewise lexicographic comparison was already the ordering
+  rule, so key ordering is unchanged; the empty key stays
+  rejected.
 - The library reads a configuration file at open time (a fully
   commented default ships with the repository) and can write a
   human-readable text log file, separate from the WAL, when one is
@@ -129,11 +154,18 @@ Component responsibilities, briefly (details in the sibling documents):
 - **Transaction manager** — as today (Tx states, write sets, lock
   lists), extended so each transaction carries an MVCC snapshot
   timestamp and its created-version list (see `01-mvcc-2pl.md`).
+- **Memory budget** — a counter owned by `DbInner` that charges
+  each transaction for its staged write payloads and working
+  state against `memory.transaction_limit_bytes`; payloads that
+  do not fit are staged in a per-transaction spill file instead
+  of in memory (`07-memory-limit-and-spill.md`).
 - **Version store** — owns the MVCC version chains: which versions of
   a key exist, which transaction created each, and which are visible
-  to a given snapshot. Physically the versions live in tree pages;
-  the version store is the logical layer that interprets them
-  (`01-mvcc-2pl.md`).
+  to a given snapshot. Physically the versions live in tree pages:
+  a small value sits in the leaf cell itself, while an oversized
+  key or value is held in an overflow chain the cell references
+  (`06-overflow-storage.md`); the version store is the logical
+  layer that interprets them (`01-mvcc-2pl.md`).
 - **Lock manager** — the striped per-key lock table of today, changed
   from no-wait to waiting: a conflicting request blocks on a
   condition variable until it is granted, times out, or its
@@ -142,8 +174,10 @@ Component responsibilities, briefly (details in the sibling documents):
   lock manager's wait queues and breaks cycles by aborting a victim
   (`02-deadlock-detection.md`).
 - **B-link tree** — unchanged algorithm; it now reads and writes
-  versioned entries and consults the FSM when choosing a leaf for an
-  insert (`05-vacuum-and-fsm.md`).
+  versioned entries — an entry's key or value may be an overflow
+  reference rather than in-page bytes (`06-overflow-storage.md`) —
+  and consults the FSM when choosing a leaf for an insert
+  (`05-vacuum-and-fsm.md`).
 - **Buffer pool** — unchanged Clock design. It reports dirty-page
   information to the checkpoint writer and the DPT.
 - **Free space map** — an in-memory map of per-page free space,
@@ -206,7 +240,12 @@ section 5.2. Two further files may sit next to them, both
 host-facing: the configuration file the library reads at open
 (section 4.2), and the text log file (plus its rotations) the
 library writes when one is configured (section 5). Nothing ever
-reads the text log back.
+reads the text log back. Finally, a transaction that spills
+staged writes (`07-memory-limit-and-spill.md`) creates a
+transient spill file named `filepath + ".spill." + <txid>` next
+to them; it is unlinked at the transaction's terminal
+transition, any leftover is deleted at the next open, and it is
+never recovery input (`07` section 8).
 
 ## 3. Source layout
 
@@ -306,7 +345,10 @@ read and trivial to parse with the standard library only:
 
 The repository ships **`jomodb.conf`** in the repository root. Every
 key from section 4.4 is present, set to its default value, and
-explained by a comment, so using the file as-is changes nothing. It
+explained by a comment, so using the file as-is changes nothing.
+That includes the `storage.max_key_bytes` and
+`storage.max_value_bytes` entries, present at their 10 GB
+defaults. It
 is the reference copy: to configure a database, copy it next to the
 database file under the name described below and edit the copy.
 
@@ -341,7 +383,8 @@ defaults and overriding the keys the file sets.
   `Options::frame_count` keeps its existing meaning and takes
   precedence over the file's `frame_count` key, exactly as today;
   every other key (checkpoint and vacuum intervals, lock timeouts,
-  scheduler parameters) reaches the components that consume it.
+  scheduler parameters, the storage size limits) reaches the
+  components that consume it.
 - `DbInner`'s internal open entry point (the one the tests already
   use to reach internals) accepts a full `Config`, or an explicit
   configuration file path, for hosts and tests that need direct
@@ -358,6 +401,8 @@ laptop, not tuned for throughput (readability and safety first).
 | Key | Type | Default | Consumed by | Meaning |
 |---|---|---|---|
 | `frame_count` | int | `1024` | buffer pool | Buffer pool frames (4 MiB). Mirrors `Options::frame_count`; on the public open path, `Options` takes precedence (section 4.3). |
+| `storage.max_key_bytes` | int | `10737418240` (10 GB) | transaction layer, tree | Maximum size of a key, in bytes. The header's `kMaxKeySize` is the compiled-in default this key overrides at open (section 1). A key too large for a leaf cell is held in overflow storage (`06-overflow-storage.md`). |
+| `storage.max_value_bytes` | int | `10737418240` (10 GB) | transaction layer, tree | Maximum size of a value, in bytes. The header's `kMaxValueSize` is the compiled-in default this key overrides at open (section 1). A value too large for a leaf cell is held in overflow storage (`06-overflow-storage.md`). |
 | `checkpoint.interval_seconds` | int | `300` | scheduler | Time trigger for checkpoints: at most one checkpoint per interval in steady state. `0` disables the time trigger. |
 | `checkpoint.wal_threshold_bytes` | int | `67108864` (64 MiB) | scheduler | Workload trigger: run a checkpoint once this many WAL bytes have been appended since the last completed checkpoint. `0` disables the workload trigger. |
 | `wal.segment_size_bytes` | int | `16777216` (16 MiB) | log manager | Size of one WAL segment file (`03` section 5.2). Creation-time only: an existing database keeps the segment size recorded in its meta page, and this key is then ignored. |
@@ -369,6 +414,7 @@ laptop, not tuned for throughput (readability and safety first).
 | `scheduler.backoff_max_seconds` | int | `3600` | scheduler | Cap for the idle/failure backoff of section 6.3. |
 | `deadlock.detection_interval_ms` | int | `100` | scheduler | Period of the deadlock-sweep task. Semantics in `02-deadlock-detection.md`. |
 | `tx.lock_wait_timeout_ms` | int | `5000` | lock manager | Maximum time a lock request waits before its transaction is aborted with a timeout. `0` means wait indefinitely (deadlock detection still applies). Semantics in `01`/`02`. |
+| `memory.transaction_limit_bytes` | int | `268435456` (256 MiB) | transaction manager | Soft limit on the total memory charged to all live transactions' staged writes and working state. Oversized staged payloads spill to a per-transaction spill file instead of failing (`07-memory-limit-and-spill.md`). `0` disables the limit. |
 | `log.file` | string | *(empty)* | text logger | Path of the text log. Empty (the default) disables the text log entirely. Relative paths are relative to the working directory. |
 | `log.level` | string | `info` | text logger | Minimum level written: `error`, `warn`, `info`, or `debug`. |
 | `log.max_file_bytes` | int | `16777216` (16 MiB) | text logger | Rotate the text log before it grows past this size. |
@@ -615,9 +661,11 @@ whole set.
   fixed name would collide between two databases in one
   directory.
 - **OD-7: Comment-only edits to the public header.** *Chosen for
-  now:* `include/jomodb/jomodb.hpp` is not edited at all in this
-  round, so some of its doc comments describe the pre-enhancement
-  locking and recovery behaviour (section 1). *Alternative:*
+  now:* apart from the two size constants (whose new values are
+  already decided; section 1), `include/jomodb/jomodb.hpp` is not
+  edited in this round, so some of its doc comments describe the
+  pre-enhancement locking and recovery behaviour (section 1).
+  *Alternative:*
   permit comment-only edits to the header — no declaration,
   signature, or semantics changes — to bring those comments back
   in line with the enhanced design. Nothing in the design depends

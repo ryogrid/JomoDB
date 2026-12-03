@@ -16,8 +16,8 @@
 #include <utility>
 #include <vector>
 
-#include "db_inner.hpp"
-#include "page.hpp"
+#include "core/db_inner.hpp"
+#include "storage/page.hpp"
 
 namespace jomodb_test {
 

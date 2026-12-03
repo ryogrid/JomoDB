@@ -8,8 +8,8 @@
 #include <string_view>
 #include <vector>
 
-#include "crc32c.hpp"
-#include "page.hpp"
+#include "common/crc32c.hpp"
+#include "storage/page.hpp"
 
 namespace {
 

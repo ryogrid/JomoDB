@@ -2,10 +2,15 @@
 
 This document specifies two cooperating pieces of the enhanced
 JomoDB: the **free space map (FSM)**, which tracks how much usable
-space every tree page has, and **vacuum**, the background process
+space every tree page has and accounts for every overflow page,
+and **vacuum**, the background process
 that reclaims the garbage MVCC leaves behind. Both are new; the old
 design had neither (deletes left holes that only a later insert into
 the same page compacted away, and pages were never reused).
+Oversized keys and values live in overflow chains of dedicated
+pages referenced from leaf cells (`06-overflow-storage.md`); the
+FSM tracks those pages individually, while vacuum always collects
+them a whole chain at a time (sections 2 and 4).
 
 ## 1. What the FSM is for — and what it is not for
 
@@ -15,9 +20,11 @@ unlike a heap store — the FSM **never redirects an insert** to a
 different page. Its consumers are exactly three:
 
 1. **Vacuum targeting** (section 4): finding the pages where
-   reclaimable garbage is concentrated.
+   reclaimable garbage is concentrated — and, for overflow chains,
+   the chains whose total garbage is worth collecting.
 2. **Page reuse** (section 5): knowing which pages have been
-   unlinked and may be handed out again by the allocator.
+   unlinked, or detached from an overflow chain, and may be handed
+   out again by the allocator.
 3. **The fragmentation trigger** (section 6): deciding, from totals,
    when a vacuum round is worth running.
 
@@ -32,22 +39,27 @@ FSM space figures.
 
 ## 2. FSM contents and granularity
 
-For every tree page (PageID ≥ 2 — pages 0 and 1 are the meta page
-copies of `03-wal-checkpoint-meta.md` — leaf or internal) the FSM
-stores:
+For every page from PageID 2 up (pages 0 and 1 are the meta page
+copies of `03-wal-checkpoint-meta.md`) — tree leaf, tree internal,
+or overflow — the FSM stores:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `freeBytes` | `uint16_t` | bytes an insert could use after compaction: the free gap **plus** hole bytes (`free_space() + (content region size − live_content_bytes())` in the page layer's terms) |
-| `garbageBytes` | `uint16_t` | estimated reclaimable bytes *within* the used region: dead versions, collectable tombstones, and holes — the part of `freeBytes` that is not already a clean gap, plus dead bytes still counted as live content. This is vacuum's targeting figure |
-| `state` | enum | `InTree`, `Empty` (in tree, zero live entries), `Free` (unlinked, reusable), `Quarantined` (unlinked, not yet reusable — section 5.3) |
+| `freeBytes` | `uint16_t` | for a tree page: bytes an insert could use after compaction: the free gap **plus** hole bytes (`free_space() + (content region size − live_content_bytes())` in the page layer's terms). For an overflow page: always 0 — a chain's unused tail bytes are private to that chain, are never offered to another allocation, and are not FSM-managed |
+| `garbageBytes` | `uint16_t` | for a tree page: estimated reclaimable bytes *within* the used region: dead versions, collectable tombstones, and holes — the part of `freeBytes` that is not already a clean gap, plus dead bytes still counted as live content. For an overflow page: 0 while its chain is retained, and the full page size (4096) once the whole chain is collectable — collection releases the page itself, so the page is the unit of account. A leaf entry never counts overflow payload bytes; a version's in-leaf bytes and its chain's pages are accounted exactly once, in their own entries |
+| `kind` | enum | `TreeLeaf`, `TreeInternal`, `Overflow` — read from the page header whenever the entry is recomputed |
+| `state` | enum | `InTree` (tree page, linked), `Empty` (tree page, in tree, zero live entries), `InUse` (overflow page, member of a retained chain), `Free` (unlinked/detached, reusable), `Quarantined` (unlinked/detached, not yet reusable — section 5.3) |
 
-Granularity is the **exact byte count**, not buckets or fractions.
+Granularity for tree pages is the **exact byte count**, not buckets
+or fractions.
 A page is 4 KiB, so a `uint16_t` holds any figure exactly; exact
 counts keep the code and the tests simple (a page's FSM entry can be
-asserted equal to a recomputation from its image), and at this
-store's scale the memory cost — 5 bytes per page, ~1.25 MB per
-million pages before alignment — is irrelevant. Bucketed schemes
+asserted equal to a recomputation from its image). Overflow pages
+deliberately use page granularity instead: nothing inside a
+retained chain page is reclaimable, and nothing outside the chain
+may use its free tail, so finer figures would buy nothing. The
+memory cost — 6 bytes per page, ~6 MB per million pages before
+alignment — is irrelevant at this store's scale. Bucketed schemes
 exist to save memory in much larger systems; readability wins here.
 
 **In-memory structure.** One `std::vector<FsmEntry>` indexed by
@@ -83,8 +95,12 @@ any page touched for any reason gets a correct entry.
 | Leaf or internal split | recompute both pages; create the new page's entry |
 | Separator posting (insert into internal page) | recompute the internal page |
 | Page freshly allocated and formatted | create entry (`freeBytes` = empty-page capacity, state `InTree`) |
+| Overflow page freshly allocated and formatted | create entry (`kind` = `Overflow`, state `InUse`, both figures 0) |
+| Overflow page written after creation | **does not occur** — an overflow page is written exactly once, at creation (the row above); it is never filled further, extended, or modified afterwards (`06-overflow-storage.md` section 2.2), so no later write event updates its entry. Reachability and garbage status are not image-derived in any case — see below |
+| Vacuum evaluates a version whose payload is overflowed | refresh the whole chain's `garbageBytes` from the version's collectability (section 4): 0 while retained, 4096 per page once collectable |
 | Vacuum rewrites a page (section 4) | recompute; possibly transition state |
-| Vacuum unlinks a page (section 5) | state → `Quarantined`, `freeBytes`/`garbageBytes` = 0 |
+| Vacuum unlinks a tree page (section 5) | state → `Quarantined`, `freeBytes`/`garbageBytes` = 0 |
+| Vacuum frees an overflow chain (section 5.3) | every page of the chain → `Free` directly (overflow pages are never quarantined — section 5.3) |
 | Buffer pool eviction / write-back | **none** — eviction does not change content |
 | Redo applies a record to a page during recovery | recompute at the end of recovery for every page redo touched (section 7) |
 
@@ -93,9 +109,33 @@ the page dirty (the stamp path in `Tree::put`/`erase`), so no
 operation site can forget: dirtying a page and updating its FSM
 entry are one combined step from the caller's point of view.
 
+One deliberate exception to recompute-from-image: an overflow
+page's `garbageBytes` depends on the *referencing version's*
+collectability (the horizon, the successor's commit sequence, the
+creator's published outcome), which the page image does not know.
+It is refreshed when vacuum evaluates the version — vacuum is the
+only consumer of the figure, and it evaluates a leaf's versions
+before acting on them, so a stale 0 can delay a chain's collection
+to the round that examines its leaf, but can never collect a chain
+early.
+
 ## 4. Vacuum: what it collects
 
-Vacuum reclaims three kinds of garbage, all inside leaf pages:
+Vacuum reclaims four kinds of garbage. The first three live in
+leaf pages; the fourth is the overflow chains those leaves
+reference. Where a version's key or value is oversized, its bytes
+sit in an overflow chain (`06-overflow-storage.md`) and only a
+small reference cell sits in the leaf. Chain ownership follows
+`06` section 2.3, and the collection units follow it: a version's
+**value chain belongs to that version**, so the collection unit
+for a version is the reference cell in the leaf plus every page
+of its value chain. The **key chain belongs to the key** — it is
+shared by all of the key's version cells in the leaf — so it is
+part of no single version's collection unit and is freed only
+when the key's last version cell is collected. No rule below ever
+collects part of a chain: a chain is retained in full while its
+owner is retained, and released in full once the owner is
+collectable.
 
 1. **Dead MVCC versions.** Under `01-mvcc-2pl.md`, a key's versions
    form a chain, newest first. A non-newest version V, superseded by
@@ -118,6 +158,20 @@ Vacuum reclaims three kinds of garbage, all inside leaf pages:
    compensate can be collected from under it. No horizon
    comparison is needed, because no snapshot could ever have seen
    the version.
+4. **Unreferenced overflow chains.** A chain whose transaction
+   aborted or crashed before its leaf version was published — or
+   whose version undo removed — is referenced by nothing at all.
+   These are freed **directly by abort cleanup**, not by vacuum
+   and not after any verification: when a transaction's abort
+   processing completes — at runtime, or in recovery when the
+   loser's undo completes — it frees every chain it created and
+   every chain on its detached-chain list (`06-overflow-storage.md`
+   section 5.3, cases 1 and 3). No horizon comparison and no
+   reachability check is needed: the chains were referenced only
+   by the aborting transaction's own uncommitted versions, so no
+   reader can exist. A crash between the reference's destruction
+   and the free leaks the pages; the FSM rebuild's reachability
+   pass (section 7) is the catch-all that recovers them.
 
 Vacuum also compacts each page it rewrites (holes disappear — the
 page layer already rewrites contents contiguously on compaction),
@@ -150,6 +204,17 @@ The rules of section 4 are then the whole safety argument:
 - Never collect any version created by a transaction that is still
   active, committed-or-not: its fate and its successors are not
   final.
+- Never collect a subset of an overflow chain, and never collect
+  a chain that any retained version still references — including
+  a non-newest version that is not yet collectable and a
+  not-yet-collectable tombstone. Chain pages need **no epoch
+  quarantine** (contrast the unlinked tree pages of section 5.3):
+  a reader streams a chain under the protection of its own
+  snapshot — it reached the chain through a version its snapshot
+  sees, so the horizon rules above already guarantee that the
+  version, and with it the chain, survives while that reader is
+  active. The reader's snapshot is the pin
+  (`06-overflow-storage.md` section 5.3).
 - A page is rewritten only while holding its **exclusive latch**,
   and the rewrite is WAL-logged before the page is dirtied (section
   4.2), so a crash mid-vacuum leaves either the old page (vacuum's
@@ -173,6 +238,21 @@ reversed, so no undo payload exists. If the crash interrupts a
 round, the next round simply re-derives its candidates from the
 FSM; partially vacuumed state is a valid state.
 
+Freeing an overflow chain writes no record per chain page. The
+only logged act is the leaf rewrite that removes the referencing
+version (a PageRewrite, as above) — **reference removal comes
+first**, while the chain is still intact; the chain pages are
+then marked `Free` directly in the FSM (section 5.3). Freeing is
+unlogged because the FSM is derived state that recovery rebuilds
+(section 7). If a crash intervenes after the leaf rewrite but
+before the free completes, the recovered database simply holds
+leaked pages — still marked `InUse`, referenced by nothing —
+which the rebuild's reachability pass recovers (section 7). A
+chain page that is later reused is formatted and published
+through the ordinary allocation path, whose only log record is
+its first-publication PageImage (`03-wal-checkpoint-meta.md`
+section 3.1, trigger 2; `06-overflow-storage.md` section 5.1).
+
 ## 5. Page reclamation and PageID reuse
 
 ### 5.1 The policy change, stated plainly
@@ -184,6 +264,15 @@ by the allocator — as a split sibling or a new root — instead of
 extending the file. Everything else about allocation is unchanged:
 the allocator still extends the file (via the meta page's
 `pageCount`) when no reusable page is available.
+
+Overflow pages join the same PageID pool. A freed overflow page
+may be handed out again for any purpose — tree page or overflow
+page; formatting overwrites its header and kind. It skips all
+three stages below: it was never linked into the tree (nothing to
+unlink, no `Empty` state), and it needs no quarantine either —
+reference removal is its point of no return, and its pages become
+`Free` directly under the snapshot-pin argument (sections 4.1
+and 5.3).
 
 Reuse is deliberately conservative, in three stages — a page must
 pass all three before its ID is recycled:
@@ -261,6 +350,36 @@ checkpoint was considered and rejected: its argument is
 operational — "a descent cannot span a checkpoint" — not a proof.
 See open decision O1.)
 
+**Overflow chain release.** Overflow pages are **not**
+quarantined and take no epoch condition — the operation-epoch
+machinery above protects unlinked *tree* pages, whose PageIDs
+in-flight descents can still hold; no descent ever holds an
+overflow PageID, and a chain reader is pinned by its own snapshot
+(section 4.1; `06-overflow-storage.md` section 5.3). A chain is
+released in two steps, in this order:
+
+1. **Reference removal first.** Vacuum removes the referencing
+   version from its leaf (the logged leaf rewrite of section
+   4.2) — or, for abort cleanup (section 4, class 4), undo has
+   already removed it. From this moment no new operation can
+   discover the chain, and the chain itself is still intact.
+2. **Direct freeing.** Vacuum enumerates the chain's PageIDs by
+   walking its next links — sound because no page is freed until
+   the enumeration is complete — and then marks every page `Free`
+   in the FSM. Marking counts toward the round's work quantum
+   (section 6) and may stop between pages; pages not yet marked
+   stay `InUse` but unreferenced — leaks, not hazards — and are
+   recovered by the rebuild's reachability pass (section 7). A
+   partially freed chain is **never re-walked**: a freed page may
+   already have been reused and reformatted, so resumption after
+   an interrupted free derives from the referencing cell's
+   absence plus FSM state, never from the chain's own links.
+
+Abort cleanup follows the same procedure minus step 1: undo has
+already removed the referencing cells, so the transaction (or
+recovery, for a loser) enumerates and frees its chains directly
+as its abort processing completes.
+
 ### 5.4 Internal pages and the root
 
 Vacuum unlinks **leaves only**. An internal page whose subtree has
@@ -277,7 +396,8 @@ oversight (open decision O3).
 
 ```
 allocate_page():
-    if FSM has a Free page:  take the lowest such PageID, state → InTree
+    if FSM has a Free page:  take the lowest such PageID, state → InTree or InUse
+                             according to the page it is formatted as
     else:                    take meta.pageCount, increment it (meta rewrite as today)
 ```
 
@@ -308,7 +428,10 @@ A vacuum round is **due** when any of these holds:
    `total garbageBytes × 100 / total file bytes ≥ threshold`.
    Garbage accumulates exactly where overwrites and deletes
    concentrate, so this trigger fires when there is something
-   worth collecting, even between intervals.
+   worth collecting, even between intervals. Collectable overflow
+   chains count at their full file footprint (4096 per page, per
+   section 2), so one dead multi-gigabyte version can — correctly
+   — trip this trigger on its own.
 3. **Delete pressure**: the count of committed deletes since the
    last round exceeds `vacuum.delete_threshold` (config, default
    10 000) — a cheap counter the transaction layer increments,
@@ -321,7 +444,13 @@ foreground work for long: at most `vacuum.max_pages` pages
 (config, default 25) elapsed, whichever comes first. Candidates are chosen by
 `garbageBytes` descending — most garbage first — from the FSM, with
 one exception: `Empty` pages are always processed first (unlinking
-them shrinks the tree and feeds the free list). A round that hits
+them shrinks the tree and feeds the free list). Overflow pages are
+never candidates individually: a chain is a candidate through its
+referencing leaf version, ranked by its aggregate garbage (chain
+length × 4096), and marking its pages `Free` counts toward
+the same quantum — a round may stop mid-chain; pages already
+marked are `Free`, and the rest stay `InUse` but unreferenced
+until the rebuild's reachability pass, per section 5.3. A round that hits
 its quantum stops cleanly between pages; the next round re-derives
 candidates from the FSM, so no cursor state needs to survive — the
 FSM *is* the progress record. A round that finds nothing to do
@@ -342,16 +471,33 @@ with a rebuild as the always-correct fallback — the same stance the
 old design took toward the meta page's fields.
 
 - **Checkpoint persistence.** Each checkpoint writes an **FSM
-  snapshot**: the full `FsmEntry` array, as one FsmSnapshot record
-  (the dedicated record type of `03-wal-checkpoint-meta.md`
-  section 2.6), appended as part of the checkpoint, and the meta
-  page records its LSN. Two bytes of figures plus one
-  state byte per page keeps the snapshot at ~5 bytes/page.
+  snapshot**: the full `FsmEntry` array, as a set of chunked
+  FsmSnapshot records (the dedicated record type of
+  `03-wal-checkpoint-meta.md` section 2.6), appended as part of
+  the checkpoint, and the meta page records the LSN of the set's
+  first chunk. Two `uint16_t` figures plus the kind and
+  state bytes keep the snapshot at ~6 bytes/page. The size is
+  linear in page count, and overflow chains make page counts
+  large in a new way: the rate is ~1.5 MiB of snapshot per GiB of
+  database file, so a single 10 GiB payload — some 2.6 million
+  chain pages — carries ~16 MiB of FSM entries, and a 1 TiB file
+  would carry ~1.6 GiB. Past roughly 2.8 million pages the
+  snapshot no longer fits one 16 MiB WAL segment; that bound is
+  exactly why the snapshot is chunked by PageID range with a
+  completeness rule (`03` section 2.6). The per-checkpoint cost
+  of writing it remains — see open decision O5.
 - **Restart.** Open loads the snapshot named by the meta page,
   then — after ARIES recovery (`04-aries-recovery.md`) — recomputes
   the entry of every page redo touched and every page vacuum or the
   allocator touched after the snapshot, from the recovered page
-  images. Pages untouched since the snapshot keep their snapshot
+  images. Overflow entries need one more step: a chain's garbage
+  status follows its referencing leaf, so recovery also
+  re-evaluates every chain whose referencing leaf page redo
+  touched. Losers' chains are freed during recovery itself, as
+  each loser's undo completes (`06-overflow-storage.md` section
+  5.3); an overflow page that survives recovery still marked
+  `InUse` but referenced by no retained version is a leak, left
+  for the rebuild's reachability pass below. Pages untouched since the snapshot keep their snapshot
   entries, which are exact: nothing changed them. `Free` pages from
   the snapshot are trusted only if recovery did not touch them and
   the snapshot's checkpoint is the one recovery started from — the
@@ -361,7 +507,15 @@ old design took toward the meta page's fields.
   or names a page count different from the meta page's, the FSM is
   rebuilt by scanning every page's header and slot array (headers
   alone do not suffice: `garbageBytes` needs cell-level version
-  information) and computing each entry. This is O(file size) and
+  information) and computing each entry. Overflow pages add a
+  reachability pass: the rebuild first classifies every page by
+  kind, then scans leaf cells for the chain heads of all retained
+  versions and marks every page of those chains `InUse`; an
+  overflow page no retained version reaches is marked `Free`
+  directly — the rebuild's reachability computation is exact (it
+  starts from every retained cell), so no verification step or
+  quarantine follows it. This pass is also the catch-all that
+  recovers the leaks of section 5.3. This is O(file size) and
   is the *only* full scan left in the open path; it runs only when
   the snapshot is unusable, and the text log records that it
   happened (when one is configured). A torn page during the rebuild scan fails the open with
@@ -383,6 +537,11 @@ Interpretations made in this document:
   5.1). The commission asks for an FSM and page reclamation is its
   natural completion; the old rule is explicitly superseded, not
   silently dropped.
+- **I4.** Overflow collection is chain-granular end to end. The
+  FSM tracks overflow pages individually (accounting, snapshot,
+  state), but vacuum collects and frees them only as whole
+  chains — directly, with no quarantine (section 5.3) — and the
+  FSM never offers a chain's internal free space to anyone else.
 
 Open decisions for the owner:
 
@@ -412,13 +571,26 @@ Open decisions for the owner:
   under the names section 6 uses (`vacuum.interval_seconds`,
   `vacuum.dead_percent_threshold`, `vacuum.delete_threshold`,
   `vacuum.max_pages`, `vacuum.max_ms`).
+- **O5.** FSM snapshot scaling — **settled in part.** The
+  segment bound is settled: the snapshot is chunked by PageID
+  range, with the completeness rule specified in
+  `03-wal-checkpoint-meta.md` section 2.6, keeping the WAL
+  placement of O2. What remains open is only the cost question:
+  the snapshot is one entry per page with no compression, so
+  overflow-heavy files eventually reach sizes where writing it
+  per checkpoint is itself a cost driver. Candidates if that day
+  comes: run-length encode homogeneous chain ranges, or move the
+  snapshot to a DB-file region (O2's alternative). The per-page
+  format in section 2 is unaffected by either.
 
 ## 9. Assumptions about sibling documents
 
 - B1 (from `01-mvcc-2pl.md`). Versions of a key are stored as a
   chain associated with the key's leaf entry, each version carrying
   its creator transaction and commit sequence; the transaction
-  manager can report the oldest active snapshot sequence. If 01
+  manager can report the oldest active snapshot sequence. A
+  version's key/value bytes may sit in the leaf or in overflow
+  chains (B5); section 4's rules are stated for both. If 01
   instead stores versions elsewhere (e.g. an undo area outside the
   pages), section 4's *rules* stand but `garbageBytes` accounting
   and the rewrite mechanics move to that store.
@@ -433,3 +605,15 @@ Open decisions for the owner:
 - B4 (from `04-aries-recovery.md`). Recovery exposes the set of
   pages redo touched, so section 7's post-recovery FSM recompute
   knows its work list.
+- B5 (from `06-overflow-storage.md`). An oversized key or value is
+  a chain of dedicated overflow pages referenced from a leaf cell;
+  each overflow page's header identifies its kind and its next
+  page, so a chain can be enumerated from its head. Ownership
+  follows `06` section 2.3: a **value chain** is referenced by
+  exactly one version and is collected with it; a **key chain**
+  is owned by the key — shared by all of the key's version cells
+  in its leaf — and is freed only when the key's last version
+  cell is collected; separator and high-key chains belong to the
+  internal cell or page header that stores the string. Section
+  4's collection units and section 5.3's release rely on exactly
+  these properties; the chain's internal layout is 06's business.

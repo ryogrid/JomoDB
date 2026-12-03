@@ -13,7 +13,10 @@ Recovery itself — analysis, redo, and undo over these records — is
 specified in `04-aries-recovery.md`; this document defines the records
 and the durable state recovery consumes. The free space map whose
 snapshot LSN the meta page stores is specified in
-`05-vacuum-and-fsm.md`.
+`05-vacuum-and-fsm.md`. Oversized keys and values are stored as
+chains of dedicated overflow pages referenced from leaf cells
+(`06-overflow-storage.md`); to the WAL, those are ordinary pages,
+and this document specifies how their changes are logged.
 
 ## 1. The change from the current design, and why
 
@@ -59,6 +62,10 @@ What does **not** change:
 - The commit durability point: `Tx::commit` appends its Commit
   record and flushes the WAL up to and including it before reporting
   success. Group commit remains incidental, exactly as today.
+  Commit is also the only visibility point for a large write: the
+  overflow pages a transaction fills beforehand are physical
+  preparation, and no reader or recovery path may treat an overflow
+  chain as reachable until a committed leaf version references it.
 - The sticky I/O error policy: a failed WAL write or sync poisons the
   log manager, and from then on appends and flushes fail fast.
 - LSNs are byte offsets and are never stored inside the record they
@@ -128,6 +135,21 @@ split page, the new sibling, and the parent) writes one Update record
 per page, chained by prev LSN under the same transaction ID, in the
 order the pages were modified.
 
+Oversized keys and values do not change this rule for the pages
+Updates do name. Overflow pages are write-once
+(`06-overflow-storage.md` sections 2.2 and 5.1): an overflow page's
+only WAL record is its first-publication PageImage (section 3.1,
+trigger 2), and **no Update record ever names an overflow page** —
+there is no second write to describe. A `Put` that materialises an
+oversized payload therefore writes one PageImage per overflow page
+plus the ordinary Update records for the leaf change (and any split
+pages), whose spans carry the chain head PageIDs as ordinary cell
+bytes. Spans are never aggregated across two pages, and no WAL record
+ever carries a whole key or value body. A logical `Put` maps to a
+number of records proportional to the number of pages it touches —
+a multi-gigabyte payload means millions of small records — while its
+Commit record remains a single small record.
+
 Body:
 
 | Size | Field | Notes |
@@ -162,11 +184,20 @@ transaction IDs in the cell, per `01-mvcc-2pl.md`) is ordinary page
 content as far as the WAL is concerned: it is inside the spans'
 before/after bytes and needs no record fields of its own.
 
-Size bound: a record is at most a page's worth of after-images plus
-the same of before-images plus framing — under 9 KiB for any single
-operation the tree performs (a full-page span pair is 2 × 4096 bytes
-plus header). Records therefore always fit the log buffer's spill
-discipline, as today.
+Size bound: the bound is per **record**, not per API operation. A
+record holds at most a page's worth of after-images plus the same
+of before-images — a full-page span pair is 2 × 4096 bytes plus
+framing. The encoder must keep every Update (and CLR, section 2.4)
+under 9 KiB: it coalesces nearby spans where that is cheaper, and
+falls back to a single whole-page span rather than emitting span
+descriptors that would breach the bound. Overflow pages never
+carry Update records at all (they are write-once, above), so no
+span bound is needed for them. No additional record-size cap
+tied to the key/value size limits is needed: the configured maximum
+(10 GB per key and per value by default) changes how many records
+an operation writes, never how large one record can be. Data
+records therefore always fit the log buffer's spill discipline,
+as today.
 
 ### 2.4 CLR records
 
@@ -239,9 +270,62 @@ structural records sit beside it, not in it). Three kinds exist:
   after it in log order as usual.
 - **FsmSnapshot records** (type 9). The free space map's snapshot
   — the full entry array of `05-vacuum-and-fsm.md` section 7 —
-  appended by the checkpoint protocol alongside its EndCheckpoint
-  record (section 4.1, step 4). The meta page records the
-  snapshot's LSN (section 6.2), and restart loads the FSM from it.
+  appended by the checkpoint protocol as part of its step 4
+  (section 4.1), before the EndCheckpoint record. The snapshot is
+  **chunked by PageID range**: a snapshot of millions of pages
+  (a single 10 GiB value is ~2.66 million chain pages, ~16 MiB of
+  entries) does not fit one record or one WAL segment, so the
+  checkpoint writes a sequence of FsmSnapshot chunk records, each
+  carrying a contiguous PageID range of entries, its chunk index,
+  and the total chunk count; the last chunk carries a final-chunk
+  marker. The chunks of one snapshot are consecutive in the log,
+  and the meta page records the LSN of the **first** chunk
+  (section 6.2) as the snapshot's name. Completeness rule: restart
+  accepts the snapshot only if, starting at that LSN, the chunks
+  run consecutively with indices 0…count−1, their PageID ranges
+  are contiguous and together cover the meta page's page count,
+  and the final chunk carries the marker; any shortfall makes the
+  snapshot unusable and restart falls back to the FSM rebuild
+  (`05` section 7). A torn or truncated snapshot is therefore a
+  performance event, never a correctness one — the FSM is derived
+  state.
+
+### 2.7 Incomplete overflow chains
+
+A transaction fills a new overflow chain page by page before it
+commits, so a crash — or a runtime abort — can leave a complete or
+partial chain that no committed leaf version references. Redo of a
+chain is its PageImage records only (section 3.1): install-verbatim
+recreates the pages, and that does not make the chain visible
+(section 1) — visibility lives in the referencing leaf version,
+which undo removes or never publishes.
+
+Reclamation is the story of `06-overflow-storage.md` section 5.3,
+stated here in WAL terms:
+
+- **Abort cleanup frees the transaction's own chains directly.**
+  At runtime, when a transaction's abort processing completes, it
+  frees every chain it created; in recovery, the same happens for
+  a loser when its undo completes (undo's PageImage skip rule
+  collects the loser's overflow pages as it walks, `06` section
+  5.3). No verification step and no epoch quarantine stand in the
+  way: the chains were referenced only by the aborting
+  transaction's own uncommitted versions — invisible to everyone
+  else — and for chains freed by vacuum the snapshot pin is the
+  argument (`06` section 5.3).
+- **Vacuum frees collected versions' chains** in the same round
+  that collects the versions (`05-vacuum-and-fsm.md` section 5.3).
+- **Freeing is unlogged.** The FSM is derived state (section 2.6's
+  snapshot is a checkpoint optimisation, not an authority), so a
+  chain free writes no WAL record. The failure mode of a crash
+  mid-free is therefore a **leak, never corruption**: pages left
+  marked in-use but referenced by nothing, recovered by the FSM
+  rebuild's reachability pass (`05` section 7, `06` section 5.4)
+  — the catch-all, not a per-chain audit on the recovery path.
+
+Recovery itself performs no reachability scan: the frees it does
+are the losers' own chains, enumerated from the losers' own
+records during undo.
 
 ## 3. Full page images (FPI)
 
@@ -266,6 +350,15 @@ preceded by a complete image of the page*:
    transaction, before any Update record may target the page. A new
    page has no meaningful before-image; the published content is the
    image.
+
+Overflow pages meet only trigger 2. They are write-once
+(`06-overflow-storage.md` section 2.2): each newly allocated chain
+page is published with its as-published PageImage, and it is never
+modified afterwards, so trigger 1 never fires for one — a chain
+page's first-publication PageImage is its entire WAL footprint
+(`06` section 5.1). A chain of N pages therefore has exactly N
+PageImage records, one per page; there is no chain-level image
+record, and no image record is ever larger than one page.
 
 The runtime test for trigger 1 needs no per-page flag day: the buffer
 pool frame for P remembers the page's page LSN, and the database
@@ -354,9 +447,10 @@ is the protocol each run executes.)
    record with LSN < `B` has its effect durable in the DB file:
    pages dirtied before `B` are exactly the DPT snapshot's pages,
    and pages dirtied after `B` do not affect the claim.
-4. **End.** Append an EndCheckpoint record carrying the snapshot and
-   the redo point (section 4.2), together with an FsmSnapshot
-   record (section 2.6) carrying the free space map's entry array,
+4. **End.** Append the FsmSnapshot chunk records (section 2.6)
+   carrying the free space map's entry array, then an EndCheckpoint
+   record carrying the snapshot and
+   the redo point (section 4.2),
    and flush the WAL up to and including them. Call the
    EndCheckpoint's LSN `E`. The checkpoint is now *completed*:
    `E` is a durable certificate that redo may start at the redo
@@ -470,6 +564,18 @@ The WAL becomes a sequence of **segment files** of a fixed size
   the end of that segment's content and moves on) and the record
   starts the next segment.
 
+The segment size is a file-management granularity, not a limit on
+record or object size. Every data record is page-bounded (under
+9 KiB for Update/CLR, one page plus framing for PageImage), so a
+fresh segment can always accept the next record, and the segment
+size never needs to scale with the configured key/value maxima.
+A multi-gigabyte write is a stream of such records spread across
+as many segments as its page count requires; what grows is the
+retained WAL volume until the next checkpoint's truncation catches
+up (roughly one page image per newly published overflow page —
+overflow pages are write-once and never modified later, so they
+contribute no further records), not any single record or segment.
+
 Truncation is then whole-file deletion: every segment whose entire
 range lies below `T` — segment *n* with `n × segment_size ≤ T` — is
 unlinked. The segment containing `T` is kept whole, so the retained
@@ -578,7 +684,7 @@ Each meta page is one 4 KiB page:
 | 56 | 8 | redo start LSN | the redo point stored by that EndCheckpoint |
 | 64 | 8 | log start LSN | the oldest retained log byte (section 5.2); analysis never reads below it |
 | 72 | 8 | log segment size | segment size the WAL was written with; a mismatch at open is `Error::Corrupt` (changing it would renumber every LSN) |
-| 80 | 8 | FSM snapshot LSN | LSN of the most recent FsmSnapshot record (section 2.6); 0 = no snapshot yet. The snapshot body and its maintenance: `05-vacuum-and-fsm.md` |
+| 80 | 8 | FSM snapshot LSN | LSN of the first chunk of the most recent FsmSnapshot chunk set (section 2.6); 0 = no snapshot yet. The snapshot body and its maintenance: `05-vacuum-and-fsm.md` |
 | 88 | 8 | created-with version | library version that created the file |
 | 96 | 1 | flags | bit 0: clean shutdown — set by `Db::shutdown`'s final meta write, cleared by the first meta write of the next open |
 | 97 | 7 | reserved | zero |
@@ -736,6 +842,12 @@ Interpretations made in this document, stated for review:
   first-modification-after-checkpoint (pre-modification image) and
   first publication of a new page (as-published image) — under one
   install-verbatim redo semantics, instead of two mechanisms.
+- **Overflow payloads are logged page by page.** Oversized keys
+  and values change the number of records an operation writes,
+  never a record's shape or maximum size, and commit remains the
+  only visibility point. A chain left behind by an aborted or
+  crashed transaction is deferred garbage for vacuum (section
+  2.7), never state recovery may reuse on sight.
 - **The checkpoint flushes its DPT snapshot's pages.** Textbook
   fuzzy checkpointing does not flush data pages at all; flushing
   the snapshot's pages is what lets a *completed* checkpoint move

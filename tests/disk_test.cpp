@@ -10,8 +10,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include "disk_manager.hpp"
-#include "file.hpp"
+#include "storage/disk_manager.hpp"
+#include "storage/file.hpp"
 
 namespace {
 

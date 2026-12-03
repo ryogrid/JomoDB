@@ -15,12 +15,12 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
-#include "crc32c.hpp"
-#include "disk_manager.hpp"
-#include "file.hpp"
+#include "common/crc32c.hpp"
+#include "storage/disk_manager.hpp"
+#include "storage/file.hpp"
 #include "jomodb/jomodb.hpp"
-#include "log_manager.hpp"
-#include "log_record.hpp"
+#include "wal/log_manager.hpp"
+#include "wal/log_record.hpp"
 
 namespace {
 

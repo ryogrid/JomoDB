@@ -14,19 +14,25 @@ endif()
 add_compile_options(-Wall -Wextra)
 
 add_library(jomodb
-  src/jomodb.cpp
-  src/file.cpp
-  src/page.cpp
-  src/disk_manager.cpp
-  src/buffer_pool.cpp
-  src/db_inner.cpp
-  src/tree.cpp
-  src/log_record.cpp
-  src/log_manager.cpp
-  src/lock_manager.cpp
-  src/recovery.cpp
-  src/tx.cpp)
+  src/core/jomodb.cpp
+  src/storage/file.cpp
+  src/storage/page.cpp
+  src/storage/disk_manager.cpp
+  src/storage/buffer_pool.cpp
+  src/core/db_inner.cpp
+  src/tree/tree.cpp
+  src/wal/log_record.cpp
+  src/wal/log_manager.cpp
+  src/tx/lock_manager.cpp
+  src/recovery/recovery.cpp
+  src/core/tx.cpp
+  src/common/config.cpp
+  src/common/text_log.cpp)
 target_include_directories(jomodb PUBLIC include)
+# Internal headers are included by path relative to src/
+# (design-mvcc/00-overview.md section 3), so the library target
+# itself needs src/ on its include path, as the tests already do.
+target_include_directories(jomodb PRIVATE src)
 
 add_executable(jomodb-cli src/cli/main.cpp)
 target_link_libraries(jomodb-cli PRIVATE jomodb)
@@ -39,12 +45,25 @@ add_test(NAME smoke COMMAND jomodb-smoke)
 # Unit tests. They exercise internal components (page layer, disk
 # manager, buffer pool, DbInner, log/lock managers, recovery), so
 # they also see src/.
-foreach(test_name page disk buffer_pool db tree log lock tx recovery)
+foreach(test_name page disk buffer_pool db tree log lock tx recovery config)
   add_executable(jomodb-${test_name}-test tests/${test_name}_test.cpp)
   target_include_directories(jomodb-${test_name}-test PRIVATE src)
   target_link_libraries(jomodb-${test_name}-test PRIVATE jomodb)
   add_test(NAME ${test_name} COMMAND jomodb-${test_name}-test)
 endforeach()
+
+# The config test also parses the shipped jomodb.conf itself and
+# compares it field-by-field to the compiled-in defaults, so the
+# two can never drift apart.
+target_compile_definitions(jomodb-config-test PRIVATE JOMODB_CONF_PATH="${CMAKE_SOURCE_DIR}/jomodb.conf")
+
+# Text logger tests (design-mvcc/00-overview.md section 5): line
+# format, level filtering, disabled mode, rotation, and
+# append-at-open size adoption.
+add_executable(jomodb-text_log-test tests/text_log_test.cpp)
+target_include_directories(jomodb-text_log-test PRIVATE src)
+target_link_libraries(jomodb-text_log-test PRIVATE jomodb)
+add_test(NAME text_log COMMAND jomodb-text_log-test)
 
 # Crash harness (Phase 3): a helper process runs transactions
 # against a database and is killed with SIGKILL at random points;

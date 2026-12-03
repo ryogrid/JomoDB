@@ -9,10 +9,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include "db_inner.hpp"
-#include "file.hpp"
+#include "core/db_inner.hpp"
+#include "storage/file.hpp"
 #include "jomodb/jomodb.hpp"
-#include "page.hpp"
+#include "storage/page.hpp"
 
 namespace {
 

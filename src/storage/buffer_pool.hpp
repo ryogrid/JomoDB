@@ -1,0 +1,133 @@
+#pragma once
+
+// Buffer pool (04-buffer-pool.md): the only path between the B-link
+// tree and the DB file. Frames are split in two per section 2 —
+// bookkeeping (FrameMeta) under the pool mutex, page images behind
+// one std::shared_mutex latch per frame — because the latch must be
+// acquirable after the pool mutex is released.
+
+#include <condition_variable>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <unordered_map>
+#include <vector>
+
+#include "storage/disk_manager.hpp"
+#include "jomodb/jomodb.hpp"
+#include "storage/page.hpp"
+
+namespace jomodb {
+
+enum class LatchMode { kRead, kWrite };
+
+// The WAL-rule hook invoked before a dirty page is written back with
+// the page's LSN (04 section 5, step 1). Phase 1: DbInner injects a
+// no-op; Phase 3 wires it to the log manager's flush_up_to.
+using WalFlushHook = std::function<std::expected<void, ErrorState>(Lsn)>;
+
+class BufferPool;
+
+// RAII handle for a latched, pinned page (04 section 3). Move-only.
+// Destruction unlatches, then unpins, on every exit path.
+class PageGuard {
+  public:
+    PageGuard() = default;
+    PageGuard(PageGuard&& other) noexcept;
+    PageGuard& operator=(PageGuard&& other) noexcept;
+    PageGuard(const PageGuard&) = delete;
+    PageGuard& operator=(const PageGuard&) = delete;
+    ~PageGuard();
+
+    // Write guards only: asks for the frame's dirty flag to be set
+    // under the pool mutex when the guard is destroyed.
+    void mark_dirty() { dirty_requested_ = true; }
+
+    std::span<std::byte, kPageSize> bytes();
+    std::span<const std::byte, kPageSize> bytes() const;
+    PageId page_id() const { return page_id_; }
+    bool active() const { return pool_ != nullptr; }
+
+  private:
+    friend class BufferPool;
+    // Constructs the lock object with std::defer_lock; the latch
+    // itself is taken by acquire(), called by BufferPool::get_frame
+    // under a try/catch so a throwing lock cannot leak the pin.
+    PageGuard(BufferPool* pool, std::size_t frame, PageId page_id,
+              LatchMode mode);
+    void acquire();
+    void release();
+
+    BufferPool* pool_ = nullptr;  // non-owning
+    std::size_t frame_ = 0;
+    PageId page_id_ = kNoPage;
+    // Exactly one of these holds the frame's latch.
+    std::shared_lock<std::shared_mutex> read_lock_;
+    std::unique_lock<std::shared_mutex> write_lock_;
+    bool dirty_requested_ = false;
+};
+
+class BufferPool {
+  public:
+    BufferPool(DiskManager& disk, std::size_t frame_count,
+               WalFlushHook wal_flush_hook);
+    BufferPool(const BufferPool&) = delete;
+    BufferPool& operator=(const BufferPool&) = delete;
+
+    // The single entry point used by the tree (04 section 3).
+    std::expected<PageGuard, ErrorState> fetch(PageId page_id, LatchMode mode);
+    // Like fetch, but skips the disk read: the frame is zero-filled
+    // and marked dirty; the caller is about to overwrite the page.
+    // Write latch only — any other mode returns
+    // Error::InvalidArgument.
+    std::expected<PageGuard, ErrorState> new_page(PageId page_id, LatchMode mode);
+    // Writes back every dirty frame (Db::close path, 04 section 5).
+    // Attempts all frames; returns the first error encountered.
+    std::expected<void, ErrorState> flush_all();
+
+  private:
+    friend class PageGuard;
+
+    // Bookkeeping: one entry per frame, inside the pool mutex state.
+    struct FrameMeta {
+        std::optional<PageId> page_id;  // nullopt when the frame is empty
+        std::uint32_t pin_count = 0;
+        bool dirty = false;
+        bool ref_bit = false;    // Clock reference bit
+        bool loading = false;    // a disk load into this frame is in progress
+        bool evicting = false;   // the old page is being written back for reuse
+    };
+
+    // Heap-allocated behind unique_ptr: std::shared_mutex is neither
+    // copyable nor movable, so every Frame stays at a stable address.
+    struct Frame {
+        std::shared_mutex latch;
+        PageImage image{};
+    };
+
+    std::expected<PageGuard, ErrorState> get_frame(PageId page_id, LatchMode mode, bool create);
+    // Clock sweep (04 section 4). Precondition: mutex_ held.
+    std::optional<std::size_t> pick_victim_locked();
+    // Writes the frame's current page back: WAL hook, seal checksum,
+    // positioned write, clear dirty. Precondition: the frame is
+    // pinned by the caller and its meta still names the page.
+    std::expected<void, ErrorState> write_back_frame(std::size_t frame);
+    void unpin(std::size_t frame, bool mark_dirty);
+    std::span<std::byte, kPageSize> frame_bytes(std::size_t frame) {
+        return frames_[frame]->image;
+    }
+
+    DiskManager& disk_;
+    WalFlushHook wal_flush_hook_;
+    std::vector<std::unique_ptr<Frame>> frames_;
+    std::vector<FrameMeta> meta_;
+    std::unordered_map<PageId, std::size_t> page_table_;
+    std::size_t clock_hand_ = 0;
+    mutable std::mutex mutex_;
+    std::condition_variable load_cv_;
+};
+
+}  // namespace jomodb

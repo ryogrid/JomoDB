@@ -16,8 +16,8 @@
 
 #include <unistd.h>
 
-#include "db_inner.hpp"
-#include "tree.hpp"
+#include "core/db_inner.hpp"
+#include "tree/tree.hpp"
 #include "tree_checker.hpp"
 
 namespace {

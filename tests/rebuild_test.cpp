@@ -21,11 +21,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include "file.hpp"
+#include "storage/file.hpp"
 #include "jomodb/jomodb.hpp"
-#include "log_record.hpp"
-#include "page.hpp"
-#include "recovery.hpp"
+#include "wal/log_record.hpp"
+#include "storage/page.hpp"
+#include "recovery/recovery.hpp"
 
 namespace {
 
