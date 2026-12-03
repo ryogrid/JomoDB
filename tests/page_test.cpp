@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common/crc32c.hpp"
+#include "storage/meta_page.hpp"
 #include "storage/page.hpp"
 
 namespace {
@@ -38,21 +39,47 @@ std::string string_of(std::span<const std::byte> b) {
     return out;
 }
 
+void store_u32_at(PageImage& img, std::size_t off, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i)
+        img[off + i] = static_cast<std::byte>((v >> (8 * i)) & 0xFF);
+}
+
+void store_u64_at(PageImage& img, std::size_t off, std::uint64_t v) {
+    for (int i = 0; i < 8; ++i)
+        img[off + i] = static_cast<std::byte>((v >> (8 * i)) & 0xFF);
+}
+
 void meta_round_trip() {
     MetaPage meta;
+    meta.generation = 11;
     meta.root_page_id = 7;
     meta.page_count = 42;
     meta.next_tx_id = 9;
+    meta.last_checkpoint_lsn = 1000;
+    meta.redo_start_lsn = 900;
+    meta.log_start_lsn = 800;
+    meta.log_segment_size = kLogSegmentSize;
+    meta.fsm_snapshot_lsn = 950;
     meta.created_with_version = 3;
+    meta.clean_shutdown = true;
+    meta.log_end_at_shutdown = 1234;
     PageImage image;
     encode_meta_page(meta, image);
     auto decoded = decode_meta_page(image);
     CHECK(decoded.has_value());
     if (decoded) {
+        CHECK(decoded.value().generation == 11);
         CHECK(decoded.value().root_page_id == 7);
         CHECK(decoded.value().page_count == 42);
         CHECK(decoded.value().next_tx_id == 9);
+        CHECK(decoded.value().last_checkpoint_lsn == 1000);
+        CHECK(decoded.value().redo_start_lsn == 900);
+        CHECK(decoded.value().log_start_lsn == 800);
+        CHECK(decoded.value().log_segment_size == kLogSegmentSize);
+        CHECK(decoded.value().fsm_snapshot_lsn == 950);
         CHECK(decoded.value().created_with_version == 3);
+        CHECK(decoded.value().clean_shutdown);
+        CHECK(decoded.value().log_end_at_shutdown == 1234);
     }
     // A flipped byte anywhere in the covered range breaks the checksum.
     PageImage flipped = image;
@@ -63,6 +90,95 @@ void meta_round_trip() {
     PageImage bad_magic = image;
     bad_magic[0] = std::byte{'X'};
     CHECK(!decode_meta_page(bad_magic).has_value());
+}
+
+// A format-1 meta page (the old single-copy layout: magic
+// "JomoDB01", version 1, root/page_count/next_tx_id at the old
+// offsets, checksum over [0, 4084)) must not decode: format 2
+// rejects version 1 rather than migrating it (03 section 6.1).
+void meta_v1_is_rejected() {
+    PageImage image{};
+    std::memcpy(image.data(), "JomoDB01", 8);
+    store_u32_at(image, 8, 1);       // format version 1
+    store_u32_at(image, 12, 4096);   // page size
+    store_u64_at(image, 16, 1);      // root page ID (old offset)
+    store_u64_at(image, 24, 2);      // page count (old offset)
+    store_u64_at(image, 32, 1);      // next tx ID (old offset)
+    const std::uint32_t crc =
+        crc32c(std::span<const std::byte>(image).subspan(0, 4084));
+    store_u32_at(image, 4084, crc);
+    auto decoded = decode_meta_page(image);
+    CHECK(!decoded.has_value());
+    CHECK(decoded.error().error == Error::Corrupt);
+}
+
+PageImage meta_image_with(std::uint64_t generation, PageId root) {
+    MetaPage meta;
+    meta.generation = generation;
+    meta.root_page_id = root;
+    meta.page_count = 42;
+    meta.next_tx_id = 9;
+    meta.log_segment_size = kLogSegmentSize;
+    PageImage image;
+    encode_meta_page(meta, image);
+    return image;
+}
+
+// Copy selection (03 section 6.5, rung 1): of two valid copies the
+// higher generation wins; a torn copy loses to the surviving one
+// whatever its generation; two torn copies are both-invalid.
+void meta_copy_selection() {
+    {
+        auto selection = select_meta_page(meta_image_with(5, 7),
+                                          meta_image_with(3, 8));
+        CHECK(selection.any_valid());
+        CHECK(selection.a_valid && selection.b_valid);
+        CHECK(selection.newest_copy == MetaCopy::kA);
+        CHECK(selection.meta.generation == 5);
+        CHECK(selection.meta.root_page_id == 7);
+    }
+    {
+        auto selection = select_meta_page(meta_image_with(3, 7),
+                                          meta_image_with(5, 8));
+        CHECK(selection.newest_copy == MetaCopy::kB);
+        CHECK(selection.meta.generation == 5);
+        CHECK(selection.meta.root_page_id == 8);
+    }
+    {
+        // Copy B torn (a flipped byte in its covered range): copy
+        // A wins despite holding the older generation.
+        PageImage torn_b = meta_image_with(9, 8);
+        torn_b[200] = torn_b[200] ^ std::byte{0xFF};
+        auto selection = select_meta_page(meta_image_with(3, 7), torn_b);
+        CHECK(selection.any_valid());
+        CHECK(selection.a_valid && !selection.b_valid);
+        CHECK(selection.newest_copy == MetaCopy::kA);
+        CHECK(selection.meta.generation == 3);
+    }
+    {
+        PageImage torn_a = meta_image_with(9, 7);
+        torn_a[200] = torn_a[200] ^ std::byte{0xFF};
+        PageImage torn_b = meta_image_with(10, 8);
+        torn_b[300] = torn_b[300] ^ std::byte{0xFF};
+        auto selection = select_meta_page(torn_a, torn_b);
+        CHECK(selection.both_invalid());
+        CHECK(!selection.a_valid && !selection.b_valid);
+    }
+    {
+        // The publish sequence itself: creation leaves A at
+        // generation 0 and B at generation 1; each publish writes
+        // the alternate copy with generation + 1, and selection
+        // tracks the latest throughout.
+        PageImage a = meta_image_with(0, 7);
+        PageImage b = meta_image_with(1, 7);
+        CHECK(select_meta_page(a, b).newest_copy == MetaCopy::kB);
+        a = meta_image_with(2, 7);
+        auto s2 = select_meta_page(a, b);
+        CHECK(s2.newest_copy == MetaCopy::kA && s2.meta.generation == 2);
+        b = meta_image_with(3, 7);
+        auto s3 = select_meta_page(a, b);
+        CHECK(s3.newest_copy == MetaCopy::kB && s3.meta.generation == 3);
+    }
 }
 
 void leaf_round_trip() {
@@ -224,6 +340,8 @@ int main() {
           0xE306'9283u);
 
     meta_round_trip();
+    meta_v1_is_rejected();
+    meta_copy_selection();
     leaf_round_trip();
     leaf_capacity_boundary();
     erase_and_compact();

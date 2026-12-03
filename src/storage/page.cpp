@@ -70,48 +70,7 @@ std::uint32_t page_checksum(std::span<const std::byte, kPageSize> img) {
 }  // namespace
 
 // ------------------------------------------------------------------
-// Meta page
-// ------------------------------------------------------------------
-
-void encode_meta_page(const MetaPage& meta, PageImage& out) {
-    out.fill(std::byte{0});
-    const std::span<std::byte> img(out);
-    std::memcpy(img.data(), "JomoDB01", 8);
-    store_u32(img, 8, 1);  // format version
-    store_u32(img, 12, static_cast<std::uint32_t>(kPageSize));
-    store_u64(img, 16, meta.root_page_id);
-    store_u64(img, 24, meta.page_count);
-    store_u64(img, 32, meta.next_tx_id);
-    store_u64(img, 40, meta.created_with_version);
-    constexpr std::size_t kMetaChecksumOff = 4084;
-    const std::uint32_t crc =
-        crc32c(std::span<const std::byte>(out).subspan(0, kMetaChecksumOff));
-    store_u32(img, kMetaChecksumOff, crc);
-}
-
-std::expected<MetaPage, ErrorState> decode_meta_page(const PageImage& image) {
-    const std::span<const std::byte> img(image);
-    constexpr std::size_t kMetaChecksumOff = 4084;
-    const std::uint32_t stored = load_u32(img, kMetaChecksumOff);
-    const std::uint32_t actual =
-        crc32c(img.subspan(0, kMetaChecksumOff));
-    if (stored != actual) return std::unexpected(ErrorState{Error::Corrupt});
-    if (std::memcmp(img.data(), "JomoDB01", 8) != 0)
-        return std::unexpected(ErrorState{Error::Corrupt});
-    if (load_u32(img, 8) != 1)  // format version
-        return std::unexpected(ErrorState{Error::Corrupt});
-    if (load_u32(img, 12) != kPageSize)
-        return std::unexpected(ErrorState{Error::Corrupt});
-    MetaPage meta;
-    meta.root_page_id = load_u64(img, 16);
-    meta.page_count = load_u64(img, 24);
-    meta.next_tx_id = load_u64(img, 32);
-    meta.created_with_version = load_u64(img, 40);
-    return meta;
-}
-
-// ------------------------------------------------------------------
-// Tree page
+// Tree page (the meta page codec lives in storage/meta_page.cpp)
 // ------------------------------------------------------------------
 
 void TreePage::init(std::span<std::byte, kPageSize> image, PageType type,
@@ -155,6 +114,10 @@ std::uint16_t TreePage::content_start() const {
 }
 
 Lsn TreePage::page_lsn() const { return load_u64(image_, kOffPageLsn); }
+
+Lsn TreePage::page_lsn_of(std::span<const std::byte, kPageSize> image) {
+    return load_u64(image, kOffPageLsn);
+}
 
 void TreePage::set_page_lsn(Lsn lsn) { store_u64(image_, kOffPageLsn, lsn); }
 

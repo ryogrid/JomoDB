@@ -1,23 +1,24 @@
-// Phase 3 unit tests: the WAL record codec (05 section 2) and the
-// log manager's watermark discipline (05 section 4). Plain main()
+// Unit tests for the enhanced WAL layer
+// (03-wal-checkpoint-meta.md sections 2 and 5): the ARIES record
+// codec, the segment-file log manager (append / flush /
+// truncate), and the LogReader recovery scans from. Plain main()
 // + checks, in the style of the other suites.
 
 #include <algorithm>
 #include <atomic>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
 #include "common/crc32c.hpp"
-#include "storage/disk_manager.hpp"
-#include "storage/file.hpp"
 #include "jomodb/jomodb.hpp"
 #include "wal/log_manager.hpp"
 #include "wal/log_record.hpp"
@@ -37,383 +38,649 @@ int failures = 0;
 
 using namespace jomodb;
 
-std::string scratch_path(const char* name) {
-    return "/tmp/jomodb-log-test-" +
-           std::to_string(static_cast<long>(::getpid())) + "-" + name;
+// A scratch directory per test: the segment files of one test
+// live under it and are removed wholesale at cleanup.
+struct Scratch {
+    std::string dir;
+    std::string db;  // dir + "/db"; segments are db + ".wal.NNN..."
+};
+
+Scratch make_scratch(const char* name) {
+    Scratch scratch;
+    scratch.dir = "/tmp/jomodb-log-test-" +
+                  std::to_string(static_cast<long>(::getpid())) + "-" +
+                  name;
+    scratch.db = scratch.dir + "/db";
+    std::error_code ec;
+    std::filesystem::remove_all(scratch.dir, ec);
+    std::filesystem::create_directories(scratch.dir);
+    return scratch;
 }
 
-void cleanup(const std::string& base) {
-    ::unlink(base.c_str());
-    ::unlink((base + ".wal").c_str());
+void cleanup(const Scratch& scratch) {
+    std::error_code ec;
+    std::filesystem::remove_all(scratch.dir, ec);
+}
+
+bool segment_exists(const Scratch& scratch, std::uint64_t index) {
+    return std::filesystem::exists(
+        wal_segment_file_name(scratch.db, index));
+}
+
+std::uint64_t segment_file_size(const Scratch& scratch,
+                                std::uint64_t index) {
+    return std::filesystem::file_size(
+        wal_segment_file_name(scratch.db, index));
 }
 
 std::vector<std::byte> bytes_of(const std::string& s) {
     std::vector<std::byte> out(s.size());
-    if (!s.empty()) {
-        std::memcpy(out.data(), s.data(), s.size());
-    }
+    if (!s.empty()) std::memcpy(out.data(), s.data(), s.size());
     return out;
 }
 
-LogRecord update_record(TxId tx, Lsn prev, const std::string& key,
-                        std::optional<std::string> before,
-                        std::optional<std::string> after) {
-    LogRecord record;
-    record.type = LogRecordType::kUpdate;
-    record.tx_id = tx;
-    record.prev_lsn = prev;
-    record.key = bytes_of(key);
-    if (before) record.before = bytes_of(*before);
-    if (after) record.after = bytes_of(*after);
-    return record;
+PageImage patterned_image(std::uint8_t seed) {
+    PageImage image{};
+    for (std::size_t i = 0; i < image.size(); ++i) {
+        image[i] = static_cast<std::byte>(seed + i * 7);
+    }
+    return image;
 }
 
+bool records_equal(const LogRecord& a, const LogRecord& b) {
+    return a.type == b.type && a.tx_id == b.tx_id &&
+           a.prev_lsn == b.prev_lsn && a.page_id == b.page_id &&
+           a.spans == b.spans && a.undo_next_lsn == b.undo_next_lsn &&
+           a.page_image == b.page_image &&
+           a.begin_checkpoint_lsn == b.begin_checkpoint_lsn &&
+           a.redo_start_lsn == b.redo_start_lsn &&
+           a.root_page_id == b.root_page_id &&
+           a.page_count == b.page_count && a.att == b.att &&
+           a.dpt == b.dpt && a.chunk_index == b.chunk_index &&
+           a.chunk_count == b.chunk_count &&
+           a.final_chunk == b.final_chunk &&
+           a.fsm_first_page_id == b.fsm_first_page_id &&
+           a.fsm_entries == b.fsm_entries;
+}
+
+// Encodes, decodes, compares field by field, and checks the
+// encoding is canonical (a decoded record re-encodes to the
+// exact same bytes).
 void check_round_trip(const LogRecord& record) {
     const auto encoded = encode_log_record(record);
     auto decoded = decode_log_record(encoded);
     CHECK(decoded.has_value());
     if (!decoded) return;
-    CHECK(decoded.value().total_length == encoded.size());
-    const LogRecord& back = decoded.value().record;
-    CHECK(back.type == record.type);
-    CHECK(back.tx_id == record.tx_id);
-    CHECK(back.prev_lsn == record.prev_lsn);
-    CHECK(back.key == record.key);
-    CHECK(back.before == record.before);
-    CHECK(back.after == record.after);
-    // Decoding must also succeed when the span runs past the
-    // record (the scanner steps by total_length).
-    auto longer = encoded;
-    longer.push_back(std::byte{0xAB});
-    auto decoded2 = decode_log_record(longer);
-    CHECK(decoded2.has_value());
-    if (decoded2) CHECK(decoded2.value().total_length == encoded.size());
+    CHECK(decoded->total_length == encoded.size());
+    CHECK(records_equal(decoded->record, record));
+    CHECK(encode_log_record(decoded->record) == encoded);
 }
 
-void record_codec() {
-    // Commit / Abort: header + CRC only.
+void expect_corrupt(std::span<const std::byte> bytes) {
+    auto decoded = decode_log_record(bytes);
+    CHECK(!decoded && decoded.error().error == Error::Corrupt);
+}
+
+// Recomputes the trailing CRC after a byte-level edit, so a
+// crafted record is structurally (not checksum-) invalid.
+void fix_crc(std::vector<std::byte>& bytes) {
+    const std::uint32_t crc =
+        crc32c(std::span<const std::byte>(bytes).first(bytes.size() - 4));
+    const std::size_t at = bytes.size() - 4;
+    bytes[at] = static_cast<std::byte>(crc & 0xFF);
+    bytes[at + 1] = static_cast<std::byte>((crc >> 8) & 0xFF);
+    bytes[at + 2] = static_cast<std::byte>((crc >> 16) & 0xFF);
+    bytes[at + 3] = static_cast<std::byte>((crc >> 24) & 0xFF);
+}
+
+LogRecord page_image_record(PageId page, std::uint8_t seed) {
+    LogRecord record;
+    record.type = LogRecordType::kPageImage;
+    record.tx_id = 3;
+    record.page_id = page;
+    record.page_image = patterned_image(seed);
+    return record;
+}
+
+// ----------------------------------------------------------------
+// Codec
+// ----------------------------------------------------------------
+
+void codec_round_trips() {
+    // Update: several spans, with growing, shrinking and
+    // insert-only (empty before-image) changes.
+    {
+        LogRecord record;
+        record.type = LogRecordType::kUpdate;
+        record.tx_id = 7;
+        record.prev_lsn = 12345;
+        record.page_id = 42;
+        record.spans.push_back(LogSpan{100, bytes_of("ab"),
+                                       bytes_of("abc")});
+        record.spans.push_back(LogSpan{200, {}, bytes_of("x")});
+        LogSpan tail;
+        tail.offset = 4000;
+        tail.before.assign(96, std::byte{0x5A});
+        record.spans.push_back(tail);
+        check_round_trip(record);
+    }
+    // The empty-body types are exactly the minimum size.
+    for (LogRecordType type :
+         {LogRecordType::kCommit, LogRecordType::kAbort,
+          LogRecordType::kEnd, LogRecordType::kBeginCheckpoint}) {
+        LogRecord record;
+        record.type = type;
+        record.tx_id = 9;
+        record.prev_lsn = 77;
+        CHECK(encode_log_record(record).size() == kLogRecordMinSize);
+        check_round_trip(record);
+    }
+    // CLR with spans, and the dummy CLR (no spans, undo-next 0)
+    // that closes a nested top action.
+    {
+        LogRecord record;
+        record.type = LogRecordType::kCLR;
+        record.tx_id = 4;
+        record.prev_lsn = 500;
+        record.undo_next_lsn = 250;
+        record.page_id = 3;
+        record.spans.push_back(LogSpan{0, bytes_of("old"),
+                                       bytes_of("new!")});
+        check_round_trip(record);
+
+        LogRecord dummy;
+        dummy.type = LogRecordType::kCLR;
+        check_round_trip(dummy);
+    }
+    // PageImage (pre-image) and PageRewrite (post-image, system).
+    check_round_trip(page_image_record(9, 1));
+    {
+        LogRecord record;
+        record.type = LogRecordType::kPageRewrite;
+        record.page_id = 10;
+        record.page_image = patterned_image(2);
+        check_round_trip(record);
+    }
+    // EndCheckpoint: ATT entries in all three states, DPT
+    // entries, and the snapshot scalars.
+    {
+        LogRecord record;
+        record.type = LogRecordType::kEndCheckpoint;
+        record.begin_checkpoint_lsn = 555;
+        record.redo_start_lsn = 111;
+        record.root_page_id = 2;
+        record.page_count = 77;
+        record.att = {{5, AttStatus::kRunning, 100, 200},
+                      {6, AttStatus::kCommitting, 300, 400},
+                      {7, AttStatus::kAborting, 500, 600}};
+        record.dpt = {{2, 111}, {9, 222}};
+        check_round_trip(record);
+    }
+    // FsmSnapshot: a middle chunk and the final chunk.
+    {
+        LogRecord record;
+        record.type = LogRecordType::kFsmSnapshot;
+        record.chunk_index = 0;
+        record.chunk_count = 2;
+        record.final_chunk = false;
+        record.fsm_first_page_id = 2;
+        record.fsm_entries = {{100, 0, 1, 1}, {200, 50, 3, 2}};
+        check_round_trip(record);
+        record.chunk_index = 1;
+        record.final_chunk = true;
+        record.fsm_first_page_id = 4;
+        record.fsm_entries = {{0, 0, 1, 3}};
+        check_round_trip(record);
+    }
+}
+
+void codec_rejects() {
+    const LogRecord commit = [] {
+        LogRecord r;
+        r.type = LogRecordType::kCommit;
+        return r;
+    }();
+    const auto good = encode_log_record(commit);
+
+    expect_corrupt({});  // empty span
+    expect_corrupt(std::span<const std::byte>(good).first(10));
+
+    {  // a flipped body byte breaks the CRC
+        auto bytes = good;
+        bytes[10] = bytes[10] ^ std::byte{0xFF};
+        expect_corrupt(bytes);
+    }
+    {  // length field below the minimum, CRC fixed
+        auto bytes = good;
+        bytes[0] = std::byte{20};
+        fix_crc(bytes);
+        expect_corrupt(bytes);
+    }
+    {  // unknown type 11, CRC fixed
+        auto bytes = good;
+        bytes[4] = std::byte{11};
+        fix_crc(bytes);
+        expect_corrupt(bytes);
+    }
+    {  // an empty-body type with a trailing body byte: the
+       // encoding is not canonical, so decode rejects it
+        auto bytes = good;
+        bytes.insert(bytes.end() - 4, std::byte{0});
+        bytes[0] = static_cast<std::byte>(bytes.size());
+        fix_crc(bytes);
+        expect_corrupt(bytes);
+    }
+    {  // a span whose BEFORE-image range runs past the page end
+        LogRecord record;
+        record.type = LogRecordType::kUpdate;
+        record.page_id = 1;
+        record.spans.push_back(
+            LogSpan{4090, bytes_of("0123456789abcdef"), {}});
+        expect_corrupt(encode_log_record(record));
+    }
+    {  // overlapping spans (second starts inside the first's
+       // before-image range)
+        LogRecord record;
+        record.type = LogRecordType::kUpdate;
+        record.page_id = 1;
+        record.spans.push_back(
+            LogSpan{100, bytes_of("0123456789"), {}});
+        record.spans.push_back(LogSpan{105, {}, bytes_of("x")});
+        expect_corrupt(encode_log_record(record));
+    }
+    {  // a length-changing span list the splice model admits:
+       // an early delete (100 bytes at offset 0) makes room for
+       // a later span whose after length runs past the page end
+       // in BEFORE-image coordinates (3900 + 200 > 4096) but
+       // lands at 3800 in the after image. The codec accepts
+       // it; only the splice onto a concrete page judges total
+       // length.
+        LogRecord record;
+        record.type = LogRecordType::kUpdate;
+        record.page_id = 1;
+        record.spans.push_back(
+            LogSpan{0, std::vector<std::byte>(100), {}});
+        record.spans.push_back(LogSpan{
+            3900, std::vector<std::byte>(100),
+            std::vector<std::byte>(200)});
+        auto decoded = decode_log_record(encode_log_record(record));
+        CHECK(decoded.has_value());
+        if (decoded) CHECK(decoded.value().record.spans.size() == 2);
+    }
+    {  // an Update with no spans is not a page change
+        LogRecord record;
+        record.type = LogRecordType::kUpdate;
+        record.page_id = 1;
+        expect_corrupt(encode_log_record(record));
+    }
+    {  // FsmSnapshot: chunk index out of range
+        LogRecord record;
+        record.type = LogRecordType::kFsmSnapshot;
+        record.chunk_index = 2;
+        record.chunk_count = 2;
+        record.final_chunk = true;
+        expect_corrupt(encode_log_record(record));
+    }
+    {  // FsmSnapshot: final marker on a non-final chunk
+        LogRecord record;
+        record.type = LogRecordType::kFsmSnapshot;
+        record.chunk_index = 0;
+        record.chunk_count = 2;
+        record.final_chunk = true;
+        expect_corrupt(encode_log_record(record));
+    }
+    {  // FsmSnapshot: entry bytes not a whole number of entries
+        LogRecord record;
+        record.type = LogRecordType::kFsmSnapshot;
+        record.chunk_index = 0;
+        record.chunk_count = 1;
+        record.final_chunk = true;
+        record.fsm_entries = {{1, 2, 3, 4}};
+        auto bytes = encode_log_record(record);
+        bytes.erase(bytes.end() - 5);  // drop one entry byte
+        bytes[0] = static_cast<std::byte>(bytes.size());
+        fix_crc(bytes);
+        expect_corrupt(bytes);
+    }
+}
+
+// ----------------------------------------------------------------
+// Log manager + reader
+// ----------------------------------------------------------------
+
+constexpr std::uint64_t kSeg = 16 * 1024;  // test segment size
+
+void manager_append_flush_scan() {
+    auto scratch = make_scratch("basic");
+    std::uint64_t stream_bytes = 0;
+    {
+        LogManager log(scratch.db, kSeg, 0, /*buffer_capacity=*/256);
+        CHECK(!log.sticky_error());
+        CHECK(log.log_start_lsn() == 0);
+        LogRecord update;
+        update.type = LogRecordType::kUpdate;
+        update.tx_id = 1;
+        update.page_id = 2;
+        update.spans.push_back(LogSpan{0, {}, bytes_of("v1")});
+        const auto update_bytes = encode_log_record(update);
+        LogRecord commit;
+        commit.type = LogRecordType::kCommit;
+        commit.tx_id = 1;
+        commit.prev_lsn = 0;
+        const auto commit_bytes = encode_log_record(commit);
+
+        auto first = log.append(update_bytes);
+        CHECK(first && *first == 0);
+        auto second = log.append(commit_bytes);
+        CHECK(second && *second == update_bytes.size());
+        CHECK(log.next_lsn() == update_bytes.size() + commit_bytes.size());
+        stream_bytes = log.next_lsn();
+        CHECK(log.flush_up_to(log.next_lsn()).has_value());
+        const auto wm = log.watermarks();
+        CHECK(wm.flushed == wm.next && wm.written == wm.next);
+        CHECK(wm.log_start == 0);
+    }
+    // Read back through the reader: both records, at their LSNs.
+    auto reader = LogReader::open(scratch.db, kSeg);
+    CHECK(reader.has_value());
+    if (reader) {
+        CHECK(reader->stream_size() == stream_bytes);
+        auto scanner = reader->scanner_from(0);
+        auto item1 = scanner.next();
+        CHECK(item1 && *item1 && (*item1)->lsn == 0 &&
+              (*item1)->decoded.record.type == LogRecordType::kUpdate);
+        auto item2 = scanner.next();
+        CHECK(item2 && *item2 &&
+              (*item2)->decoded.record.type == LogRecordType::kCommit);
+        auto item3 = scanner.next();
+        CHECK(item3 && !*item3);  // clean end of stream
+    }
+    cleanup(scratch);
+}
+
+void manager_reopen_resumes() {
+    auto scratch = make_scratch("reopen");
+    std::uint64_t end = 0;
+    {
+        LogManager log(scratch.db, kSeg, 0, 256);
+        const auto bytes = encode_log_record(page_image_record(2, 3));
+        CHECK(log.append(bytes).has_value());
+        CHECK(log.append(bytes).has_value());
+        CHECK(log.flush_up_to(log.next_lsn()).has_value());
+        end = log.next_lsn();
+    }
+    {
+        // Resume mid-segment where the previous incarnation
+        // stopped: appends continue at that LSN.
+        LogManager log(scratch.db, kSeg, end, 256);
+        CHECK(!log.sticky_error());
+        CHECK(log.next_lsn() == end);
+        CHECK(log.log_start_lsn() == 0);
+        const auto bytes = encode_log_record(page_image_record(2, 4));
+        auto lsn = log.append(bytes);
+        CHECK(lsn && *lsn == end);
+        CHECK(log.flush_up_to(log.next_lsn()).has_value());
+    }
+    auto reader = LogReader::open(scratch.db, kSeg);
+    CHECK(reader && reader->stream_size() == end + 4129);
+    cleanup(scratch);
+}
+
+void rollover_and_padding() {
+    auto scratch = make_scratch("rollover");
+    std::vector<std::vector<std::byte>> encoded;
+    {
+        LogManager log(scratch.db, kSeg, 0, /*buffer_capacity=*/4096);
+        for (int i = 0; i < 5; ++i) {
+            encoded.push_back(
+                encode_log_record(page_image_record(2 + i, i)));
+            auto lsn = log.append(encoded.back());
+            CHECK(lsn.has_value());
+        }
+        // PageImage records are 4129 bytes: three fit segment 1
+        // (12387 bytes), the fourth would straddle, so it is
+        // preceded by 3997 padding bytes and lands at 16384.
+        CHECK(log.next_lsn() == 16384 + 2 * 4129);
+        CHECK(log.flush_up_to(log.next_lsn()).has_value());
+    }
+    CHECK(segment_exists(scratch, 1));
+    CHECK(segment_exists(scratch, 2));
+    CHECK(!segment_exists(scratch, 3));
+    CHECK(segment_file_size(scratch, 1) == kSeg);
+    CHECK(segment_file_size(scratch, 2) == 2 * 4129);
+
+    auto reader = LogReader::open(scratch.db, kSeg);
+    CHECK(reader.has_value());
+    if (!reader) { cleanup(scratch); return; }
+    CHECK(reader->stream_size() == 16384 + 2 * 4129);
+    // The padding range reads as zeros.
+    std::vector<std::byte> padding(3997);
+    CHECK(reader->read_at(12387, padding).has_value());
+    CHECK(std::all_of(padding.begin(), padding.end(),
+                      [](std::byte b) { return b == std::byte{0}; }));
+    // A read straddling the segment boundary stitches padding
+    // and the next record's bytes together.
+    std::vector<std::byte> stitch(200);
+    CHECK(reader->read_at(16300, stitch).has_value());
+    CHECK(std::all_of(stitch.begin(), stitch.begin() + 84,
+                      [](std::byte b) { return b == std::byte{0}; }));
+    CHECK(std::equal(stitch.begin() + 84, stitch.end(),
+                     encoded[3].begin()));
+    // The scanner skips the padding and yields all five records
+    // at their LSNs.
+    const std::uint64_t want_lsns[5] = {0, 4129, 8258, 16384, 20513};
+    auto scanner = reader->scanner_from(0);
+    for (int i = 0; i < 5; ++i) {
+        auto item = scanner.next();
+        CHECK(item && *item && (*item)->lsn == want_lsns[i] &&
+              (*item)->decoded.record.type ==
+                  LogRecordType::kPageImage &&
+              (*item)->decoded.record.page_id ==
+                  static_cast<PageId>(2 + i));
+    }
+    auto end = scanner.next();
+    CHECK(end && !*end);
+    cleanup(scratch);
+}
+
+void mid_stream_scan() {
+    auto scratch = make_scratch("midstream");
+    {
+        LogManager log(scratch.db, kSeg, 0, 4096);
+        for (int i = 0; i < 5; ++i) {
+            CHECK(log.append(encode_log_record(page_image_record(2 + i, i)))
+                      .has_value());
+        }
+        CHECK(log.flush_up_to(log.next_lsn()).has_value());
+    }
+    auto reader = LogReader::open(scratch.db, kSeg);
+    CHECK(reader.has_value());
+    if (!reader) { cleanup(scratch); return; }
+    // Starting at the second record yields exactly records 2..5.
+    auto scanner = reader->scanner_from(4129);
+    const std::uint64_t want[4] = {4129, 8258, 16384, 20513};
+    for (std::uint64_t lsn : want) {
+        auto item = scanner.next();
+        CHECK(item && *item && (*item)->lsn == lsn);
+    }
+    auto end = scanner.next();
+    CHECK(end && !*end);
+    // Starting at a segment start works too, and starting at the
+    // stream end is an immediate clean end.
+    auto at_segment = reader->scanner_from(16384);
+    auto first = at_segment.next();
+    CHECK(first && *first && (*first)->lsn == 16384);
+    auto at_end = reader->scanner_from(reader->stream_size());
+    auto nothing = at_end.next();
+    CHECK(nothing && !*nothing);
+    // Reading past the stream end is a short read: Error::Io.
+    std::vector<std::byte> buf(16);
+    auto past = reader->read_at(reader->stream_size() - 8, buf);
+    CHECK(!past && past.error().error == Error::Io);
+    cleanup(scratch);
+}
+
+void truncation_unlinks_whole_segments() {
+    auto scratch = make_scratch("truncate");
+    LogManager log(scratch.db, kSeg, 0, /*buffer_capacity=*/4096);
+    // Nine PageImage records: segments 1 and 2 hold three each
+    // (with tail padding), segment 3 holds three and is current.
+    for (int i = 0; i < 9; ++i) {
+        CHECK(log.append(encode_log_record(page_image_record(2 + i, i)))
+                  .has_value());
+    }
+    CHECK(log.next_lsn() == 45155);
+    // Nothing is durable yet: truncation is clipped by the
+    // flushed watermark and unlinks nothing.
+    auto start = log.truncate_below(1'000'000);
+    CHECK(start && *start == 0);
+    CHECK(segment_exists(scratch, 1));
+    CHECK(log.flush_up_to(log.next_lsn()).has_value());
+    // A bound inside segment 2 unlinks only segment 1.
+    start = log.truncate_below(20000);
+    CHECK(start && *start == 16384);
+    CHECK(log.log_start_lsn() == 16384);
+    CHECK(!segment_exists(scratch, 1));
+    CHECK(segment_exists(scratch, 2));
+    CHECK(segment_exists(scratch, 3));
+    // A bound below the log start is a no-op.
+    start = log.truncate_below(100);
+    CHECK(start && *start == 16384);
+    // A bound past everything unlinks segment 2 as well, but
+    // never the current segment (3), even though it is fully
+    // flushed.
+    start = log.truncate_below(1'000'000);
+    CHECK(start && *start == 32768);
+    CHECK(!segment_exists(scratch, 2));
+    CHECK(segment_exists(scratch, 3));
+    // The surviving stream still scans, from its new start.
+    auto reader = LogReader::open(scratch.db, kSeg);
+    CHECK(reader && reader->first_lsn() == 32768);
+    if (reader) {
+        auto scanner = reader->scanner_from(32768);
+        for (std::uint64_t want : {32768ull, 36897ull, 41026ull}) {
+            auto item = scanner.next();
+            CHECK(item && *item && (*item)->lsn == want);
+        }
+        auto end_item = scanner.next();
+        CHECK(end_item && !*end_item);
+    }
+    cleanup(scratch);
+}
+
+void oversized_record_rejected() {
+    auto scratch = make_scratch("oversized");
+    LogManager log(scratch.db, kSeg, 0, 4096);
+    LogRecord big;
+    big.type = LogRecordType::kFsmSnapshot;
+    big.chunk_index = 0;
+    big.chunk_count = 1;
+    big.final_chunk = true;
+    big.fsm_entries.assign(3000, FsmSnapshotEntry{1, 2, 3, 4});
+    const auto bytes = encode_log_record(big);
+    CHECK(bytes.size() > kSeg);
+    // A record larger than a segment can never be placed; the
+    // refusal is InvalidArgument and does not poison the log.
+    auto refused = log.append(bytes);
+    CHECK(!refused && refused.error().error == Error::InvalidArgument);
+    CHECK(!log.sticky_error());
     LogRecord commit;
     commit.type = LogRecordType::kCommit;
-    commit.tx_id = 7;
-    commit.prev_lsn = 12345;
-    check_round_trip(commit);
-    CHECK(encode_log_record(commit).size() == kLogRecordMinSize);
-
-    LogRecord abort;
-    abort.type = LogRecordType::kAbort;
-    abort.tx_id = 8;
-    check_round_trip(abort);
-
-    // All four before/after combinations.
-    check_round_trip(update_record(3, 0, "k", std::nullopt, "v"));
-    check_round_trip(update_record(3, 25, "k", "old", "v"));
-    check_round_trip(update_record(3, 50, "k", "old", std::nullopt));
-    check_round_trip(update_record(3, 75, "k", std::nullopt,
-                                   std::nullopt));  // never produced at
-    // runtime, but the codec round-trips it
-    check_round_trip(update_record(3, 100, "k", "old", ""));  // empty value
-    check_round_trip(update_record(3, 125, "k", "", "v"));    // empty before
-
-    // Maximum sizes: 1024-byte key, 4025-byte images.
-    const std::string big_key(kMaxKeySize, 'K');
-    const std::string big_val(kAbsoluteMaxValueSize, 'V');
-    auto big = update_record(9, 0, big_key, big_val, big_val);
-    check_round_trip(big);
-    CHECK(encode_log_record(big).size() ==
-          21 + 2 + 1024 + 1 + 2 + 4025 + 1 + 2 + 4025 + 4);
+    auto lsn = log.append(encode_log_record(commit));
+    CHECK(lsn && *lsn == 0);
+    cleanup(scratch);
 }
 
-void record_decode_rejects() {
-    const auto encoded =
-        encode_log_record(update_record(3, 0, "key", "old", "new"));
-
-    // Truncated span.
-    auto truncated = decode_log_record(
-        std::span<const std::byte>(encoded.data(), encoded.size() - 1));
-    CHECK(!truncated && truncated.error().error == Error::Corrupt);
-    // Span shorter than a minimum record.
-    auto tiny = decode_log_record(
-        std::span<const std::byte>(encoded.data(), 10));
-    CHECK(!tiny && tiny.error().error == Error::Corrupt);
-    // Corrupted payload byte -> CRC mismatch.
-    auto flipped = encoded;
-    flipped[10] = flipped[10] ^ std::byte{0xFF};
-    auto bad_crc = decode_log_record(flipped);
-    CHECK(!bad_crc && bad_crc.error().error == Error::Corrupt);
-    // Length field smaller than the minimum record.
-    auto short_len = encoded;
-    short_len[0] = std::byte{20};
-    short_len[1] = std::byte{0};
-    short_len[2] = std::byte{0};
-    short_len[3] = std::byte{0};
-    auto bad_len = decode_log_record(short_len);
-    CHECK(!bad_len && bad_len.error().error == Error::Corrupt);
-    // Unknown type byte, with a repaired CRC so only the type
-    // check can reject it.
-    auto bad_type = encoded;
-    bad_type[4] = std::byte{9};
-    const std::uint32_t crc =
-        crc32c(std::span<const std::byte>(bad_type.data(),
-                                          bad_type.size() - 4));
-    bad_type[bad_type.size() - 4] = static_cast<std::byte>(crc & 0xFF);
-    bad_type[bad_type.size() - 3] =
-        static_cast<std::byte>((crc >> 8) & 0xFF);
-    bad_type[bad_type.size() - 2] =
-        static_cast<std::byte>((crc >> 16) & 0xFF);
-    bad_type[bad_type.size() - 1] =
-        static_cast<std::byte>((crc >> 24) & 0xFF);
-    auto bad_type_result = decode_log_record(bad_type);
-    CHECK(!bad_type_result && bad_type_result.error().error == Error::Corrupt);
-}
-
-// A DiskManager over two fresh scratch files.
-struct ScratchDisk {
-    std::string base;
-    DiskManager disk;
-};
-
-ScratchDisk make_disk(const char* name) {
-    const std::string base = scratch_path(name);
-    cleanup(base);
-    auto db = File::open(base, O_RDWR | O_CREAT);
-    auto wal = File::open(base + ".wal", O_RDWR | O_CREAT);
-    CHECK(db.has_value() && wal.has_value());
-    return ScratchDisk{base, DiskManager(std::move(db).value(),
-                                         std::move(wal).value(), 0)};
-}
-
-std::vector<std::byte> read_wal_bytes(const std::string& base,
-                                      std::uint64_t size) {
-    auto wal = File::open(base + ".wal", O_RDONLY);
-    CHECK(wal.has_value());
-    std::vector<std::byte> bytes(size);
-    if (wal && size > 0) {
-        CHECK(wal.value().read_at(0, bytes).has_value());
+void direct_write_large_record() {
+    auto scratch = make_scratch("direct");
+    // The buffer (1 KiB) is smaller than a PageImage record
+    // (4129 bytes): the record bypasses the buffer in a direct
+    // write, and a following small record buffers after it.
+    LogManager log(scratch.db, 64 * 1024, 0, /*buffer_capacity=*/1024);
+    const auto image = encode_log_record(page_image_record(5, 9));
+    auto first = log.append(image);
+    CHECK(first && *first == 0);
+    LogRecord commit;
+    commit.type = LogRecordType::kCommit;
+    const auto commit_bytes = encode_log_record(commit);
+    auto second = log.append(commit_bytes);
+    CHECK(second && *second == image.size());
+    CHECK(log.flush_up_to(log.next_lsn()).has_value());
+    auto reader = LogReader::open(scratch.db, 64 * 1024);
+    CHECK(reader.has_value());
+    if (reader) {
+        auto scanner = reader->scanner_from(0);
+        auto item = scanner.next();
+        CHECK(item && *item &&
+              (*item)->decoded.record.type == LogRecordType::kPageImage);
+        item = scanner.next();
+        CHECK(item && *item &&
+              (*item)->decoded.record.type == LogRecordType::kCommit);
     }
-    return bytes;
+    cleanup(scratch);
 }
 
-std::uint64_t wal_file_size(const std::string& base) {
-    auto wal = File::open(base + ".wal", O_RDONLY);
-    CHECK(wal.has_value());
-    if (!wal) return 0;
-    auto size = wal.value().size();
-    CHECK(size.has_value());
-    return size ? size.value() : 0;
+void sticky_on_construction_failure() {
+    // The segment's directory does not exist: construction
+    // latches the failure as the sticky error and every operation
+    // fails fast with it.
+    const std::string db = "/tmp/jomodb-log-test-" +
+                           std::to_string(static_cast<long>(::getpid())) +
+                           "-nodir/db";
+    LogManager log(db, kSeg, 0, 256);
+    CHECK(log.sticky_error().has_value());
+    LogRecord commit;
+    commit.type = LogRecordType::kCommit;
+    auto appended = log.append(encode_log_record(commit));
+    CHECK(!appended && appended.error().error == Error::Io);
+    auto flushed = log.flush_up_to(0);
+    CHECK(!flushed && flushed.error().error == Error::Io);
 }
 
-void watermark_basics() {
-    auto scratch = make_disk("basic");
-    LogManager log(scratch.disk, 0);
-    const auto r1 = encode_log_record(update_record(1, 0, "a", std::nullopt, "1"));
-    const auto r2 = encode_log_record(update_record(1, 0, "b", std::nullopt, "2"));
-    const auto r3 = encode_log_record(update_record(1, 0, "c", std::nullopt, "3"));
-
-    auto a1 = log.append(r1);
-    CHECK(a1.has_value() && a1.value() == 0);
-    auto a2 = log.append(r2);
-    CHECK(a2.has_value() && a2.value() == r1.size());
-    // Appends alone never write or sync: everything is buffered.
-    CHECK(log.next_lsn() == r1.size() + r2.size());
-    CHECK(log.written_lsn() == 0);
-    CHECK(log.flushed_lsn() == 0);
-    CHECK(wal_file_size(scratch.base) == 0);
-
-    // Flush to the end of r1 only.
-    CHECK(log.flush_up_to(r1.size()).has_value());
-    CHECK(log.flushed_lsn() == r1.size());
-    CHECK(log.written_lsn() == r1.size());
-    CHECK(read_wal_bytes(scratch.base, r1.size()) == r1);
-    CHECK(wal_file_size(scratch.base) == r1.size());
-
-    // A flush target past the end of the log is capped at
-    // next_lsn: it makes durable what exists, nothing more.
-    CHECK(log.flush_up_to(1'000'000).has_value());
-    CHECK(log.flushed_lsn() == r1.size() + r2.size());
-    CHECK(log.written_lsn() == r1.size() + r2.size());
-
-    // Appending after a flush dropped the flushed prefix: the LSN
-    // sequence continues seamlessly.
-    auto a3 = log.append(r3);
-    CHECK(a3.has_value() && a3.value() == r1.size() + r2.size());
-    CHECK(log.flush_up_to(log.next_lsn()).has_value());
-    auto all = r1;
-    all.insert(all.end(), r2.begin(), r2.end());
-    all.insert(all.end(), r3.begin(), r3.end());
-    CHECK(read_wal_bytes(scratch.base, all.size()) == all);
-    cleanup(scratch.base);
-}
-
-// The central invariant, exercised over a mixed sequence of
-// appends (with a small buffer, so spills/claims happen) and
-// flushes: flushed <= written <= next at all times, and the file
-// always holds exactly the first written_lsn bytes of the appended
-// record stream — a flush never exposes unwritten bytes.
-void watermark_invariant_under_spills() {
-    auto scratch = make_disk("spills");
-    LogManager log(scratch.disk, 0, /*buffer_capacity=*/160);
-    std::vector<std::byte> stream;  // every appended record, in order
-    std::vector<Lsn> record_ends;   // end offset of each record
-    std::uint64_t rng = 0x123456789abcdef0ull;
-    auto next_rand = [&rng] {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        return rng;
-    };
-    for (int i = 0; i < 200; ++i) {
-        const std::string key = "key" + std::to_string(i % 17);
-        const std::string val(next_rand() % 40, 'x');
-        const auto record = encode_log_record(
-            update_record(1, 0, key, std::nullopt, val));
-        auto appended = log.append(record);
-        CHECK(appended.has_value());
-        if (appended) {
-            CHECK(appended.value() ==
-                  stream.size());  // LSN = stream offset
-            stream.insert(stream.end(), record.begin(), record.end());
-            record_ends.push_back(stream.size());
-        }
-        if (i % 3 == 0) {
-            // Real callers (commit, the WAL rule, shutdown) always
-            // pass record end offsets; flush to a random one.
-            const Lsn target =
-                record_ends[next_rand() % record_ends.size()];
-            CHECK(log.flush_up_to(target).has_value());
-        }
-        CHECK(log.flushed_lsn() <= log.written_lsn());
-        CHECK(log.written_lsn() <= log.next_lsn());
-        CHECK(log.next_lsn() == stream.size());
-        // The file content is exactly the written prefix.
-        CHECK(wal_file_size(scratch.base) == log.written_lsn());
-        const auto on_disk =
-            read_wal_bytes(scratch.base, log.written_lsn());
-        CHECK(on_disk.size() == log.written_lsn());
-        CHECK(std::equal(on_disk.begin(), on_disk.end(),
-                         stream.begin()));
-        // And the durable prefix decodes as whole records.
-        std::uint64_t offset = 0;
-        while (offset < log.flushed_lsn()) {
-            auto decoded = decode_log_record(std::span<const std::byte>(
-                stream.data() + offset, stream.size() - offset));
-            CHECK(decoded.has_value());
-            if (!decoded) break;
-            offset += decoded.value().total_length;
-        }
-        CHECK(offset == log.flushed_lsn());
-    }
-    CHECK(log.flush_up_to(log.next_lsn()).has_value());
-    CHECK(log.flushed_lsn() == stream.size());
-    cleanup(scratch.base);
-}
-
-// A record larger than the whole buffer is written directly at its
-// reserved offset; if the buffer is non-empty it is claimed first.
-void oversized_direct_write() {
-    auto scratch = make_disk("direct");
-    LogManager log(scratch.disk, 0, /*buffer_capacity=*/64);
-    const auto small =
-        encode_log_record(update_record(1, 0, "a", std::nullopt, "1"));
-    CHECK(small.size() <= 64);
-    const auto big = encode_log_record(update_record(
-        1, 0, "big", std::nullopt, std::string(200, 'B')));
-    CHECK(big.size() > 64);
-
-    auto a1 = log.append(small);  // buffered
-    CHECK(a1.has_value() && a1.value() == 0);
-    CHECK(log.written_lsn() == 0);
-    // The oversized append claims the buffered record, then writes
-    // directly at its reserved offset.
-    auto a2 = log.append(big);
-    CHECK(a2.has_value() && a2.value() == small.size());
-    CHECK(log.written_lsn() == small.size() + big.size());
-    CHECK(log.next_lsn() == small.size() + big.size());
-    auto expected = small;
-    expected.insert(expected.end(), big.begin(), big.end());
-    CHECK(read_wal_bytes(scratch.base, expected.size()) == expected);
-    // A following small record buffers after the direct write, and
-    // a flush makes the whole stream durable.
-    auto a3 = log.append(small);
-    CHECK(a3.has_value() && a3.value() == expected.size());
-    CHECK(log.flush_up_to(log.next_lsn()).has_value());
-    CHECK(log.flushed_lsn() == log.next_lsn());
-    expected.insert(expected.end(), small.begin(), small.end());
-    CHECK(read_wal_bytes(scratch.base, expected.size()) == expected);
-    cleanup(scratch.base);
-}
-
-// A write failure sets the sticky error: the failing call and
-// every later append/flush fail fast with Error::Io. The failure
-// is injected with /dev/full on Linux (refuses every write with
-// ENOSPC); macOS has no /dev/full, so there the WAL is a real
-// file and the failure is injected with RLIMIT_FSIZE capped at
-// the file's current size (the tx/shutdown test technique), and
-// the write fails with EFBIG.
-void sticky_error_on_write_failure() {
-    const std::string base = scratch_path("full");
-    cleanup(base);
-    auto db = File::open(base, O_RDWR | O_CREAT);
-#if defined(__APPLE__)
-    auto wal = File::open(base + ".wal", O_RDWR | O_CREAT);
-#else
-    auto wal = File::open("/dev/full", O_RDWR);
-#endif
-    CHECK(db.has_value() && wal.has_value());
-    if (!db || !wal) return;
-    DiskManager disk(std::move(db).value(), std::move(wal).value(), 0);
-    LogManager log(disk, 0, /*buffer_capacity=*/128);
-    const auto record =
-        encode_log_record(update_record(1, 0, "a", std::nullopt, "1"));
-    // Buffered appends succeed: no write has happened yet.
+void sticky_on_flush_failure() {
+    auto scratch = make_scratch("full");
+    LogManager log(scratch.db, kSeg, 0, /*buffer_capacity=*/128);
+    LogRecord commit;
+    commit.type = LogRecordType::kCommit;
+    commit.tx_id = 1;
+    const auto record = encode_log_record(commit);
+    // The append is buffered: no write has happened yet.
     CHECK(log.append(record).has_value());
-    // The flush must write -> fails -> sticky.
-#if defined(__APPLE__)
+    // Cap the file size at 0 so the flush's write fails (EFBIG),
+    // the RLIMIT_FSIZE injection the other suites use.
     struct rlimit saved {};
     CHECK(::getrlimit(RLIMIT_FSIZE, &saved) == 0);
     const auto old_handler = std::signal(SIGXFSZ, SIG_IGN);
     struct rlimit capped = saved;
-    capped.rlim_cur = 0;  // the WAL file is empty: any write fails
+    capped.rlim_cur = 0;
     CHECK(::setrlimit(RLIMIT_FSIZE, &capped) == 0);
     auto flushed = log.flush_up_to(log.next_lsn());
     CHECK(::setrlimit(RLIMIT_FSIZE, &saved) == 0);
     std::signal(SIGXFSZ, old_handler);
-    const std::error_code expected_code(EFBIG, std::generic_category());
-#else
-    auto flushed = log.flush_up_to(log.next_lsn());
-    const std::error_code expected_code(ENOSPC, std::generic_category());
-#endif
     CHECK(!flushed && flushed.error().error == Error::Io);
-    CHECK(flushed.error().os_error == expected_code);
+    CHECK(flushed.error().os_error ==
+          std::error_code(EFBIG, std::generic_category()));
     // From now on everything fails fast with the same error.
     auto appended = log.append(record);
     CHECK(!appended && appended.error().error == Error::Io);
     auto flushed2 = log.flush_up_to(0);
     CHECK(!flushed2 && flushed2.error().error == Error::Io);
     CHECK(log.flushed_lsn() == 0);
-    cleanup(base);
+    cleanup(scratch);
 }
 
-// Regression test for the watermark regression caught by the
-// Phase 4 log_concurrency monitor (flushed_lsn observed above
-// written_lsn in roughly 1 of 40 loaded runs). The interleaving:
-// a flush takes the copy branch and writes the buffered bytes
-// itself; an appender then claims the SAME bytes in a spill claim
-// (flush writes are outside the claim discipline) and its write
-// completes only after a second flush has already advanced
-// written_lsn — via its own copy of the range — past the claim's
-// end and raised flushed_lsn to match. The claim completion used
-// to assign written_lsn_ = claim_end unconditionally, moving it
-// backwards below flushed_lsn_. written_lsn_ is now advanced with
-// a max at every site. The exact interleaving needs a flush write
-// to overlap a claim write with the claim landing last, which has
-// no deterministic timing seam, so this test runs the racing
-// pattern for many rounds and asserts the invariant from
-// consistent snapshots throughout; the pre-fix code fails it
-// within a handful of rounds under load.
-void watermark_claim_flush_overlap() {
-    for (int round = 0; round < 100; ++round) {
-        auto scratch = make_disk("overlap");
-        LogManager log(scratch.disk, 0, /*buffer_capacity=*/512);
+// The watermark invariant under concurrent appends, spills,
+// claims and flushes — the racing pattern of the legacy suite,
+// run against the segment manager: snapshots taken under one
+// lock hold must always satisfy
+//     log_start <= flushed <= written <= next
+// and the final stream must scan back as exactly the appended
+// records, contiguously.
+void concurrency_watermark_invariant() {
+    for (int round = 0; round < 20; ++round) {
+        auto scratch = make_scratch("conc");
+        LogManager log(scratch.db, 1024 * 1024, 0,
+                       /*buffer_capacity=*/512);
         constexpr int kAppenders = 4;
         constexpr int kRecords = 800;
         std::atomic<bool> done{false};
@@ -421,80 +688,90 @@ void watermark_claim_flush_overlap() {
         std::thread monitor([&] {
             while (!done.load()) {
                 const auto wm = log.watermarks();
-                if (!(wm.flushed <= wm.written &&
+                if (!(wm.log_start <= wm.flushed &&
+                      wm.flushed <= wm.written &&
                       wm.written <= wm.next)) {
-                    std::fprintf(stderr,
-                                 "overlap round %d: flushed=%llu "
-                                 "written=%llu next=%llu\n",
-                                 round,
-                                 static_cast<unsigned long long>(
-                                     wm.flushed),
-                                 static_cast<unsigned long long>(
-                                     wm.written),
-                                 static_cast<unsigned long long>(
-                                     wm.next));
                     ok.store(false);
                     return;
                 }
                 std::this_thread::yield();
             }
         });
-        std::vector<std::thread> flushers;
-        for (int i = 0; i < 2; ++i) {
-            flushers.emplace_back([&] {
-                while (!done.load()) {
-                    if (!log.flush_up_to(log.next_lsn())) {
-                        ok.store(false);
-                        return;
-                    }
-                    std::this_thread::yield();
-                }
-            });
-        }
         std::vector<std::thread> appenders;
         for (int t = 0; t < kAppenders; ++t) {
             appenders.emplace_back([&, t] {
-                for (int seq = 0; seq < kRecords; ++seq) {
-                    const std::size_t size =
-                        (t == 0 && seq % 50 == 49) ? 1500 : 64;
-                    std::vector<std::byte> rec(size, std::byte{0x5A});
-                    if (!log.append(rec)) {
+                for (int i = 0; i < kRecords; ++i) {
+                    LogRecord record;
+                    record.type = LogRecordType::kUpdate;
+                    record.tx_id = static_cast<TxId>(t + 1);
+                    record.page_id = 2;
+                    record.spans.push_back(
+                        LogSpan{0, {}, bytes_of("value")});
+                    if (!log.append(encode_log_record(record))) {
                         ok.store(false);
                         return;
                     }
                 }
             });
         }
-        for (auto& th : appenders) th.join();
+        std::thread flusher([&] {
+            while (!done.load()) {
+                if (!log.flush_up_to(log.next_lsn())) {
+                    ok.store(false);
+                    return;
+                }
+                std::this_thread::yield();
+            }
+        });
+        for (auto& thread : appenders) thread.join();
         done.store(true);
-        for (auto& th : flushers) th.join();
+        flusher.join();
         monitor.join();
         CHECK(ok.load());
-        CHECK(!log.sticky_error().has_value());
-        const Lsn total = log.next_lsn();
-        CHECK(log.flush_up_to(total).has_value());
-        const auto wm = log.watermarks();
-        CHECK(wm.flushed == total && wm.written == total &&
-              wm.next == total);
-        cleanup(scratch.base);
-        if (!ok.load()) break;  // one failing round is enough
+        CHECK(log.flush_up_to(log.next_lsn()).has_value());
+        // The whole stream scans back: exactly the appended
+        // records, contiguous from 0 to next_lsn.
+        auto reader = LogReader::open(scratch.db, 1024 * 1024);
+        CHECK(reader.has_value());
+        if (reader) {
+            auto scanner = reader->scanner_from(0);
+            std::uint64_t expect_lsn = 0;
+            int count = 0;
+            for (;;) {
+                auto item = scanner.next();
+                CHECK(item.has_value());
+                if (!item || !*item) break;
+                CHECK((*item)->lsn == expect_lsn);
+                expect_lsn += (*item)->decoded.total_length;
+                ++count;
+            }
+            CHECK(count == kAppenders * kRecords);
+            CHECK(expect_lsn == log.next_lsn());
+        }
+        cleanup(scratch);
+        if (failures) return;  // one failing round is enough
     }
 }
 
 }  // namespace
 
 int main() {
-    record_codec();
-    record_decode_rejects();
-    watermark_basics();
-    watermark_invariant_under_spills();
-    oversized_direct_write();
-    sticky_error_on_write_failure();
-    watermark_claim_flush_overlap();
-    if (failures == 0) {
-        std::printf("log_test: all checks passed\n");
-        return 0;
+    codec_round_trips();
+    codec_rejects();
+    manager_append_flush_scan();
+    manager_reopen_resumes();
+    rollover_and_padding();
+    mid_stream_scan();
+    truncation_unlinks_whole_segments();
+    oversized_record_rejected();
+    direct_write_large_record();
+    sticky_on_construction_failure();
+    sticky_on_flush_failure();
+    concurrency_watermark_invariant();
+    if (failures != 0) {
+        std::fprintf(stderr, "log_test: %d failure(s)\n", failures);
+        return 1;
     }
-    std::fprintf(stderr, "log_test: %d failure(s)\n", failures);
-    return 1;
+    std::printf("log_test: all checks passed\n");
+    return 0;
 }

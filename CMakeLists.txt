@@ -17,12 +17,14 @@ add_library(jomodb
   src/core/jomodb.cpp
   src/storage/file.cpp
   src/storage/page.cpp
+  src/storage/meta_page.cpp
   src/storage/disk_manager.cpp
   src/storage/buffer_pool.cpp
   src/core/db_inner.cpp
   src/tree/tree.cpp
   src/wal/log_record.cpp
   src/wal/log_manager.cpp
+  src/wal/checkpoint.cpp
   src/tx/lock_manager.cpp
   src/recovery/recovery.cpp
   src/core/tx.cpp
@@ -90,14 +92,16 @@ add_test(NAME storm COMMAND jomodb-concurrency-test storm)
 add_test(NAME log_concurrency COMMAND jomodb-concurrency-test logmt)
 
 # Phase 6 tests: WAL scanner fuzzing (hand-rolled truncation /
-# corruption loops over analyze_wal, the record codec, and
+# corruption loops over analyze_log, the record codec, and
 # Db::open recovery), public-API boundary tests (size limits,
 # empty value, single-entry database, multi-level growth, scan
 # edges), and graceful-shutdown tests (Db::shutdown and the
-# CHECKPOINT record). Phase 7 adds the torn-page rebuild tests
-# (D8(b): corrupt DB pages rebuilt from the WAL at open). All
-# see src/ for the internal headers they exercise.
-foreach(test_name wal_fuzz boundary shutdown rebuild)
+# checkpoint pair). Phase 1 of the mvcc enhancement replaces the
+# D8(b) torn-page rebuild tests with the restart tests (fast
+# restart, crash during recovery, the 03 section 6.5 meta
+# ladder, torn pages with/without a PageImage). All see src/
+# for the internal headers they exercise.
+foreach(test_name wal_fuzz boundary shutdown restart checkpoint)
   add_executable(jomodb-${test_name}-test tests/${test_name}_test.cpp)
   target_include_directories(jomodb-${test_name}-test PRIVATE src)
   target_link_libraries(jomodb-${test_name}-test PRIVATE jomodb)

@@ -1,17 +1,16 @@
 #include "core/db_inner.hpp"
 
 #include <algorithm>
-#include <cerrno>
-#include <filesystem>
-#include <system_error>
+#include <chrono>
+#include <limits>
 #include <utility>
 #include <vector>
 
 #include <fcntl.h>
-#include <unistd.h>
 
-#include "wal/log_record.hpp"
 #include "recovery/recovery.hpp"
+#include "wal/checkpoint.hpp"
+#include "wal/log_manager.hpp"
 
 namespace jomodb {
 namespace {
@@ -21,13 +20,11 @@ namespace {
 //   (major << 32) | minor in the meta page's 8-byte field.
 // - next_tx_id starts at 1; TxId 0 stays unused so it can double as
 //   a "none" sentinel in later phases.
-// - The create path syncs both files once at the end, so a database
+// - The create path syncs the DB file once at the end, so a database
 //   whose open() reported success is durable as initialized.
 constexpr std::uint64_t kCreatedWithVersion =
     (static_cast<std::uint64_t>(kVersionMajor) << 32) |
     static_cast<std::uint64_t>(kVersionMinor);
-
-constexpr PageId kInitialRootPageId = 1;
 
 std::expected<void, ErrorState> check_options(const Options& options) {
     if (options.frame_count == 0) {
@@ -36,23 +33,116 @@ std::expected<void, ErrorState> check_options(const Options& options) {
     return {};
 }
 
+// The LoadedConfig the two-argument open entry points run with:
+// the compiled-in defaults, with the Options frame count stamped
+// in (the public path's precedence rule of 00 section 4.3,
+// applied uniformly so DbInner only ever reads the Config).
+internal::LoadedConfig defaults_loaded(const Options& options) {
+    internal::LoadedConfig loaded;
+    loaded.config.frame_count = options.frame_count;
+    return loaded;
+}
+
+// Copies the log.* keys of the Config into the logger's plain
+// settings struct (the logger deliberately does not depend on
+// the Config type). The generation count is clamped into the
+// int range rather than narrowed, as config.hpp's comment at
+// the member prescribes.
+TextLogSettings text_log_settings(const internal::Config& config) {
+    TextLogSettings settings;
+    settings.file = config.log_file;
+    settings.min_level =
+        parse_text_log_level(config.log_level).value_or(
+            TextLogLevel::kInfo);  // the parser already validated it
+    settings.max_file_bytes = config.log_max_file_bytes;
+    const std::uint64_t clamped = std::clamp<std::uint64_t>(
+        config.log_max_files, 1,
+        static_cast<std::uint64_t>(std::numeric_limits<int>::max()));
+    settings.max_files = static_cast<int>(clamped);
+    settings.mirror_stderr = config.log_stderr;
+    return settings;
+}
+
+// Initializes a fresh DB file (the create path): both meta copies
+// first — generation 0 in copy A, generation 1 in copy B, so the
+// file is born with the A/B protocol already in force — then the
+// empty root leaf at the first tree page. Returns the meta state
+// the caller opens with (generation 1, held by copy B). The caller
+// syncs; nothing here is durable until it does.
+std::expected<MetaPage, ErrorState> write_fresh_database(
+    File& db_file, std::uint64_t next_tx_id, std::uint64_t segment_size) {
+    MetaPage meta;
+    meta.root_page_id = kFirstTreePageId;
+    meta.page_count = kFirstTreePageId + 1;  // two meta copies + root
+    meta.next_tx_id = next_tx_id;
+    meta.log_segment_size = segment_size;
+    meta.created_with_version = kCreatedWithVersion;
+
+    PageImage meta_image;
+    meta.generation = 0;
+    encode_meta_page(meta, meta_image);
+    auto a_written =
+        db_file.write_at(kMetaCopyAPageId * kPageSize, meta_image);
+    if (!a_written) return std::unexpected(a_written.error());
+    meta.generation = 1;
+    encode_meta_page(meta, meta_image);
+    auto b_written =
+        db_file.write_at(kMetaCopyBPageId * kPageSize, meta_image);
+    if (!b_written) return std::unexpected(b_written.error());
+
+    PageImage root_image;
+    TreePage::init(root_image, PageType::kLeaf, /*level=*/0,
+                   std::span<const std::byte>{});
+    TreePage(root_image).seal_checksum();
+    auto root_written =
+        db_file.write_at(kFirstTreePageId * kPageSize, root_image);
+    if (!root_written) return std::unexpected(root_written.error());
+    return meta;
+}
+
+template <typename T, typename U>
+std::expected<T, ErrorState> fail_like(const std::expected<U, ErrorState>& r) {
+    return std::unexpected(r.error());
+}
+
 }  // namespace
 
 DbInner::DbInner(DiskManager&& disk_manager, std::size_t frame_count,
-                 MetaPage meta, std::string path, Lsn log_start,
-                 std::uint64_t tx_id_seed)
+                 MetaPage meta, MetaCopy meta_copy, std::string path,
+                 std::uint64_t segment_size, Lsn log_start,
+                 std::uint64_t tx_id_seed,
+                 internal::LoadedConfig loaded_config)
     : disk(std::move(disk_manager)),
-      log(disk, log_start),
+      log(path, segment_size, log_start),
       pool(disk, frame_count,
            // The WAL rule (04 section 5): before a dirty page is
-           // written back, the WAL is flushed up to the page's LSN.
+           // written back, the WAL must be durable through the end
+           // of the record the page's stamp names. Page stamps are
+           // record START LSNs (03 section 3.2), so flushing to the
+           // page's stamp alone would stop one record short; the
+           // hook therefore flushes through the current append
+           // point, which covers the stamping record (and anything
+           // appended since — group-commit style, always safe).
            // The lambda only runs on write-back, after construction
            // has completed and `log` exists.
-           [this](Lsn lsn) { return log.flush_up_to(lsn); }),
+           [this](Lsn) { return log.flush_up_to(log.next_lsn()); }),
       path_(std::move(path)),
+      config_(loaded_config.config),
+      config_source_(std::move(loaded_config.source)),
+      text_log_(text_log_settings(loaded_config.config)),
       meta_(meta),
+      meta_copy_(meta_copy),
       root_id_(meta.root_page_id),
-      next_tx_id_(tx_id_seed) {}
+      next_tx_id_(tx_id_seed) {
+    // The checkpoint interval is measured from the open (00
+    // section 4.4's trigger is a steady-state cadence, and a
+    // database that was just recovered has a fresh checkpoint
+    // from recovery itself).
+    last_checkpoint_ms_.store(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
 
 DbInner::~DbInner() {
     // Best-effort attempt at the internal close protocol; a
@@ -67,74 +157,174 @@ DbInner::~DbInner() {
     (void)result;
 }
 
-std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::create(const std::string& path,
-                                                 const Options& options) {
+std::expected<Lsn, ErrorState> DbInner::append_log_record(LogRecord& record) {
+    std::lock_guard<std::mutex> lock(att_mutex_);
+    return append_log_record_locked(record);
+}
+
+std::expected<Lsn, ErrorState> DbInner::append_log_record_locked(
+    LogRecord& record) {
+    const std::vector<std::byte> encoded = encode_log_record(record);
+    auto appended = log.append(encoded);
+    if (appended) note_att_locked(record, appended.value());
+    return appended;
+}
+
+void DbInner::note_att_locked(const LogRecord& record, Lsn lsn) {
+    if (record.tx_id == 0) return;  // system record: no ATT entry
+    switch (record.type) {
+        case LogRecordType::kEnd:
+            att_.erase(record.tx_id);
+            return;
+        case LogRecordType::kCommit:
+        case LogRecordType::kAbort:
+        case LogRecordType::kCLR:
+        case LogRecordType::kUpdate:
+        case LogRecordType::kPageImage:
+        case LogRecordType::kPageRewrite: {
+            // operator[] creates the entry on the transaction's
+            // first record; its first_lsn is that record, by the
+            // same rule analysis applies (04 section 4.2).
+            AttEntry& entry = att_[record.tx_id];
+            if (entry.tx_id == 0) {
+                entry.tx_id = record.tx_id;
+                entry.first_lsn = lsn;
+                entry.status = AttStatus::kRunning;
+            }
+            entry.last_lsn = lsn;
+            if (record.type == LogRecordType::kCommit) {
+                entry.status = AttStatus::kCommitting;
+            } else if (record.type == LogRecordType::kAbort ||
+                       record.type == LogRecordType::kCLR) {
+                entry.status = AttStatus::kAborting;
+            }
+            return;
+        }
+        case LogRecordType::kBeginCheckpoint:
+        case LogRecordType::kEndCheckpoint:
+        case LogRecordType::kFsmSnapshot:
+            return;  // checkpoint records carry tx 0 regardless
+    }
+}
+
+std::vector<AttEntry> DbInner::att_snapshot() const {
+    std::lock_guard<std::mutex> lock(att_mutex_);
+    std::vector<AttEntry> out;
+    out.reserve(att_.size());
+    for (const auto& [tx_id, entry] : att_) {
+        (void)tx_id;
+        out.push_back(entry);
+    }
+    return out;
+}
+
+std::expected<Lsn, ErrorState> DbInner::append_end_checkpoint(
+    LogRecord& record) {
+    std::lock_guard<std::mutex> lock(att_mutex_);
+    if (record.dpt.empty()) {
+        // The redo point of an empty-DPT checkpoint is the
+        // EndCheckpoint's own LSN (03 section 4.2): the record
+        // will land exactly at the current append point, and no
+        // append can interleave — every append serialises on
+        // att_mutex_, held here.
+        record.redo_start_lsn = log.next_lsn();
+    }
+    return append_log_record_locked(record);
+}
+
+std::expected<void, ErrorState> DbInner::publish_checkpoint_meta(
+    Lsn end_lsn, Lsn redo_start, Lsn log_start_candidate) {
+    std::lock_guard<std::mutex> lock(allocator_mutex_);
+    meta_.last_checkpoint_lsn = end_lsn;
+    meta_.redo_start_lsn = redo_start;
+    meta_.log_start_lsn = log_start_candidate;
+    meta_.clean_shutdown = false;
+    meta_.log_end_at_shutdown = 0;
+    return write_meta_locked();
+}
+
+std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::create(
+    const std::string& path, const Options& options) {
     auto valid = check_options(options);
     if (!valid) {
         return std::unexpected(valid.error());
+    }
+    return create(path, options, defaults_loaded(options));
+}
+
+std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::create(
+    const std::string& path, const Options& options,
+    const internal::LoadedConfig& loaded) {
+    (void)options;  // the effective settings all live in `loaded`
+    if (loaded.config.frame_count == 0) {
+        return std::unexpected(ErrorState{Error::InvalidArgument});
+    }
+    // The segment size is creation-time configuration (00 section
+    // 4.4): it is recorded in the meta page and verified at every
+    // later open. It must at least hold a whole-page-image record
+    // — the same floor open_existing applies to a meta page's
+    // recorded value.
+    const std::uint64_t segment_size = loaded.config.wal_segment_size_bytes;
+    if (segment_size < 2 * kPageSize) {
+        return std::unexpected(ErrorState{Error::InvalidArgument});
     }
     auto db_file = File::open(path, O_RDWR | O_CREAT);
     if (!db_file) {
         return std::unexpected(db_file.error());
     }
-    auto wal_file = File::open(path + ".wal", O_RDWR | O_CREAT);
-    if (!wal_file) {
-        return std::unexpected(wal_file.error());
-    }
 
-    MetaPage meta;
-    meta.root_page_id = kInitialRootPageId;
-    meta.page_count = kInitialRootPageId + 1;  // meta page + root leaf
-    meta.next_tx_id = 1;
-    meta.created_with_version = kCreatedWithVersion;
-
-    PageImage meta_image;
-    encode_meta_page(meta, meta_image);
-    auto meta_written = db_file.value().write_at(0, meta_image);
-    if (!meta_written) {
-        return std::unexpected(meta_written.error());
-    }
-
-    PageImage root_image;
-    TreePage::init(root_image, PageType::kLeaf, /*level=*/0,
-                   std::span<const std::byte>{});
-    TreePage(root_image).seal_checksum();
-    auto root_written =
-        db_file.value().write_at(kInitialRootPageId * kPageSize, root_image);
-    if (!root_written) {
-        return std::unexpected(root_written.error());
+    auto meta = write_fresh_database(db_file.value(), /*next_tx_id=*/1,
+                                     segment_size);
+    if (!meta) {
+        return std::unexpected(meta.error());
     }
     auto db_synced = db_file.value().sync();
     if (!db_synced) {
         return std::unexpected(db_synced.error());
     }
-    auto wal_synced = wal_file.value().sync();
-    if (!wal_synced) {
-        return std::unexpected(wal_synced.error());
-    }
 
-    DiskManager disk_manager(std::move(db_file).value(),
-                             std::move(wal_file).value(), /*wal_end=*/0);
-    auto inner = std::make_shared<DbInner>(std::move(disk_manager),
-                                           options.frame_count, meta, path,
-                                           /*log_start=*/0, /*tx_id_seed=*/1);
+    DiskManager disk_manager(std::move(db_file).value());
+    auto inner = std::make_shared<DbInner>(
+        std::move(disk_manager),
+        static_cast<std::size_t>(loaded.config.frame_count), meta.value(),
+        MetaCopy::kB, path, meta.value().log_segment_size,
+        /*log_start=*/0, /*tx_id_seed=*/1, loaded);
+    if (const auto sticky = inner->log.sticky_error()) {
+        return std::unexpected(*sticky);
+    }
+    // The initial checkpoint: a created database is born with a
+    // completed checkpoint as its restart point (Begin/End records
+    // at the head of the log, meta page published with their LSN),
+    // which is also what makes the FPI trigger fire for the first
+    // modification of every page (03 section 3.1: each page's
+    // stamp, 0, is older than the checkpoint end).
+    auto checkpoint = inner->take_checkpoint(/*clean_shutdown=*/false);
+    if (!checkpoint) {
+        return std::unexpected(checkpoint.error());
+    }
+    inner->log_open_line();
     return inner;
 }
 
-std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing_once(
-    const std::string& path, const Options& options,
-    OpenDiagnostics& diag) {
+std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
+    const std::string& path, const Options& options) {
     auto valid = check_options(options);
     if (!valid) {
         return std::unexpected(valid.error());
     }
+    return open_existing(path, options, defaults_loaded(options));
+}
+
+std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
+    const std::string& path, const Options& options,
+    const internal::LoadedConfig& loaded) {
+    (void)options;  // the effective settings all live in `loaded`
+    if (loaded.config.frame_count == 0) {
+        return std::unexpected(ErrorState{Error::InvalidArgument});
+    }
     auto db_file = File::open(path, O_RDWR);
     if (!db_file) {
         return std::unexpected(db_file.error());
-    }
-    auto wal_file = File::open(path + ".wal", O_RDWR);
-    if (!wal_file) {
-        return std::unexpected(wal_file.error());
     }
 
     auto db_size = db_file.value().size();
@@ -142,255 +332,347 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing_once(
         return std::unexpected(db_size.error());
     }
     if (db_size.value() < kPageSize || db_size.value() % kPageSize != 0) {
-        // File geometry, not a torn page: the rebuild trigger of
-        // 05 section 7 does not cover it (a page-multiple size is
-        // a precondition of the page layer itself).
+        // File geometry: a page-multiple size is a precondition
+        // of the page layer itself, not something recovery
+        // adjudicates.
+        return std::unexpected(ErrorState{Error::Corrupt});
+    }
+    const std::uint64_t file_pages = db_size.value() / kPageSize;
+
+    // Load the meta page: read both copies and select the valid
+    // one with the higher generation (03 section 6.5, rung 1).
+    // One torn copy is an expected, costless case — the other
+    // copy serves. A file too small to hold copy B (a version-1
+    // file's second page is its root leaf, not a meta copy)
+    // simply leaves copy B's image zeroed, which never validates.
+    PageImage copy_a_image{};
+    auto a_read = db_file.value().read_at(kMetaCopyAPageId * kPageSize,
+                                          copy_a_image);
+    if (!a_read) {
+        return std::unexpected(a_read.error());
+    }
+    PageImage copy_b_image{};
+    if (file_pages >= 2) {
+        auto b_read = db_file.value().read_at(kMetaCopyBPageId * kPageSize,
+                                              copy_b_image);
+        if (!b_read) {
+            return std::unexpected(b_read.error());
+        }
+    }
+    const MetaSelection selection =
+        select_meta_page(copy_a_image, copy_b_image);
+
+    // The segment geometry comes from the meta page (03 section
+    // 6.2: it is creation-time-only, recorded there precisely so
+    // an open does not have to trust configuration). With no
+    // valid meta copy the ladder below has to guess the geometry
+    // to read the segment files with: when a config file was
+    // actually supplied or discovered for this open, its
+    // wal.segment_size_bytes is the operator's statement of how
+    // the database was created and is tried first; only with no
+    // file read does the ladder fall back to the compiled-in
+    // creation default. (With a valid meta copy the file's value
+    // is instead CHECKED against the recorded one, just below.)
+    const std::uint64_t segment_size =
+        selection.any_valid()
+            ? selection.meta.log_segment_size
+            : (!loaded.source.empty()
+                   ? loaded.config.wal_segment_size_bytes
+                   : kLogSegmentSize);
+    if (selection.any_valid() && !loaded.source.empty() &&
+        loaded.config.wal_segment_size_bytes !=
+            selection.meta.log_segment_size) {
+        // A configuration file was read for this open and it
+        // names a different segment geometry than the database
+        // was created with. Honouring it would renumber every
+        // LSN (03 section 6.2), and silently ignoring a file the
+        // operator supplied would break the config strictness
+        // principle (00 section 4.1) — so the open fails. With
+        // no file read (the compiled-in defaults), the meta
+        // page's recorded value simply wins, as 00 section 4.4
+        // prescribes for existing databases.
+        return std::unexpected(ErrorState{Error::Corrupt});
+    }
+    if (segment_size < 2 * kPageSize) {
+        // A segment must hold at least one whole-page-image
+        // record (03 section 5.2); anything smaller cannot be a
+        // geometry this library wrote.
+        return std::unexpected(ErrorState{Error::Corrupt});
+    }
+    auto reader = LogReader::open(path, segment_size);
+    if (!reader) {
+        return std::unexpected(reader.error());
+    }
+
+    MetaPage meta;
+    MetaCopy meta_copy = MetaCopy::kB;
+    bool ladder = false;
+    if (selection.any_valid()) {
+        meta = selection.meta;
+        meta_copy = selection.newest_copy;
+    } else {
+        // Both copies invalid — also how a version-1 file
+        // presents (03 section 6.1: rejected, not migrated). The
+        // ladder of 03 section 6.5: reconstruct the restart state
+        // from the last EndCheckpoint in the retained segments;
+        // if the log holds none, there is nothing to stand on.
+        auto found = find_last_end_checkpoint(reader.value());
+        if (!found) {
+            return std::unexpected(found.error());
+        }
+        if (!found.value()) {
+            return std::unexpected(ErrorState{Error::Corrupt});
+        }
+        const auto& [ckpt_lsn, ckpt] = found.value().value();
+        meta.root_page_id = ckpt.root_page_id;
+        meta.page_count = ckpt.page_count;
+        meta.next_tx_id = 1;  // raised past the log's maximum below
+        meta.last_checkpoint_lsn = ckpt_lsn;
+        meta.redo_start_lsn = ckpt.redo_start_lsn;
+        meta.log_start_lsn = reader.value().first_lsn();
+        meta.log_segment_size = segment_size;
+        meta.fsm_snapshot_lsn = 0;
+        meta.created_with_version = kCreatedWithVersion;
+        meta.clean_shutdown = false;
+        meta.log_end_at_shutdown = 0;
+        meta.generation = 0;
+        ladder = true;
+    }
+    // A crash may have lost the last meta publish: the effective
+    // page count is the larger of the meta's and the file's
+    // (03 section 6.2 — the fields are conservative in this
+    // sense even when the winning copy is one publish stale).
+    if (file_pages > meta.page_count) meta.page_count = file_pages;
+    if (meta.root_page_id < kFirstTreePageId ||
+        meta.root_page_id >= meta.page_count) {
+        // Structural inconsistency in a checksum-valid restart
+        // state: corruption, not a torn page.
         return std::unexpected(ErrorState{Error::Corrupt});
     }
 
-    auto wal_size = wal_file.value().size();
-    if (!wal_size) {
-        return std::unexpected(wal_size.error());
-    }
-
-    // Recovery phase 1 — analysis (05 section 5) runs before the
-    // meta page is trusted, so the diagnostics carry the WAL
-    // facts even when the meta page turns out to be torn (the
-    // D8(b) rebuild decision needs them, and analysis is a pure
-    // read scan): scan the WAL, verify CRCs, find the committed
-    // set, the losers, and the end of the valid prefix (the torn
-    // tail after it is ignored and will be overwritten by the
-    // next append).
-    auto analysis = analyze_wal(wal_file.value(), wal_size.value());
+    // Analysis (04 section 2–3): from the meta page's checkpoint,
+    // never a blind rescan of the whole log when a checkpoint
+    // exists. Also finds the valid prefix end the log manager
+    // resumes appending at.
+    auto analysis = analyze_log(reader.value(), meta);
     if (!analysis) {
         return std::unexpected(analysis.error());
     }
-    diag.have_analysis = true;
-    diag.analysis = analysis.value();
-
-    PageImage meta_image;
-    auto meta_read = db_file.value().read_at(0, meta_image);
-    if (!meta_read) {
-        return std::unexpected(meta_read.error());
-    }
-    auto meta_decoded = decode_meta_page(meta_image);
-    if (!meta_decoded) {
-        // A torn meta page (checksum/magic/version failure) —
-        // a D8(b) rebuild trigger (05 section 7).
-        diag.torn_page = true;
-        return std::unexpected(meta_decoded.error());
-    }
-    MetaPage meta = meta_decoded.value();
-    // A crash may have lost the last meta write: the effective page
-    // count is the larger of the two (02 section 2).
-    const std::uint64_t file_pages = db_size.value() / kPageSize;
-    if (file_pages > meta.page_count) meta.page_count = file_pages;
-    if (meta.root_page_id == kMetaPageId ||
-        meta.root_page_id >= meta.page_count) {
-        // Structural inconsistency in a checksum-valid meta page:
-        // not a torn page, no rebuild (05 section 7).
-        return std::unexpected(ErrorState{Error::Corrupt});
-    }
-
-    // Verify the root page's checksum before trusting it; a
-    // failure here is a torn data page — a D8(b) rebuild trigger.
-    PageImage root_image;
-    auto root_read = db_file.value().read_at(meta.root_page_id * kPageSize,
-                                             root_image);
-    if (!root_read) {
-        return std::unexpected(root_read.error());
-    }
-    if (!TreePage::verify_checksum(root_image)) {
-        diag.torn_page = true;
-        return std::unexpected(ErrorState{Error::Corrupt});
-    }
-
-    // The valid prefix is about to become the log manager's
-    // starting watermark (written and flushed): sync the file once
-    // so that claim is durable before recovery trusts it.
-    auto wal_synced = wal_file.value().sync();
-    if (!wal_synced) {
-        return std::unexpected(wal_synced.error());
-    }
-    // Transaction IDs must never repeat while their records are in
-    // the never-truncated WAL: seed past both the meta counter and
-    // the largest ID the log mentions.
+    // Transaction IDs must never repeat while their records are
+    // retained: seed past both the meta counter and the largest
+    // ID the analysis saw (04 section 3).
     const std::uint64_t tx_id_seed =
         std::max(meta.next_tx_id, analysis.value().max_tx_id + 1);
 
-    DiskManager disk_manager(std::move(db_file).value(),
-                             std::move(wal_file).value(),
-                             analysis.value().valid_log_end);
+    DiskManager disk_manager(std::move(db_file).value());
     auto inner = std::make_shared<DbInner>(
-        std::move(disk_manager), options.frame_count, meta, path,
-        analysis.value().valid_log_end, tx_id_seed);
-
-    // Recovery phases 2–3 — redo committed after-images, undo
-    // losers (05 section 5). A checksum failure during replay is
-    // a torn DB page: Error::Corrupt, and a D8(b) rebuild
-    // trigger (05 section 7).
-    auto recovered = run_recovery(*inner, analysis.value());
-    if (!recovered) {
-        if (recovered.error().error == Error::Corrupt) {
-            diag.torn_page = true;
-        }
-        return std::unexpected(recovered.error());
+        std::move(disk_manager),
+        static_cast<std::size_t>(loaded.config.frame_count), meta,
+        meta_copy, path, segment_size, analysis.value().valid_log_end,
+        tx_id_seed, loaded);
+    if (const auto sticky = inner->log.sticky_error()) {
+        return std::unexpected(*sticky);
     }
+    // Recovery's undo writes FPIs against the PREVIOUS
+    // checkpoint's end until the recovery-end checkpoint replaces
+    // it (03 section 3.1).
+    inner->note_checkpoint_end(meta.last_checkpoint_lsn);
+
+    if (!analysis.value().fast_path) {
+        auto recovered =
+            run_recovery(*inner, reader.value(), analysis.value());
+        if (!recovered) {
+            return std::unexpected(recovered.error());
+        }
+        if (ladder) {
+            // The ladder promises both meta copies rewritten
+            // (03 section 6.5): the recovery-end checkpoint's
+            // publish wrote one; this writes the other with the
+            // same content.
+            auto republished = inner->republish_meta();
+            if (!republished) {
+                return std::unexpected(republished.error());
+            }
+        }
+    }
+
+    // The root page is the one page every session needs: verify
+    // it survived (or was repaired by redo) before handing the
+    // database out. A checksum failure here is a torn page no
+    // PageImage covers — Error::Corrupt (03 section 3.2). On the
+    // fast path this single read is the only page the open
+    // touches.
+    auto root = inner->pool.fetch(meta.root_page_id, LatchMode::kRead);
+    if (!root) {
+        return std::unexpected(root.error());
+    }
+    inner->log_open_line();
     return inner;
 }
 
-std::expected<void, ErrorState> DbInner::rebuild_from_log(
-    const std::string& path, const Options& options,
-    const WalAnalysis& analysis) {
-    const std::string rebuild_path = path + ".rebuild";
-    // A leftover .rebuild file from an interrupted earlier
-    // attempt is garbage by definition (it was never renamed
-    // over the original): discard it before starting.
-    {
-        std::error_code ec;
-        std::filesystem::remove(rebuild_path, ec);
-    }
-    auto rebuild_file = File::open(rebuild_path, O_RDWR | O_CREAT | O_TRUNC);
-    if (!rebuild_file) {
-        return std::unexpected(rebuild_file.error());
-    }
-    auto wal_file = File::open(path + ".wal", O_RDWR);
-    if (!wal_file) {
-        return std::unexpected(wal_file.error());
-    }
-
-    // Initialize the fresh file exactly as the create path does
-    // (meta page + empty root leaf). The meta's next_tx_id is
-    // seeded past the WAL's maximum: the rebuilt database's
-    // history is the WAL's, so its IDs continue from there (the
-    // open that follows re-derives the same seed from the scan).
-    MetaPage meta;
-    meta.root_page_id = kInitialRootPageId;
-    meta.page_count = kInitialRootPageId + 1;  // meta page + root leaf
-    meta.next_tx_id = analysis.max_tx_id + 1;
-    meta.created_with_version = kCreatedWithVersion;
-
-    PageImage meta_image;
-    encode_meta_page(meta, meta_image);
-    auto meta_written = rebuild_file.value().write_at(0, meta_image);
-    if (!meta_written) {
-        return std::unexpected(meta_written.error());
-    }
-    PageImage root_image;
-    TreePage::init(root_image, PageType::kLeaf, /*level=*/0,
-                   std::span<const std::byte>{});
-    TreePage(root_image).seal_checksum();
-    auto root_written = rebuild_file.value().write_at(
-        kInitialRootPageId * kPageSize, root_image);
-    if (!root_written) {
-        return std::unexpected(root_written.error());
-    }
-    auto synced = rebuild_file.value().sync();
-    if (!synced) {
-        return std::unexpected(synced.error());
-    }
-
-    // Replay over a temporary DbInner whose DB file is the fresh
-    // file and whose log manager starts at valid_log_end against
-    // the SAME WAL. Page LSN rule (05 section 7): replay stamps
-    // pages with the applied records' end offsets (≤
-    // valid_log_end), exactly as recovery's redo does, so every
-    // rebuilt page's LSN is already covered by the durable
-    // prefix — the WAL rule accepts the pages for write-back
-    // with no flush, and appends continue at valid_log_end into
-    // the same, never-truncated WAL.
-    DiskManager disk_manager(std::move(rebuild_file).value(),
-                             std::move(wal_file).value(),
-                             analysis.valid_log_end);
-    auto inner = std::make_shared<DbInner>(
-        std::move(disk_manager), options.frame_count, meta, path,
-        analysis.valid_log_end, analysis.max_tx_id + 1);
-    auto replayed = replay_committed(*inner, analysis);
-    if (!replayed) {
-        inner.reset();  // destructor: benign close of the temp file
-        return std::unexpected(replayed.error());
-    }
-    auto flushed = inner->pool.flush_all();
-    if (!flushed) {
-        inner.reset();
-        return std::unexpected(flushed.error());
-    }
-    auto db_synced = inner->disk.sync_db();
-    if (!db_synced) {
-        inner.reset();
-        return std::unexpected(db_synced.error());
-    }
-    // Release both files before the rename. Destroying the temp
-    // inner runs the close protocol over the rebuild file —
-    // a flush of an already-clean pool and a WAL flush up to
-    // valid_log_end, both no-ops in effect.
-    inner.reset();
-
-    // The atomic swap, then a directory sync so the swap itself
-    // is durable. A crash before the rename leaves the original
-    // file untouched and the next open retries the rebuild.
-    std::error_code ec;
-    std::filesystem::rename(rebuild_path, path, ec);
-    if (ec) {
-        return std::unexpected(ErrorState{Error::Io, ec});
-    }
-    const std::filesystem::path parent =
-        std::filesystem::path(path).parent_path();
-    const std::string dir = parent.empty() ? "." : parent.string();
-    const int dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
-    if (dir_fd < 0) {
-        return std::unexpected(ErrorState{
-            Error::Io, {errno, std::generic_category()}});
-    }
-    const int sync_rc = ::fsync(dir_fd);
-    const int sync_errno = errno;
-    ::close(dir_fd);
-    if (sync_rc != 0) {
-        return std::unexpected(ErrorState{
-            Error::Io, {sync_errno, std::generic_category()}});
+std::expected<void, ErrorState> DbInner::take_checkpoint(bool clean_shutdown) {
+    // The sharp form is the checkpoint protocol's degenerate
+    // case (wal/checkpoint.cpp): the component flushes every
+    // dirty page and syncs the DB file first, so its snapshots —
+    // empty ATT (no active transaction, by precondition), empty
+    // DPT (nothing dirty), redo start = the EndCheckpoint's own
+    // LSN — describe the state at the Begin record truthfully.
+    std::lock_guard<std::mutex> serialize(checkpoint_mutex_);
+    auto outcome = jomodb::run_checkpoint(*this, CheckpointMode::kSharp, "sharp");
+    if (!outcome) return std::unexpected(outcome.error());
+    last_checkpoint_ms_.store(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    if (clean_shutdown) {
+        // The second publish of 03 section 6.3: the flag and the
+        // log end it certifies, written only after the checkpoint
+        // above is durable.
+        std::lock_guard<std::mutex> lock(allocator_mutex_);
+        meta_.clean_shutdown = true;
+        meta_.log_end_at_shutdown = log.next_lsn();
+        auto written = write_meta_locked();
+        if (!written) return written;
     }
     return {};
 }
 
-std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
-    const std::string& path, const Options& options) {
-    OpenDiagnostics diag;
-    auto inner = open_existing_once(path, options, diag);
-    if (inner) return inner;
-    if (inner.error().error != Error::Corrupt || !diag.torn_page) {
-        return inner;
+std::expected<CheckpointOutcome, ErrorState> DbInner::run_checkpoint() {
+    std::lock_guard<std::mutex> serialize(checkpoint_mutex_);
+    auto outcome =
+        jomodb::run_checkpoint(*this, CheckpointMode::kFuzzy, "manual");
+    if (outcome) {
+        last_checkpoint_ms_.store(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
     }
-    // D8(b) torn-page fallback (05 section 7). The gate: the WAL
-    // must certify a non-empty valid prefix. With valid_log_end
-    // == 0 the log attests no committed state at all, and a
-    // rebuild could only fabricate an empty database over a file
-    // whose corruption says it may have held data — refuse, and
-    // the original Corrupt stands.
-    if (!diag.have_analysis || diag.analysis.valid_log_end == 0) {
-        return inner;
+    return outcome;
+}
+
+void DbInner::maybe_checkpoint() {
+    // Never on a closing or closed database (shutdown runs its
+    // own final checkpoint), and never recursively: the caller
+    // is a commit/rollback path, and the checkpoint itself never
+    // commits, but the try-lock also keeps a committer from
+    // queueing behind a checkpoint another thread is running.
+    if (is_closing() || is_closed()) return;
+    const internal::Config& cfg = config_;
+    const bool interval_set = cfg.checkpoint_interval_seconds > 0;
+    const bool threshold_set = cfg.checkpoint_wal_threshold_bytes > 0;
+    if (!interval_set && !threshold_set) return;
+    const auto now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    const bool interval_due =
+        interval_set &&
+        now_ms - last_checkpoint_ms_.load() >=
+            static_cast<std::int64_t>(cfg.checkpoint_interval_seconds) *
+                1000;
+    const bool threshold_due =
+        threshold_set &&
+        log.next_lsn() - last_checkpoint_end_lsn() >=
+            cfg.checkpoint_wal_threshold_bytes;
+    if (!interval_due && !threshold_due) return;
+    std::unique_lock<std::mutex> serialize(checkpoint_mutex_,
+                                           std::try_to_lock);
+    if (!serialize.owns_lock()) return;  // one is already running
+    // Re-check BOTH arms under the lock: the checkpoint that was
+    // running (or one that finished since the check above, via
+    // any entry point) may have made this one unnecessary. The
+    // interval arm reads the clock and last_checkpoint_ms_
+    // afresh here, exactly as the threshold arm re-reads the
+    // log position: a checkpoint that completed a moment ago
+    // must suppress an immediate redundant interval checkpoint,
+    // not merely one that was still running.
+    const auto locked_now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    const bool interval_due_now =
+        interval_set &&
+        locked_now_ms - last_checkpoint_ms_.load() >=
+            static_cast<std::int64_t>(cfg.checkpoint_interval_seconds) *
+                1000;
+    const bool threshold_due_now =
+        threshold_set &&
+        log.next_lsn() - last_checkpoint_end_lsn() >=
+            cfg.checkpoint_wal_threshold_bytes;
+    if (!interval_due_now && !threshold_due_now) return;
+    auto outcome = jomodb::run_checkpoint(
+        *this, CheckpointMode::kFuzzy,
+        interval_due_now ? "interval" : "wal_threshold");
+    // The attempt resets the interval clock either way: a
+    // checkpoint that keeps failing must not be retried by every
+    // commit (backoff policy proper is the scheduler's, 00
+    // section 6.3); the WAL threshold re-arms only on success,
+    // through note_checkpoint_end.
+    last_checkpoint_ms_.store(locked_now_ms);
+    if (!outcome) {
+        // Swallowed by design (see the header): the commit that
+        // noticed the trigger already succeeded. The component
+        // logged the failure at ERROR; this WARN marks that the
+        // opportunistic path is the one that hit it.
+        text_log_.warn("checkpoint",
+                       "opportunistic checkpoint failed; will retry "
+                       "on a later trigger");
     }
-    auto rebuilt = rebuild_from_log(path, options, diag.analysis);
-    if (!rebuilt) {
-        // The original file stands untouched; the rebuild's own
-        // error is the more specific failure.
-        return std::unexpected(rebuilt.error());
-    }
-    // Open the rebuilt file normally — full recovery runs over
-    // it (idempotent redo; the per-key undo is a no-op in effect
-    // on a file losers never wrote). A failure here is final:
-    // no second rebuild.
-    OpenDiagnostics diag2;
-    return open_existing_once(path, options, diag2);
+}
+
+void DbInner::log_open_line() {
+    text_log_.info("db",
+                   "opened " + path_ + " (config=" +
+                       (config_source_.empty() ? std::string("defaults")
+                                               : config_source_) +
+                       ") format_version=" +
+                       std::to_string(kFormatVersion));
+}
+
+std::expected<void, ErrorState> DbInner::republish_meta() {
+    std::lock_guard<std::mutex> lock(allocator_mutex_);
+    return write_meta_locked();
 }
 
 std::expected<void, ErrorState> DbInner::write_meta_locked() {
     // Keep the persisted counter fresh from the live one, so a
-    // reopen resumes past every ID handed out so far (the WAL scan
-    // at open is the other, dominant term of the seed).
+    // reopen resumes past every ID handed out so far (the log
+    // scan at open is the other, dominant term of the seed).
     meta_.next_tx_id = next_tx_id_.load();
+    // Publish to the copy that does not hold the current newest
+    // content, with the next generation, and fsync before
+    // returning: a crash can tear at most this publish, and the
+    // copy it overwrote was already superseded (03 section 6.1).
+    const MetaCopy target = other_meta_copy(meta_copy_);
+    const std::uint64_t saved_generation = meta_.generation;
+    meta_.generation = saved_generation + 1;
     PageImage image;
     encode_meta_page(meta_, image);
-    return disk.write_page(kMetaPageId, image);
+    auto written = disk.write_page(meta_copy_page_id(target), image);
+    if (!written) {
+        meta_.generation = saved_generation;  // the publish did not happen
+        return written;
+    }
+    auto synced = disk.sync_db();
+    if (!synced) {
+        // The bytes may or may not be durable; either way the
+        // on-disk copy is a complete, checksummed generation, so
+        // leaving the in-memory state at the previous generation
+        // is safe — a reopen would accept the new copy as a valid
+        // (merely unacknowledged) publish, and the next publish
+        // here retries the same target with the same generation.
+        meta_.generation = saved_generation;
+        return synced;
+    }
+    meta_copy_ = target;
+    return {};
+}
+
+MetaPage DbInner::meta_snapshot() const {
+    std::lock_guard<std::mutex> lock(allocator_mutex_);
+    MetaPage snapshot = meta_;
+    snapshot.next_tx_id = next_tx_id_.load();
+    return snapshot;
 }
 
 bool DbInner::try_register_tx(TxState* state) {
@@ -509,6 +791,7 @@ std::expected<void, ErrorState> DbInner::close() {
     auto wal_flushed = log.flush_up_to(log.next_lsn());
     if (!wal_flushed && first_error) first_error = wal_flushed;
     disk.close_files();
+    log.close();
     return first_error;
 }
 
@@ -520,8 +803,8 @@ std::expected<void, ErrorState> DbInner::shutdown() {
         // closed the files (reachable only from the destructor
         // or an open-path cleanup racing this call — the public
         // API has no close since D17): the verified protocol
-        // below — and in particular its Checkpoint record — can
-        // no longer be performed.
+        // below — and in particular its checkpoint — can no
+        // longer be performed.
         return std::unexpected(ErrorState{Error::DbClosed});
     }
 
@@ -540,13 +823,14 @@ std::expected<void, ErrorState> DbInner::shutdown() {
 
     // Step 1b: abort every still-active transaction, with the
     // same procedure close()'s force-roll-back uses (Abort
-    // record, write-set undo, lock release — tx.cpp). Unlike
-    // force_rollback_all, errors are collected: a transaction is
-    // finished regardless of them (recovery completes any partial
-    // undo), but shutdown reports the first one rather than
-    // claiming a clean stop. On a poisoned Db the aborts' WAL
-    // appends are exactly what fails; the flush below is still
-    // owed its honest attempt.
+    // record, write-set undo with CLRs, End record, lock
+    // release — tx.cpp). Unlike force_rollback_all, errors are
+    // collected: a transaction is finished regardless of them
+    // (recovery completes any partial undo), but shutdown
+    // reports the first one rather than claiming a clean stop.
+    // On a poisoned Db the aborts' WAL appends are exactly what
+    // fails; the checkpoint below is still owed its honest
+    // attempt.
     {
         std::vector<TxState*> snapshot;
         {
@@ -573,53 +857,27 @@ std::expected<void, ErrorState> DbInner::shutdown() {
         return std::unexpected(ErrorState{Error::Corrupt});
     }
     // The abort pass is done and verified: seal the tree layer
-    // before flushing, as close() does after its roll-back.
+    // before the checkpoint, as close() does after its roll-back.
     closed_.store(true);
 
-    // Step 2: write back all dirty pages (the buffer pool applies
-    // the WAL rule per page, through the log manager) and sync
-    // the DB file. After this the DB file is durable and holds
-    // the full committed state up to the current log end.
-    auto flushed = pool.flush_all();
-    if (!flushed && first_error) first_error = flushed;
-    auto synced = disk.sync_db();
-    if (!synced && first_error) first_error = synced;
-
-    // Step 3: only now — with the claim already true — append the
-    // Checkpoint record and flush the WAL so the certificate is
-    // durable. Its payload is the recovery point: the log end the
-    // DB file was just made durable through, which is also the
-    // record's own LSN (nothing can append after the closing
-    // state was set and the last active transaction aborted).
-    // Written only when step 2 succeeded: a certificate for a
-    // flush that failed would be a durable falsehood, while a
-    // missing certificate is always safe — recovery then simply
-    // starts its replay at the previous Checkpoint record, or
-    // at offset 0 when there is none, and reaches the same
-    // state (05 section 5).
-    if (flushed && synced) {
-        LogRecord record;
-        record.type = LogRecordType::kCheckpoint;
-        record.tx_id = 0;
-        record.prev_lsn = 0;
-        record.checkpoint_lsn = log.next_lsn();
-        const auto encoded = encode_log_record(record);
-        auto appended = log.append(encoded);
-        if (!appended) {
-            if (first_error) {
-                first_error = std::unexpected(appended.error());
-            }
-        } else {
-            assert(appended.value() == record.checkpoint_lsn);
-            auto wal_flushed =
-                log.flush_up_to(appended.value() + encoded.size());
-            if (!wal_flushed && first_error) first_error = wal_flushed;
-        }
-    }
+    // Step 2: the shutdown checkpoint (take_checkpoint with the
+    // clean-shutdown flag): flush + sync first, then the
+    // Begin/EndCheckpoint records, then the meta publish and the
+    // clean-shutdown certificate publish (03 sections 4 and
+    // 6.3). A failed flush means no certificate is appended or
+    // published — a missing certificate is always safe (the next
+    // open simply runs full recovery), while a false one would
+    // not be.
+    auto checkpoint = take_checkpoint(/*clean_shutdown=*/true);
+    if (!checkpoint && first_error) first_error = checkpoint;
 
     if (!first_error) return first_error;
 
-    // Step 4: the protocol is complete and its certificate is
+    // The text log's shutdown line (00 section 5.3), written
+    // while the logger is certainly still usable.
+    text_log_.info("db", "shutdown complete");
+
+    // Step 3: the protocol is complete and its certificate is
     // durable — release the files, exactly as the internal
     // close() would. This is what makes shutdown() the only
     // public termination operation (D17): a successful shutdown
@@ -629,6 +887,7 @@ std::expected<void, ErrorState> DbInner::shutdown() {
     // does not reach this step: it returns above with the files
     // still open, so it may be retried, exactly as before.
     disk.close_files();
+    log.close();
     close_attempted_ = true;
     shutdown_done_ = true;
     return {};

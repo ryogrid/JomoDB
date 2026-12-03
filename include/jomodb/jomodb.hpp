@@ -71,6 +71,13 @@ struct ErrorState {
 // with default member initializers; `Db::open` uses the defaults.
 struct Options {
     std::size_t frame_count = kDefaultFrameCount;
+    // Explicit configuration file path (design-mvcc/00-overview.md
+    // section 4.2): when non-empty, this file is the database's
+    // configuration; when empty, the file `<db file path>.conf`
+    // next to the database is used if it exists, and otherwise
+    // the compiled-in defaults apply. A named file that cannot be
+    // read or parsed fails the open.
+    std::string config_path{};
 };
 
 struct DbInner;

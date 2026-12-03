@@ -1,9 +1,10 @@
 #pragma once
 
-// Page layer: constants, the meta page codec, and the slotted tree
-// page layout of 02-files-and-pages.md. This layer knows byte formats
-// only — no files, no buffer pool, no tree logic (the tree's descent /
-// split logic is Phase 2 and builds on these primitives).
+// Page layer: constants and the slotted tree page layout of
+// 02-files-and-pages.md. This layer knows byte formats only — no
+// files, no buffer pool, no tree logic (the tree's descent / split
+// logic is Phase 2 and builds on these primitives). The meta page
+// codec lives in storage/meta_page.hpp (format version 2 there).
 
 #include <array>
 #include <cstddef>
@@ -28,32 +29,13 @@ inline constexpr std::size_t kLeafCellOverhead = 4;     // key len + value len
 inline constexpr std::size_t kInternalCellOverhead = 10;  // key len + child
 inline constexpr std::size_t kAbsoluteMaxValueSize = 4025;
 
-inline constexpr PageId kMetaPageId = 0;
 inline constexpr PageId kNoPage = 0;  // null PageId (right link "none")
 
 using PageImage = std::array<std::byte, kPageSize>;
 
 // ------------------------------------------------------------------
-// Meta page (page 0), 02-files-and-pages.md section 2.
-// ------------------------------------------------------------------
-
-struct MetaPage {
-    std::uint64_t root_page_id = 0;
-    std::uint64_t page_count = 0;
-    std::uint64_t next_tx_id = 0;
-    std::uint64_t created_with_version = 0;
-};
-
-// Writes the fields into `out` (fully overwritten) and seals the
-// checksum (CRC-32C of bytes [0, 4084), stored at offset 4084).
-void encode_meta_page(const MetaPage& meta, PageImage& out);
-
-// Verifies the checksum, magic, format version and page size; any
-// mismatch is Error::Corrupt.
-std::expected<MetaPage, ErrorState> decode_meta_page(const PageImage& image);
-
-// ------------------------------------------------------------------
-// Tree page (pages >= 1), 02-files-and-pages.md section 3.
+// Tree page (pages >= 2; pages 0 and 1 are the meta copies,
+// storage/meta_page.hpp), 02-files-and-pages.md section 3.
 // ------------------------------------------------------------------
 
 enum class PageType : std::uint8_t { kLeaf = 1, kInternal = 2 };
@@ -88,6 +70,11 @@ class TreePage {
     std::uint16_t content_start() const;
     Lsn page_lsn() const;
     void set_page_lsn(Lsn lsn);
+    // The page LSN of an image the caller holds only const (a
+    // captured before-image in the WAL capture path, a PageImage
+    // record's payload in recovery): the same field page_lsn()
+    // reads, without needing a mutable view.
+    static Lsn page_lsn_of(std::span<const std::byte, kPageSize> image);
     PageId right_link() const;
     void set_right_link(PageId page);
     std::uint16_t high_key_length() const;

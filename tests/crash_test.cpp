@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "jomodb/jomodb.hpp"
+#include "test_cleanup.hpp"
 
 namespace {
 
@@ -58,8 +59,7 @@ std::string scratch_path(int seed) {
 }
 
 void cleanup(const std::string& base) {
-    ::unlink(base.c_str());
-    ::unlink((base + ".wal").c_str());
+    jomodb_test::remove_db_files(base);
 }
 
 struct Intent {

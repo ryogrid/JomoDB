@@ -20,6 +20,7 @@
 
 #include "jomodb/jomodb.hpp"
 #include "storage/page.hpp"  // kAbsoluteMaxValueSize (02 section 5)
+#include "test_cleanup.hpp"
 
 namespace {
 
@@ -55,8 +56,7 @@ std::string scratch_path(const char* name) {
 }
 
 void cleanup(const std::string& base) {
-    ::unlink(base.c_str());
-    ::unlink((base + ".wal").c_str());
+    jomodb_test::remove_db_files(base);
 }
 
 std::span<const std::byte> bytes_of(std::string_view s) {

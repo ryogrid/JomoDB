@@ -16,6 +16,7 @@
 
 #include "jomodb/jomodb.hpp"
 #include "storage/page.hpp"  // kAbsoluteMaxValueSize (02 section 5)
+#include "test_cleanup.hpp"
 
 namespace {
 
@@ -52,8 +53,7 @@ std::string scratch_path(const char* name) {
 }
 
 void cleanup(const std::string& base) {
-    ::unlink(base.c_str());
-    ::unlink((base + ".wal").c_str());
+    jomodb_test::remove_db_files(base);
 }
 
 std::span<const std::byte> bytes_of(std::string_view s) {
@@ -101,7 +101,9 @@ std::optional<std::string> committed_get(Db& db, const std::string& key) {
 }
 
 long wal_file_size(const std::string& base) {
-    auto f = ::fopen((base + ".wal").c_str(), "rb");
+    // The log stream's size: these scenarios fit in segment 1,
+    // whose file size is the stream size.
+    auto f = ::fopen((base + ".wal.0000000001").c_str(), "rb");
     CHECK(f != nullptr);
     if (!f) return -1;
     ::fseek(f, 0, SEEK_END);
@@ -410,7 +412,7 @@ void read_only_commit_writes_no_wal() {
     if (!db) return;
     commit_kv(db.value(), "k", "v");
     const auto wal_size = [&] {
-        auto f = ::fopen((base + ".wal").c_str(), "rb");
+        auto f = ::fopen((base + ".wal.0000000001").c_str(), "rb");
         CHECK(f != nullptr);
         if (!f) return -1L;
         ::fseek(f, 0, SEEK_END);

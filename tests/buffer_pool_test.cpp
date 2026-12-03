@@ -20,6 +20,7 @@
 #include "storage/disk_manager.hpp"
 #include "storage/file.hpp"
 #include "storage/page.hpp"
+#include "test_cleanup.hpp"
 
 namespace {
 
@@ -42,8 +43,7 @@ std::string scratch_path(const char* name) {
 }
 
 void cleanup(const std::string& base) {
-    ::unlink(base.c_str());
-    ::unlink((base + ".wal").c_str());
+    jomodb_test::remove_db_files(base);
 }
 
 // A fresh disk manager over fresh files, with the given pages
@@ -58,10 +58,8 @@ Fixture make_fixture(const char* name, const std::vector<PageId>& pages) {
     const std::string base = scratch_path(name);
     cleanup(base);
     auto db_file = File::open(base, O_RDWR | O_CREAT | O_TRUNC);
-    auto wal_file = File::open(base + ".wal", O_RDWR | O_CREAT | O_TRUNC);
-    CHECK(db_file.has_value() && wal_file.has_value());
-    DiskManager disk(std::move(db_file).value(),
-                     std::move(wal_file).value(), /*wal_end=*/0);
+    CHECK(db_file.has_value());
+    DiskManager disk(std::move(db_file).value());
     for (const PageId id : pages) {
         PageImage image;
         TreePage::init(image, PageType::kLeaf, 0,

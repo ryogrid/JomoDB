@@ -2,10 +2,13 @@
 // Internal components live in their own translation units under src/.
 #include "jomodb/jomodb.hpp"
 
+#include <algorithm>
 #include <filesystem>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
+#include "common/config.hpp"
 #include "core/db_inner.hpp"
 
 namespace jomodb {
@@ -58,17 +61,65 @@ std::expected<Db, ErrorState> Db::open_with_options(std::string_view filepath,
                                  const Options& options) {
     const std::string path(filepath);
     const bool db_exists = std::filesystem::exists(path);
-    const bool wal_exists = std::filesystem::exists(path + ".wal");
-    // Exactly one of the two files exists: an inconsistent state
+    // The WAL is a set of segment files `<path>.wal.NNNNNNNNNN`
+    // (design-mvcc/03 section 5); the pair exists when the DB file
+    // and at least one segment do — or neither does (a fresh
+    // database). A lone legacy `<path>.wal` file also counts as
+    // "WAL exists": a version-1 pair then reaches the meta-page
+    // checks in DbInner::open_existing and is rejected there
+    // (03 section 6.1) instead of being mistaken for a fresh
+    // database and overwritten.
+    bool wal_exists = std::filesystem::exists(path + ".wal");
+    if (!wal_exists) {
+        const std::filesystem::path db_path(path);
+        const std::string prefix = db_path.filename().string() + ".wal.";
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(
+                 db_path.parent_path().empty() ? std::filesystem::path(".")
+                                               : db_path.parent_path(),
+                 ec)) {
+            const std::string name = entry.path().filename().string();
+            if (name.size() == prefix.size() + 10 &&
+                name.compare(0, prefix.size(), prefix) == 0 &&
+                std::all_of(name.begin() + prefix.size(), name.end(),
+                            [](char c) { return c >= '0' && c <= '9'; })) {
+                wal_exists = true;
+                break;
+            }
+        }
+    }
+    // Exactly one of the two exists: an inconsistent state
     // (02 section 1).
     if (db_exists != wal_exists) return std::unexpected(ErrorState{Error::Corrupt});
+
+    // Configuration discovery (00 section 4.2): the explicit path
+    // from Options when one was given, else the `<db file
+    // path>.conf` sibling when it exists, else the compiled-in
+    // defaults. A file that is read but does not parse fails the
+    // open (00 section 4.1) — before any file is created, so a
+    // mistyped configuration never leaves a half-made database.
+    // (The loader's file:line message cannot cross this API —
+    // ErrorState carries no text — so only its code is reported.)
+    auto loaded = internal::load_config_for_database(
+        path, options.config_path.empty()
+                  ? std::nullopt
+                  : std::optional<std::string_view>(options.config_path));
+    if (!loaded) {
+        return std::unexpected(loaded.error().state);
+    }
+    // On the public path Options::frame_count takes precedence
+    // over the file's frame_count key (00 section 4.3): stamp it
+    // into the loaded configuration, which is the only thing
+    // DbInner reads.
+    loaded.value().config.frame_count = options.frame_count;
 
     // NOTE: when neither file exists this call creates the database.
     // Two processes racing to create the same database are outside
     // the design's scope — JomoDB is a single-process embedded
     // library — so no cross-process creation lock is taken here.
-    auto inner = db_exists ? DbInner::open_existing(path, options)
-                           : DbInner::create(path, options);
+    auto inner = db_exists ? DbInner::open_existing(path, options,
+                                                    loaded.value())
+                           : DbInner::create(path, options, loaded.value());
     if (!inner) {
         return std::unexpected(inner.error());
     }

@@ -238,22 +238,42 @@ Some records belong to no user transaction. They carry transaction
 ID 0 and prev LSN 0, are written by the storage layer itself, and
 are **redo-only**: analysis creates no ATT entry for transaction 0,
 and undo never follows a chain into them — no user transaction's
-prev-LSN chain passes through a system record (a transaction whose
-operation triggers a structural change keeps its own chain; the
-structural records sit beside it, not in it). Three kinds exist:
+prev-LSN chain passes through a system record. (A structural change
+triggered by a user transaction's forward operation is not a system
+record at all — see the first bullet.) Three kinds exist:
 
 - **Structural (SMO) records.** A split — and vacuum's page unlink
-  (`05-vacuum-and-fsm.md`) — changes pages outside any one
-  transaction's logical operation. Those page changes are logged
-  as ordinary Update records (section 2.3) under transaction ID 0.
-  The records one structural change writes form a *nested top
-  action* (`04-aries-recovery.md` section 2): the action is closed
-  by a **dummy CLR** — a CLR record under transaction ID 0 with no
-  spans and undo-next LSN 0 — certifying that it completed. If a
-  crash interrupts the action before its dummy CLR, redo has
-  applied a prefix of it; the tree's B-link invariants tolerate a
-  half-completed split or unlink exactly as they tolerate one in
-  flight at runtime, and no undo is ever attempted for it.
+  (`05-vacuum-and-fsm.md`) — changes pages beyond the data change
+  of any one logical operation, and how it is logged depends on
+  whether a transaction context exists:
+  - *A split triggered by a user transaction's forward operation*
+    is logged as ordinary Update records (section 2.3) **under the
+    triggering transaction**, in its prev-LSN chain: the split's
+    page changes are part of that operation's physiological
+    record. Redo applies them in log order like any other Update;
+    undo compensates only the operation's data change and leaves
+    the structure standing — a completed split is never logically
+    undone, and the tree treats the extra sibling or level as
+    ordinary structure, exactly as it tolerates a split in flight
+    at runtime. If the transaction later aborts, its abort
+    procedure appends a dummy CLR (below) marking the split's
+    nested top action closed; the marker belongs to no chain and
+    undoes nothing.
+  - *A split with no transaction context* — one triggered by
+    runtime rollback or by recovery undo, where the compensating
+    transaction must not gain chain members beyond its CLRs — is
+    logged as ordinary Update records (section 2.3) under
+    **transaction ID 0**. Those records form a *nested top action*
+    (`04-aries-recovery.md` section 2): the action is closed by a
+    **dummy CLR** — a CLR record under transaction ID 0 with no
+    spans and undo-next LSN 0 — certifying that it completed. If a
+    crash interrupts the action before its dummy CLR, redo has
+    applied a prefix of it; the tree's B-link invariants tolerate a
+    half-completed split or unlink exactly as they tolerate one in
+    flight at runtime, and no undo is ever attempted for it.
+
+  Vacuum's page unlink has no transaction context by nature and
+  always takes the transaction-0 form.
 - **PageRewrite records** (type 10). A full-page *post-image*
   written by vacuum when it rewrites a page in place (compaction
   and version collection, `05-vacuum-and-fsm.md` section 4.2).

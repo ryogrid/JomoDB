@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 
 namespace jomodb {
@@ -155,7 +156,10 @@ std::expected<void, ErrorState> BufferPool::write_back_frame(std::size_t frame) 
         // latches only after releasing it), so the order
         // latch -> pool mutex has no cycle.
         std::lock_guard<std::mutex> lock(mutex_);
-        if (meta_[frame].page_id == page_id) meta_[frame].dirty = false;
+        if (meta_[frame].page_id == page_id) {
+            meta_[frame].dirty = false;
+            meta_[frame].rec_lsn = kNoRecLsn;  // clean again
+        }
     }
     read_lock.unlock();
     return {};
@@ -164,13 +168,92 @@ std::expected<void, ErrorState> BufferPool::write_back_frame(std::size_t frame) 
 void BufferPool::unpin(std::size_t frame, bool mark_dirty) {
     std::lock_guard<std::mutex> lock(mutex_);
     FrameMeta& meta = meta_[frame];
-    if (mark_dirty) meta.dirty = true;
+    if (mark_dirty && !meta.dirty) {
+        meta.dirty = true;
+        if (meta.rec_lsn == kNoRecLsn) {
+            // Backstop: the logging sink normally reports the
+            // page's first record through note_page_record before
+            // the guard is released, which is the transition that
+            // sets the recLSN. A dirty mark that arrives without
+            // one (no sink path should produce it) falls back to
+            // the page's current stamp — the newest record the
+            // page carries — rather than leaving a dirty page
+            // outside the DPT entirely.
+            meta.rec_lsn = TreePage(frames_[frame]->image).page_lsn();
+        }
+    }
     assert(meta.pin_count > 0);
     meta.pin_count -= 1;
 }
 
+void BufferPool::note_page_record(PageId page_id, Lsn lsn) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = page_table_.find(page_id);
+    if (it == page_table_.end()) return;  // not resident: see header
+    FrameMeta& meta = meta_[it->second];
+    if (!meta.dirty) {
+        // First record since the page was last known clean: the
+        // frame enters the dirty page table with this recLSN.
+        meta.dirty = true;
+        meta.rec_lsn = lsn;
+    } else if (meta.rec_lsn == kNoRecLsn) {
+        // The frame was marked dirty before its first record
+        // existed (a newly created page filled by new_page): this
+        // append — the page's publication — is that record.
+        meta.rec_lsn = lsn;
+    }
+    // Already dirty with a recLSN: the first record stands.
+}
+
+std::vector<std::pair<PageId, Lsn>> BufferPool::snapshot_dirty_pages()
+    const {
+    std::vector<std::pair<PageId, Lsn>> out;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const FrameMeta& meta : meta_) {
+            if (meta.page_id.has_value() && meta.dirty &&
+                meta.rec_lsn != kNoRecLsn) {
+                out.emplace_back(*meta.page_id, meta.rec_lsn);
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::expected<void, ErrorState> BufferPool::flush_pages(
+    const std::vector<PageId>& page_ids) {
+    const std::unordered_set<PageId> wanted(page_ids.begin(),
+                                            page_ids.end());
+    std::expected<void, ErrorState> first_error = {};
+    for (std::size_t frame = 0; frame < frames_.size(); ++frame) {
+        bool pinned = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            FrameMeta& meta = meta_[frame];
+            // Same pinning discipline as flush_all (see its
+            // comment): write_back_frame needs the frame pinned
+            // by the caller, and loading/evicting frames are
+            // skipped — their write-back is owned by the fetch
+            // in progress.
+            if (meta.page_id.has_value() && meta.dirty &&
+                wanted.contains(*meta.page_id) && !meta.loading &&
+                !meta.evicting) {
+                meta.pin_count += 1;
+                pinned = true;
+            }
+        }
+        if (!pinned) continue;
+        auto written = write_back_frame(frame);
+        if (!written && first_error) first_error = written;
+        std::lock_guard<std::mutex> lock(mutex_);
+        meta_[frame].pin_count -= 1;
+    }
+    return first_error;
+}
+
 std::expected<PageGuard, ErrorState> BufferPool::fetch(PageId page_id, LatchMode mode) {
-    return get_frame(page_id, mode, /*create=*/false);
+    return get_frame(page_id, mode, FillSource::kDisk, nullptr);
 }
 
 std::expected<PageGuard, ErrorState> BufferPool::new_page(PageId page_id, LatchMode mode) {
@@ -180,11 +263,17 @@ std::expected<PageGuard, ErrorState> BufferPool::new_page(PageId page_id, LatchM
     if (mode != LatchMode::kWrite) {
         return std::unexpected(ErrorState{Error::InvalidArgument});
     }
-    return get_frame(page_id, mode, /*create=*/true);
+    return get_frame(page_id, mode, FillSource::kZeros, nullptr);
+}
+
+std::expected<PageGuard, ErrorState> BufferPool::load_image(PageId page_id,
+                                                            const PageImage& image) {
+    return get_frame(page_id, LatchMode::kWrite, FillSource::kImage, &image);
 }
 
 std::expected<PageGuard, ErrorState> BufferPool::get_frame(PageId page_id, LatchMode mode,
-                                        bool create) {
+                                        FillSource fill, const PageImage* image) {
+    const bool create = fill != FillSource::kDisk;
     while (true) {
         std::size_t frame;
         {
@@ -221,9 +310,15 @@ std::expected<PageGuard, ErrorState> BufferPool::get_frame(PageId page_id, Latch
                     // Defensive: new_page on an already-cached page
                     // (Phase 2 always passes a fresh PageId). Zero it
                     // under the write latch; the dirty flag goes
-                    // through the guard, like any other write.
+                    // through the guard, like any other write. For
+                    // load_image the supplied image replaces the
+                    // cached content the same way.
                     auto bytes = guard.bytes();
-                    std::fill(bytes.begin(), bytes.end(), std::byte{0});
+                    if (fill == FillSource::kImage) {
+                        std::copy(image->begin(), image->end(), bytes.begin());
+                    } else {
+                        std::fill(bytes.begin(), bytes.end(), std::byte{0});
+                    }
                     guard.mark_dirty();
                 }
                 return guard;
@@ -276,14 +371,17 @@ std::expected<PageGuard, ErrorState> BufferPool::get_frame(PageId page_id, Latch
                 m.loading = true;
                 m.evicting = false;
                 m.dirty = false;
+                m.rec_lsn = kNoRecLsn;
                 m.ref_bit = false;
             }
         }
 
         // Eviction/loading path (no pool mutex held): fill the frame.
         std::expected<void, ErrorState> loaded = {};
-        if (create) {
+        if (fill == FillSource::kZeros) {
             frames_[frame]->image.fill(std::byte{0});
+        } else if (fill == FillSource::kImage) {
+            frames_[frame]->image = *image;
         } else {
             auto read = disk_.read_page(page_id, frames_[frame]->image);
             if (!read) {

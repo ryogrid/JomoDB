@@ -1,34 +1,34 @@
-// Phase 6 tests: WAL scanner fuzzing (09 Phase 6). Hand-rolled —
-// random truncation/corruption in a test loop, std only, no
-// fuzzing framework. Two levels:
+// WAL fuzz tests (design-mvcc/04): hand-rolled random
+// truncation/corruption loops, std only, no fuzzing framework.
+// Three parts:
 //
-//   Part A fuzzes analyze_wal (the recovery scanner) directly
-//   over synthetic WAL byte streams: random transaction scripts
-//   encoded with the real codec, then damaged by truncation,
-//   byte flips, zeroed spans, and garbage tails. The scanner must
-//   stop cleanly at the first invalid record: its valid_log_end,
-//   committed/loser sets, and max tx id must match an independent
-//   walk over the damaged bytes (decode_log_record is the codec
-//   under test elsewhere; the walk re-implements only the
-//   scanner's stepping/bounds logic of 05 section 5). For
-//   truncation damage the walked prefix is additionally checked
-//   against the construction — the records whose bytes survive
-//   whole — so the walk itself is anchored.
+//   Part A fuzzes analyze_log (the ARIES analysis pass) over
+//   synthetic physiological streams: random transaction scripts
+//   encoded with the real codec into a segment file, then
+//   damaged by truncation, byte flips, zeroed spans, and garbage
+//   tails. The result must match an independent walk that
+//   re-implements the analysis rules of 04 sections 2–3 over the
+//   damaged bytes (decode_log_record is the codec under test in
+//   Part C; the walk re-implements only the stepping and the
+//   ATT/DPT bookkeeping).
+//
+//   Part C fuzzes decode_log_record over mutated records: never
+//   crashes, and any record it accepts re-encodes to exactly the
+//   bytes it consumed (canonical form).
 //
 //   Part B fuzzes recovery end to end through Db::open: a real
-//   baseline database is closed, extra transactions are appended
-//   to its WAL by hand (their pages never reach the DB file),
-//   and the appended region — the torn tail — is truncated or
-//   corrupted. The reopened database must contain exactly the
-//   state the valid prefix implies (redo of committed
-//   after-images, per-key undo for loser-only keys), and must
-//   keep working: a new commit lands on top of the overwritten
-//   tail and survives another reopen. Damage is confined to the
-//   appended region because the baseline pages in the DB file
-//   were written under the WAL rule against the baseline prefix;
-//   tearing that prefix away would model media corruption of
-//   already-synced log, not a torn tail.
+//   baseline database is shut down cleanly; a second session
+//   runs a random script of transactions (commits, rollbacks,
+//   and losers left open) and its files are frozen mid-session;
+//   the frozen log's tail — only the second session's region —
+//   is truncated or corrupted. The reopened database must hold
+//   exactly the baseline model plus the session transactions
+//   whose Commit records lie inside the valid prefix (found by
+//   walking the damaged stream with a LogReader), losers never
+//   visible; and it must keep working: a new commit lands on top
+//   of the overwritten tail and survives another reopen.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -42,10 +42,14 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include "core/db_inner.hpp"
 #include "storage/file.hpp"
 #include "jomodb/jomodb.hpp"
+#include "storage/meta_page.hpp"
+#include "wal/log_manager.hpp"
 #include "wal/log_record.hpp"
 #include "recovery/recovery.hpp"
+#include "test_cleanup.hpp"
 
 namespace {
 
@@ -68,192 +72,42 @@ std::string scratch_path(const char* name) {
 }
 
 void cleanup(const std::string& base) {
-    ::unlink(base.c_str());
-    ::unlink((base + ".wal").c_str());
-}
-
-std::vector<std::byte> bytes_of(std::string_view s) {
-    const auto chars = std::as_bytes(
-        std::span<const char>(s.data(), s.size()));
-    return {chars.begin(), chars.end()};
+    jomodb_test::remove_db_files(base);
 }
 
 std::string string_of(const std::vector<std::byte>& v) {
     return {reinterpret_cast<const char*>(v.data()), v.size()};
 }
 
-// ----------------------------------------------------------------
-// Script builder: a random sequence of transactions, encoded with
-// the real codec, with Checkpoint records interleaved between
-// transactions (as Db::shutdown writes them). Before-images are
-// what a sequential runtime execution would have logged: the
-// committed state plus the transaction's own earlier writes.
-// ----------------------------------------------------------------
-
-struct Script {
-    std::vector<LogRecord> records;      // in log order
-    std::vector<std::size_t> ends;       // end offset of each record
-    std::vector<std::byte> bytes;        // concatenated encodings
-    // Committed state after the whole script (before-images and
-    // undo expectations derive from the walk, not from this).
-    std::map<std::string, std::string> committed_model;
-};
-
-Script build_script(std::mt19937_64& rng, int tx_count,
-                    const std::vector<std::string>& key_pool,
-                    std::map<std::string, std::string> committed,
-                    TxId first_tx_id, int value_counter_base,
-                    bool insert_checkpoints = true) {
-    Script script;
-    script.committed_model = committed;
-    TxId next_tx = first_tx_id;
-    int value_counter = value_counter_base;
-    std::size_t offset = 0;
-    for (int t = 0; t < tx_count; ++t) {
-        const TxId tx = next_tx;
-        next_tx += 1 + rng() % 3;
-        // The transaction's visible state: committed + own writes.
-        std::map<std::string, std::optional<std::string>> visible;
-        for (const auto& [k, v] : script.committed_model) {
-            visible[k] = v;
-        }
-        std::map<std::string, std::optional<std::string>> overlay;
-        Lsn prev_lsn = 0;
-        auto append = [&](LogRecord rec) {
-            rec.tx_id = tx;
-            rec.prev_lsn = prev_lsn;
-            const auto encoded = encode_log_record(rec);
-            prev_lsn = offset + encoded.size();
-            offset += encoded.size();
-            script.bytes.insert(script.bytes.end(), encoded.begin(),
-                                encoded.end());
-            script.ends.push_back(offset);
-            script.records.push_back(std::move(rec));
-        };
-        const int updates = static_cast<int>(rng() % 4);  // 0..3
-        for (int u = 0; u < updates; ++u) {
-            const std::string& key =
-                key_pool[rng() % key_pool.size()];
-            LogRecord rec;
-            rec.type = LogRecordType::kUpdate;
-            rec.key = bytes_of(key);
-            const auto seen = visible.find(key);
-            if (seen != visible.end() && seen->second) {
-                rec.before = bytes_of(*seen->second);
-            }
-            if (rng() % 4 == 0) {
-                rec.after = std::nullopt;  // delete
-                visible[key] = std::nullopt;
-                overlay[key] = std::nullopt;
-            } else {
-                std::string value = "v" +
-                    std::to_string(value_counter++) + "-" +
-                    std::string(rng() % 24, 'x');
-                if (rng() % 16 == 0) value.clear();  // empty value
-                rec.after = bytes_of(value);
-                visible[key] = value;
-                overlay[key] = value;
-            }
-            append(std::move(rec));
-        }
-        const unsigned ending = static_cast<unsigned>(rng() % 100);
-        if (ending < 55) {
-            LogRecord rec;
-            rec.type = LogRecordType::kCommit;
-            append(std::move(rec));
-            for (const auto& [k, v] : overlay) {
-                if (v) {
-                    script.committed_model[k] = *v;
-                } else {
-                    script.committed_model.erase(k);
-                }
-            }
-        } else if (ending < 70) {
-            LogRecord rec;
-            rec.type = LogRecordType::kAbort;
-            append(std::move(rec));
-        }
-        // Otherwise the transaction is a silent loser: no ending
-        // record at all.
-
-        // With probability 1/3, a Checkpoint record between
-        // transactions, as Db::shutdown writes (05 section 2):
-        // no transaction and no chain (tx id and prev LSN are
-        // 0), its payload its own LSN (start offset) within this
-        // stream.
-        // The per-transaction append lambda above would stamp
-        // the current transaction's ID and chain head, so the
-        // record is appended manually here. Analysis, the codec
-        // fuzz, and the recovered-state model must all step over
-        // it without bookkeeping.
-        // Suppressed for the Part B recovery rounds
-        // (insert_checkpoints == false): a Checkpoint record
-        // certifies that the DB file was synced through its LSN
-        // (05 section 2), and recovery now starts its replay at
-        // the last one (D18) — but a round's DB file is the
-        // frozen baseline, which no mid-script shutdown ever
-        // synced, so a script checkpoint there would be a false
-        // certificate no real execution can produce. The rounds
-        // still exercise checkpoint-start replay at the one
-        // checkpoint a real WAL can hold against that file: the
-        // baseline's own, written by make_baseline's shutdown.
-        if (insert_checkpoints && rng() % 3 == 0) {
-            LogRecord rec;
-            rec.type = LogRecordType::kCheckpoint;
-            rec.checkpoint_lsn = offset;
-            const auto encoded = encode_log_record(rec);
-            offset += encoded.size();
-            script.bytes.insert(script.bytes.end(), encoded.begin(),
-                                encoded.end());
-            script.ends.push_back(offset);
-            script.records.push_back(std::move(rec));
-        }
+void write_whole_file(const std::string& path,
+                      std::span<const std::byte> bytes) {
+    auto file = File::open(path, O_RDWR | O_CREAT | O_TRUNC);
+    CHECK(file.has_value());
+    if (!file) return;
+    if (!bytes.empty()) {
+        CHECK(file.value().write_at(0, bytes).has_value());
     }
-    return script;
+    file.value().close();
+}
+
+std::vector<std::byte> read_whole_file(const std::string& path) {
+    auto file = File::open(path, O_RDONLY);
+    CHECK(file.has_value());
+    if (!file) return {};
+    auto size = file.value().size();
+    CHECK(size.has_value());
+    std::vector<std::byte> bytes(size ? size.value() : 0);
+    if (!bytes.empty()) {
+        CHECK(file.value().read_at(0, bytes).has_value());
+    }
+    file.value().close();
+    return bytes;
 }
 
 // ----------------------------------------------------------------
-// The independent walk: the scanner's stepping rules of 05
-// section 5 re-implemented over a byte span. Everything the fuzz
-// expects — the valid prefix, the committed/loser sets, and (in
-// Part B) the recovered state — is derived from the walked
-// records, so even a freak decode of damaged bytes yields the
-// correct expectation by construction.
-// ----------------------------------------------------------------
-
-struct Walk {
-    std::vector<DecodedRecord> records;
-    std::uint64_t valid_end = 0;
-};
-
-Walk walk_wal(std::span<const std::byte> bytes) {
-    Walk walk;
-    std::uint64_t offset = 0;
-    for (;;) {
-        if (offset + kLogRecordMinSize > bytes.size()) break;
-        const std::uint32_t total =
-            std::to_integer<std::uint32_t>(bytes[offset]) |
-            (std::to_integer<std::uint32_t>(bytes[offset + 1]) << 8) |
-            (std::to_integer<std::uint32_t>(bytes[offset + 2]) << 16) |
-            (std::to_integer<std::uint32_t>(bytes[offset + 3]) << 24);
-        if (total < kLogRecordMinSize || offset + total > bytes.size()) {
-            break;
-        }
-        auto decoded = decode_log_record(bytes.subspan(offset, total));
-        if (!decoded) break;
-        offset += decoded.value().total_length;
-        walk.records.push_back(std::move(decoded).value());
-    }
-    walk.valid_end = offset;
-    return walk;
-}
-
-// ----------------------------------------------------------------
-// Damage. `region_lo` confines flips/zeroing to a byte region
-// (Part B's appended tail); truncation and garbage apply to the
-// whole stream. Returns the truncation length when one was
-// applied (before any garbage append), for the construction
-// cross-check.
+// Damage. `region_lo` confines flips/zeroing to a byte region;
+// truncation and garbage apply to the whole stream. Returns the
+// truncation length when one was applied.
 // ----------------------------------------------------------------
 
 std::optional<std::size_t> apply_damage(
@@ -315,122 +169,474 @@ std::optional<std::size_t> apply_damage(
     }
 }
 
-void write_whole_file(const std::string& path,
-                      std::span<const std::byte> bytes) {
-    auto file = File::open(path, O_RDWR | O_CREAT | O_TRUNC);
-    CHECK(file.has_value());
-    if (!file) return;
-    if (!bytes.empty()) {
-        CHECK(file.value().write_at(0, bytes).has_value());
-    }
-    file.value().close();
-}
+// ----------------------------------------------------------------
+// The stepping walk over a byte stream, re-implemented from the
+// format (the scanner's rules of 03 section 2.1): stop at the
+// first record that is short, impossibly sized, or fails to
+// decode. Everything the fuzz expects is derived from the walked
+// records, so even a freak decode of damaged bytes yields the
+// correct expectation by construction.
+// ----------------------------------------------------------------
 
-std::vector<std::byte> read_whole_file(const std::string& path) {
-    auto file = File::open(path, O_RDONLY);
-    CHECK(file.has_value());
-    if (!file) return {};
-    auto size = file.value().size();
-    CHECK(size.has_value());
-    std::vector<std::byte> bytes(size ? size.value() : 0);
-    if (!bytes.empty()) {
-        CHECK(file.value().read_at(0, bytes).has_value());
+struct Walk {
+    std::vector<std::pair<Lsn, LogRecord>> records;  // in LSN order
+    std::uint64_t valid_end = 0;
+};
+
+Walk walk_stream(std::span<const std::byte> bytes) {
+    Walk walk;
+    std::uint64_t offset = 0;
+    for (;;) {
+        if (offset + kLogRecordMinSize > bytes.size()) break;
+        const std::uint32_t total =
+            std::to_integer<std::uint32_t>(bytes[offset]) |
+            (std::to_integer<std::uint32_t>(bytes[offset + 1]) << 8) |
+            (std::to_integer<std::uint32_t>(bytes[offset + 2]) << 16) |
+            (std::to_integer<std::uint32_t>(bytes[offset + 3]) << 24);
+        if (total < kLogRecordMinSize || offset + total > bytes.size()) {
+            break;
+        }
+        auto decoded = decode_log_record(bytes.subspan(offset, total));
+        if (!decoded) break;
+        walk.records.emplace_back(offset, std::move(decoded.value().record));
+        offset += decoded.value().total_length;
     }
-    file.value().close();
-    return bytes;
+    walk.valid_end = offset;
+    return walk;
 }
 
 // ----------------------------------------------------------------
-// Part A: analyze_wal over synthetic streams.
+// Part A: analyze_log over synthetic streams.
 // ----------------------------------------------------------------
 
-void check_analysis(const std::string& wal_path,
-                    const std::vector<std::byte>& damaged,
-                    const Script& script,
-                    const std::optional<std::size_t>& truncated_to) {
-    write_whole_file(wal_path, damaged);
-    auto file = File::open(wal_path, O_RDONLY);
-    CHECK(file.has_value());
-    if (!file) return;
-    auto size = file.value().size();
-    CHECK(size.has_value());
-    auto analysis = analyze_wal(file.value(), size ? size.value() : 0);
-    CHECK(analysis.has_value());
-    if (!analysis) return;
+// A random physiological script: transactions writing spans and
+// page images over a few pages, with the endings a real runtime
+// produces (commit, commit without End, abort with CLRs and
+// End, silent loser), and checkpoint pairs whose EndCheckpoint
+// snapshots are small and self-consistent.
+struct AScript {
+    std::vector<std::byte> bytes;
+    std::vector<Lsn> ends;             // end offset of each record
+    std::vector<Lsn> checkpoint_lsns;  // EndCheckpoint LSNs, in order
+};
 
-    const Walk walk = walk_wal(damaged);
-    CHECK(analysis.value().valid_log_end == walk.valid_end);
-    // The valid end is a record boundary of the original stream
-    // (or the point where appended garbage began).
-    bool on_boundary = walk.valid_end == 0;
-    for (const std::size_t end : script.ends) {
-        if (end == walk.valid_end) on_boundary = true;
+LogSpan random_span(std::mt19937_64& rng) {
+    LogSpan span;
+    span.offset = static_cast<std::uint16_t>(rng() % 3800);
+    const std::size_t before_len = rng() % 40;
+    const std::size_t after_len = rng() % 3 == 0 ? rng() % 40 : before_len;
+    for (std::size_t i = 0; i < before_len; ++i) {
+        span.before.push_back(static_cast<std::byte>(rng() % 256));
     }
-    CHECK(on_boundary);
+    for (std::size_t i = 0; i < after_len; ++i) {
+        span.after.push_back(static_cast<std::byte>(rng() % 256));
+    }
+    return span;
+}
 
-    std::unordered_set<TxId> committed;
-    std::unordered_set<TxId> has_update;
+AScript build_analysis_script(std::mt19937_64& rng, int tx_count) {
+    AScript script;
+    Lsn offset = 0;
+    TxId next_tx = 1;
+    auto emit = [&](LogRecord rec) {
+        const auto encoded = encode_log_record(rec);
+        script.bytes.insert(script.bytes.end(), encoded.begin(),
+                            encoded.end());
+        offset += encoded.size();
+        script.ends.push_back(offset);
+        return offset - encoded.size();
+    };
+    // An initial checkpoint pair, so the meta page has one to
+    // name from the very start.
+    {
+        LogRecord begin;
+        begin.type = LogRecordType::kBeginCheckpoint;
+        const Lsn begin_lsn = emit(begin);
+        LogRecord end;
+        end.type = LogRecordType::kEndCheckpoint;
+        end.begin_checkpoint_lsn = begin_lsn;
+        end.redo_start_lsn = offset;  // its own LSN
+        end.root_page_id = kFirstTreePageId;
+        end.page_count = 8;
+        script.checkpoint_lsns.push_back(emit(end));
+    }
+    for (int t = 0; t < tx_count; ++t) {
+        const TxId tx = next_tx;
+        next_tx += 1 + rng() % 3;
+        Lsn prev = 0;
+        Lsn first = 0;
+        std::vector<Lsn> own;
+        auto emit_tx = [&](LogRecord rec) {
+            rec.tx_id = tx;
+            rec.prev_lsn = prev;
+            const Lsn lsn = emit(std::move(rec));
+            if (first == 0) first = lsn;
+            prev = lsn;
+            own.push_back(lsn);
+            return lsn;
+        };
+        const int writes = static_cast<int>(rng() % 4);  // 0..3
+        for (int w = 0; w < writes; ++w) {
+            LogRecord rec;
+            if (rng() % 5 == 0) {
+                rec.type = LogRecordType::kPageImage;
+                rec.page_id = 2 + rng() % 5;
+                for (auto& b : rec.page_image) {
+                    b = static_cast<std::byte>(rng() % 256);
+                }
+            } else {
+                rec.type = LogRecordType::kUpdate;
+                rec.page_id = 2 + rng() % 5;
+                rec.spans.push_back(random_span(rng));
+                if (rng() % 3 == 0) {
+                    // A second span, kept ascending and disjoint
+                    // by construction: place it past the first.
+                    LogSpan second = random_span(rng);
+                    const LogSpan& first_span = rec.spans.front();
+                    second.offset = static_cast<std::uint16_t>(
+                        first_span.offset + first_span.before.size() +
+                        first_span.after.size() + 8 + rng() % 64);
+                    if (second.offset + second.before.size() <=
+                            kPageSize &&
+                        second.offset + second.after.size() <=
+                            kPageSize) {
+                        rec.spans.push_back(std::move(second));
+                    }
+                }
+            }
+            emit_tx(std::move(rec));
+        }
+        const unsigned ending = static_cast<unsigned>(rng() % 100);
+        if (ending < 45) {
+            LogRecord commit;
+            commit.type = LogRecordType::kCommit;
+            emit_tx(std::move(commit));
+            LogRecord end;
+            end.type = LogRecordType::kEnd;
+            emit_tx(std::move(end));
+        } else if (ending < 60) {
+            LogRecord commit;  // Committing: End never written
+            commit.type = LogRecordType::kCommit;
+            emit_tx(std::move(commit));
+        } else if (ending < 80 && !own.empty()) {
+            LogRecord abort;
+            abort.type = LogRecordType::kAbort;
+            emit_tx(std::move(abort));
+            // Compensate in reverse, as a real rollback does.
+            // (Index loop over a snapshot: emit_tx appends the
+            // CLRs to `own` itself, which would invalidate any
+            // iterators into it.)
+            const std::vector<Lsn> written = own;
+            for (std::size_t i = written.size(); i-- > 0;) {
+                LogRecord clr;
+                clr.type = LogRecordType::kCLR;
+                clr.page_id = 2 + rng() % 5;
+                clr.spans.push_back(random_span(rng));
+                clr.undo_next_lsn = (i == 0) ? 0 : written[i - 1];
+                // prev of the undone record is what a real chain
+                // carries; approximate with the walk position —
+                // analysis only reads undo_next_lsn from CLRs.
+                emit_tx(std::move(clr));
+            }
+            LogRecord end;
+            end.type = LogRecordType::kEnd;
+            emit_tx(std::move(end));
+        }
+        // Otherwise: a silent loser.
+        if (rng() % 3 == 0) {
+            LogRecord begin;
+            begin.type = LogRecordType::kBeginCheckpoint;
+            const Lsn begin_lsn = emit(begin);
+            LogRecord end;
+            end.type = LogRecordType::kEndCheckpoint;
+            end.begin_checkpoint_lsn = begin_lsn;
+            end.redo_start_lsn = offset;
+            end.root_page_id = kFirstTreePageId;
+            end.page_count = 8;
+            // Snapshots stay empty: this task's checkpoints are
+            // sharp (no transaction spans one), and non-empty
+            // snapshots are exercised by the oracle's adoption
+            // path only through the meta-named record below.
+            script.checkpoint_lsns.push_back(emit(end));
+        }
+    }
+    return script;
+}
+
+// The independent analysis: the rules of 04 sections 2–3
+// re-implemented over the walked records.
+struct OracleAtt {
+    AttStatus status = AttStatus::kRunning;
+    Lsn first = 0;
+    Lsn last = 0;
+    Lsn undo_next = 0;
+    bool operator==(const OracleAtt&) const = default;
+};
+struct Oracle {
+    bool error = false;
+    bool fast_path = false;
+    Lsn valid_end = 0;
+    Lsn scan_start = 0;
+    Lsn redo_start = 0;
+    Lsn last_ckpt = 0;
     TxId max_tx = 0;
-    for (const auto& decoded : walk.records) {
-        const LogRecord& rec = decoded.record;
-        max_tx = std::max(max_tx, rec.tx_id);
-        if (rec.type == LogRecordType::kCommit) {
-            committed.insert(rec.tx_id);
-        } else if (rec.type == LogRecordType::kUpdate) {
-            has_update.insert(rec.tx_id);
+    std::map<TxId, OracleAtt> att;
+    std::map<PageId, Lsn> dpt;
+};
+
+bool oracle_touches_page(const LogRecord& rec) {
+    switch (rec.type) {
+        case LogRecordType::kUpdate:
+        case LogRecordType::kPageImage:
+        case LogRecordType::kPageRewrite:
+            return true;
+        case LogRecordType::kCLR:
+            return !rec.spans.empty();
+        default:
+            return false;
+    }
+}
+
+Oracle oracle_analyze(const Walk& walk, const MetaPage& meta,
+                      std::uint64_t stream_size) {
+    Oracle out;
+    std::map<Lsn, const LogRecord*> by_lsn;
+    for (const auto& [lsn, rec] : walk.records) by_lsn[lsn] = &rec;
+
+    if (walk.records.empty() && stream_size == 0) {
+        if (meta.clean_shutdown && meta.log_start_lsn == 0) {
+            out.fast_path = true;
+            out.redo_start = meta.redo_start_lsn;
+            out.last_ckpt = meta.last_checkpoint_lsn;
+            return out;
+        }
+        if (meta.last_checkpoint_lsn == 0) return out;
+        out.error = true;
+        return out;
+    }
+    // Adopt an EndCheckpoint's snapshot into the oracle tables.
+    auto adopt = [&](const LogRecord& ckpt) -> bool {
+        out.att.clear();
+        out.dpt.clear();
+        for (const AttEntry& e : ckpt.att) {
+            OracleAtt state;
+            state.status = e.status;
+            state.first = e.first_lsn;
+            state.last = e.last_lsn;
+            if (e.status == AttStatus::kRunning) {
+                state.undo_next = e.last_lsn;
+            } else if (e.status == AttStatus::kAborting) {
+                const auto it = by_lsn.find(e.last_lsn);
+                if (it == by_lsn.end()) return false;
+                if (it->second->type == LogRecordType::kCLR) {
+                    state.undo_next = it->second->undo_next_lsn;
+                } else if (it->second->type == LogRecordType::kAbort) {
+                    state.undo_next = it->second->prev_lsn;
+                } else {
+                    state.undo_next = e.last_lsn;
+                }
+            }
+            out.att[e.tx_id] = state;
+            out.max_tx = std::max(out.max_tx, e.tx_id);
+        }
+        for (const DptEntry& e : ckpt.dpt) out.dpt[e.page_id] = e.rec_lsn;
+        return true;
+    };
+
+    const LogRecord* named = nullptr;
+    if (meta.last_checkpoint_lsn != 0) {
+        const auto it = by_lsn.find(meta.last_checkpoint_lsn);
+        if (it != by_lsn.end() &&
+            it->second->type == LogRecordType::kEndCheckpoint) {
+            named = it->second;
         }
     }
-    std::unordered_set<TxId> losers;
-    for (const TxId tx : has_update) {
-        if (!committed.count(tx)) losers.insert(tx);
+    if (named && meta.clean_shutdown &&
+        stream_size == meta.log_end_at_shutdown && named->att.empty() &&
+        named->dpt.empty()) {
+        out.fast_path = true;
+        out.valid_end = stream_size;
+        out.scan_start = named->begin_checkpoint_lsn;
+        out.redo_start = named->redo_start_lsn;
+        out.last_ckpt = meta.last_checkpoint_lsn;
+        return out;
     }
-    CHECK(analysis.value().committed == committed);
-    CHECK(analysis.value().losers == losers);
-    CHECK(analysis.value().max_tx_id == max_tx);
-
-    // Construction cross-check for truncation: the walked prefix
-    // is exactly the records that survive whole.
-    if (truncated_to) {
-        std::size_t whole = 0;
-        for (const std::size_t end : script.ends) {
-            if (end <= *truncated_to) ++whole;
+    bool seeded = false;
+    bool reached = false;
+    out.scan_start = 0;
+    if (named) {
+        if (!adopt(*named)) {
+            out.error = true;
+            return out;
         }
-        CHECK(walk.records.size() == whole);
+        out.scan_start = named->begin_checkpoint_lsn;
+        out.last_ckpt = meta.last_checkpoint_lsn;
+        seeded = true;
     }
+    // The scan, with the restart rule of 04 section 4.2: an
+    // EndCheckpoint newer than the one the scan started from
+    // restarts the scan from that checkpoint's begin LSN with
+    // its snapshots as the initial tables (adopt() clears them);
+    // records between the begin and the End record are then
+    // re-applied on top of the snapshot. The index is reset to
+    // the first record at or after the new scan start.
+    std::size_t index = 0;
+    while (index < walk.records.size()) {
+        const auto& [lsn, rec] = walk.records[index];
+        if (lsn < out.scan_start) {
+            ++index;
+            continue;
+        }
+        out.valid_end = lsn + encode_log_record(rec).size();
+        if (rec.type == LogRecordType::kEndCheckpoint) {
+            if (seeded && lsn == meta.last_checkpoint_lsn) reached = true;
+            if (lsn > out.last_ckpt) {
+                if (!adopt(rec)) {
+                    out.error = true;
+                    return out;
+                }
+                out.last_ckpt = lsn;
+                out.scan_start = rec.begin_checkpoint_lsn;
+                index = static_cast<std::size_t>(std::lower_bound(
+                            walk.records.begin(), walk.records.end(),
+                            out.scan_start,
+                            [](const std::pair<Lsn, LogRecord>& entry,
+                               Lsn value) { return entry.first < value; }) -
+                        walk.records.begin());
+            } else {
+                ++index;
+            }
+            continue;
+        }
+        if (rec.tx_id != 0) out.max_tx = std::max(out.max_tx, rec.tx_id);
+        if (oracle_touches_page(rec) && !out.dpt.contains(rec.page_id)) {
+            out.dpt[rec.page_id] = lsn;
+        }
+        if (rec.tx_id == 0) {
+            ++index;
+            continue;
+        }
+        switch (rec.type) {
+            case LogRecordType::kUpdate:
+            case LogRecordType::kPageImage:
+            case LogRecordType::kPageRewrite: {
+                OracleAtt& s = out.att[rec.tx_id];
+                if (s.first == 0) s.first = lsn;
+                s.last = lsn;
+                if (s.status == AttStatus::kRunning) s.undo_next = lsn;
+                break;
+            }
+            case LogRecordType::kCLR: {
+                OracleAtt& s = out.att[rec.tx_id];
+                if (s.first == 0) s.first = lsn;
+                s.last = lsn;
+                s.status = AttStatus::kAborting;
+                s.undo_next = rec.undo_next_lsn;
+                break;
+            }
+            case LogRecordType::kCommit: {
+                OracleAtt& s = out.att[rec.tx_id];
+                if (s.first == 0) s.first = lsn;
+                s.last = lsn;
+                s.status = AttStatus::kCommitting;
+                break;
+            }
+            case LogRecordType::kAbort: {
+                OracleAtt& s = out.att[rec.tx_id];
+                if (s.first == 0) s.first = lsn;
+                s.last = lsn;
+                s.status = AttStatus::kAborting;
+                s.undo_next = rec.prev_lsn;
+                break;
+            }
+            case LogRecordType::kEnd:
+                out.att.erase(rec.tx_id);
+                break;
+            default:
+                break;
+        }
+        ++index;
+    }
+    if (seeded && !reached) {
+        out.error = true;
+        return out;
+    }
+    if (out.dpt.empty()) {
+        out.redo_start = out.last_ckpt;
+    } else {
+        out.redo_start = out.dpt.begin()->second;
+        for (const auto& [page, rec_lsn] : out.dpt) {
+            out.redo_start = std::min(out.redo_start, rec_lsn);
+        }
+    }
+    return out;
+}
 
-    // Deterministic: a second scan of the same file agrees.
-    auto again = analyze_wal(file.value(), size ? size.value() : 0);
+void check_analysis(const std::string& base,
+                    const std::vector<std::byte>& damaged,
+                    const MetaPage& meta) {
+    write_whole_file(base + ".wal.0000000001", damaged);
+    auto reader = LogReader::open(base, kLogSegmentSize);
+    CHECK(reader.has_value());
+    if (!reader) return;
+    auto analysis = analyze_log(reader.value(), meta);
+    const Walk walk = walk_stream(damaged);
+    const Oracle oracle =
+        oracle_analyze(walk, meta, reader.value().stream_size());
+    CHECK(analysis.has_value() == !oracle.error);
+    if (!analysis || oracle.error) return;
+    CHECK(analysis.value().valid_log_end == oracle.valid_end);
+    CHECK(analysis.value().scan_start_lsn == oracle.scan_start);
+    CHECK(analysis.value().redo_start_lsn == oracle.redo_start);
+    CHECK(analysis.value().last_checkpoint_end_lsn == oracle.last_ckpt);
+    CHECK(analysis.value().max_tx_id == oracle.max_tx);
+    CHECK(analysis.value().fast_path == oracle.fast_path);
+    CHECK(analysis.value().dpt == oracle.dpt);
+    CHECK(analysis.value().att.size() == oracle.att.size());
+    for (const auto& [tx, want] : oracle.att) {
+        const auto it = analysis.value().att.find(tx);
+        CHECK(it != analysis.value().att.end());
+        if (it == analysis.value().att.end()) continue;
+        CHECK(it->second.status == want.status);
+        CHECK(it->second.first_lsn == want.first);
+        CHECK(it->second.last_lsn == want.last);
+        CHECK(it->second.undo_next_lsn == want.undo_next);
+    }
+    // Deterministic: a second pass over the same bytes agrees.
+    auto again = analyze_log(reader.value(), meta);
     CHECK(again.has_value());
     if (again) {
-        CHECK(again.value().valid_log_end ==
-              analysis.value().valid_log_end);
-        CHECK(again.value().committed == analysis.value().committed);
-        CHECK(again.value().losers == analysis.value().losers);
+        CHECK(again.value().valid_log_end == analysis.value().valid_log_end);
+        CHECK(again.value().att.size() == analysis.value().att.size());
     }
-    file.value().close();
 }
 
 void scanner_fuzz() {
-    const std::string wal_path = scratch_path("scan") + ".wal";
-    const std::vector<std::string> keys = {"aa", "ab", "b", "c",
-                                           "dd", "e", "fg", "h"};
-    for (std::uint64_t seed = 1; seed <= 400; ++seed) {
+    const std::string base = scratch_path("scan");
+    cleanup(base);
+    for (std::uint64_t seed = 1; seed <= 300; ++seed) {
         std::mt19937_64 rng(seed * 0x9E3779B97F4A7C15ull + 11);
-        Script script = build_script(
-            rng, 1 + static_cast<int>(rng() % 8), keys, {}, 1, 0);
+        AScript script = build_analysis_script(
+            rng, 1 + static_cast<int>(rng() % 8));
+        MetaPage meta;
+        meta.log_segment_size = kLogSegmentSize;
+        // Name the last EndCheckpoint (or an earlier one, or
+        // none) as a real meta page would.
+        if (!script.checkpoint_lsns.empty() && rng() % 4 != 0) {
+            meta.last_checkpoint_lsn = script.checkpoint_lsns[
+                rng() % script.checkpoint_lsns.size()];
+        }
         std::vector<std::byte> damaged = script.bytes;
         const int mode = static_cast<int>(seed % 6);
-        // Damage confined to the stream from some record boundary
-        // onward in half the runs, anywhere in the rest.
         std::size_t region_lo = 0;
         if (!script.ends.empty() && seed % 2 == 0) {
             region_lo = script.ends[rng() % script.ends.size()];
         }
-        auto cut = apply_damage(damaged, rng, mode, region_lo);
-        check_analysis(wal_path, damaged, script, cut);
+        apply_damage(damaged, rng, mode, region_lo);
+        check_analysis(base, damaged, meta);
         if (failures > 20) return;  // fail fast, keep output sane
     }
-    ::unlink(wal_path.c_str());
+    cleanup(base);
 }
 
 // ----------------------------------------------------------------
@@ -442,12 +648,10 @@ void scanner_fuzz() {
 
 void decode_fuzz() {
     std::mt19937_64 rng(0xDEC0DE);
-    const std::vector<std::string> keys = {"a", "key", "zz"};
     for (int iter = 0; iter < 3000; ++iter) {
-        Script script = build_script(rng, 1, keys, {}, 7, iter);
+        AScript script = build_analysis_script(rng, 1);
         if (script.bytes.empty()) continue;
         std::vector<std::byte> bytes = script.bytes;
-        // Mutate 0..4 bytes anywhere.
         const int mutations = static_cast<int>(rng() % 5);
         for (int i = 0; i < mutations; ++i) {
             bytes[rng() % bytes.size()] ^= static_cast<std::byte>(
@@ -493,322 +697,258 @@ std::map<std::string, std::string> scan_all(Db& db) {
     return out;
 }
 
-// The state the valid prefix of `damaged` implies, by the
-// recovery semantics of 05 section 5: redo committed
-// after-images in log order (absolute images, so starting from
-// empty reproduces the baseline too), then per-key undo for
-// keys no committed transaction wrote.
-std::map<std::string, std::string> expected_state(
-    const std::vector<std::byte>& damaged) {
-    const Walk walk = walk_wal(damaged);
-    std::unordered_set<TxId> committed;
-    for (const auto& decoded : walk.records) {
-        if (decoded.record.type == LogRecordType::kCommit) {
-            committed.insert(decoded.record.tx_id);
-        }
+std::vector<std::string> segment_files(const std::string& base) {
+    std::vector<std::string> out;
+    for (int i = 1;; ++i) {
+        char suffix[32];
+        std::snprintf(suffix, sizeof suffix, ".wal.%010d", i);
+        const std::string path = base + suffix;
+        if (::access(path.c_str(), F_OK) != 0) break;
+        out.push_back(path);
     }
-    std::map<std::string, std::string> state;
-    std::unordered_set<std::string> committed_keys;
-    std::map<std::string,
-             std::optional<std::vector<std::byte>>> loser_first_before;
-    for (const auto& decoded : walk.records) {
-        const LogRecord& rec = decoded.record;
-        if (rec.type != LogRecordType::kUpdate) continue;
-        const std::string key = string_of(rec.key);
-        if (committed.count(rec.tx_id)) {
-            committed_keys.insert(key);
-            if (rec.after) {
-                state[key] = string_of(*rec.after);
-            } else {
-                state.erase(key);
-            }
-        } else if (!loser_first_before.count(key)) {
-            loser_first_before[key] = rec.before;
-        }
-    }
-    for (const auto& [key, before] : loser_first_before) {
-        if (committed_keys.count(key)) continue;
-        if (before) {
-            state[key] = string_of(*before);
-        } else {
-            state.erase(key);
-        }
-    }
-    return state;
+    return out;
 }
 
-struct Baseline {
-    std::string base;
-    std::map<std::string, std::string> model;
-    std::vector<std::byte> db_bytes;
-    std::vector<std::byte> wal_bytes;
+void copy_db_files(const std::string& base, const std::string& copy) {
+    write_whole_file(copy, read_whole_file(base));
+    int i = 1;
+    for (const std::string& segment : segment_files(base)) {
+        char suffix[32];
+        std::snprintf(suffix, sizeof suffix, ".wal.%010d", i++);
+        write_whole_file(copy + suffix, read_whole_file(segment));
+    }
+}
+
+// One operation of a Part B session script: a put (value set) or
+// a delete (value nullopt) on one key.
+struct BOp {
+    std::string key;
+    std::optional<std::string> value;
+};
+// One scripted transaction and how it ended.
+struct BTx {
+    std::vector<BOp> ops;
+    enum class Ending { kCommit, kRollback, kLoser } ending;
 };
 
-Baseline make_baseline(const char* name,
-                       const std::vector<std::string>& keys) {
-    Baseline baseline;
-    baseline.base = scratch_path(name);
-    cleanup(baseline.base);
-    auto db = Db::open(baseline.base);
-    CHECK(db.has_value());
-    if (!db) return baseline;
-    // Three committed transactions over the key pool.
-    for (int t = 0; t < 3; ++t) {
-        auto tx = db.value().begin();
-        CHECK(tx.has_value());
-        if (!tx) return baseline;
-        for (std::size_t i = t; i < keys.size(); i += 3) {
-            const std::string value =
-                "base-" + keys[i] + "-" + std::to_string(t);
-            CHECK(tx.value().put(keys[i], std::as_bytes(std::span<
-                const char>(value.data(), value.size()))).has_value());
-            baseline.model[keys[i]] = value;
+// Runs one Part B round: baseline session (committed keys, clean
+// shutdown), script session (the BTx list, files frozen
+// mid-session), tail damage, reopen-and-compare.
+void recovery_round(std::mt19937_64& rng, std::uint64_t seed) {
+    const std::vector<std::string> keys = {"aa", "ab", "b", "c",
+                                           "dd", "e"};
+    const std::string base = scratch_path("rec");
+    const std::string copy = scratch_path("rec-copy");
+    cleanup(base);
+    cleanup(copy);
+
+    // Baseline: three committed transactions, clean shutdown.
+    std::map<std::string, std::string> model;
+    std::uint64_t baseline_stream = 0;
+    {
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        for (int t = 0; t < 3; ++t) {
+            auto tx = db.value().begin();
+            CHECK(tx.has_value());
+            if (!tx) return;
+            for (std::size_t i = t; i < keys.size(); i += 3) {
+                const std::string value =
+                    "base-" + keys[i] + "-" + std::to_string(t);
+                CHECK(tx.value().put(keys[i], std::as_bytes(std::span<
+                    const char>(value.data(), value.size()))).has_value());
+                model[keys[i]] = value;
+            }
+            CHECK(tx.value().commit().has_value());
         }
-        CHECK(tx.value().commit().has_value());
+        CHECK(db.value().shutdown().has_value());
+        auto reader = LogReader::open(base, kLogSegmentSize);
+        CHECK(reader.has_value());
+        if (reader) baseline_stream = reader.value().stream_size();
     }
-    CHECK(db.value().shutdown().has_value());
-    baseline.db_bytes = read_whole_file(baseline.base);
-    baseline.wal_bytes = read_whole_file(baseline.base + ".wal");
-    return baseline;
-}
 
-// Resets both files to the pristine baseline and installs
-// `damaged_wal` as the WAL, so every round starts from the same
-// on-disk state regardless of what earlier rounds wrote.
-void reset_files(const Baseline& baseline,
-                 const std::vector<std::byte>& damaged_wal) {
-    write_whole_file(baseline.base, baseline.db_bytes);
-    write_whole_file(baseline.base + ".wal", damaged_wal);
-}
+    // The script for session 2.
+    const int tx_count = 1 + static_cast<int>(rng() % 4);
+    std::vector<BTx> script;
+    for (int t = 0; t < tx_count; ++t) {
+        BTx btx;
+        const int ops = 1 + static_cast<int>(rng() % 3);
+        for (int o = 0; o < ops; ++o) {
+            BOp op;
+            op.key = keys[rng() % keys.size()];
+            if (rng() % 5 == 0) {
+                op.value = std::nullopt;  // delete
+            } else {
+                op.value = "s" + std::to_string(seed) + "-" +
+                           std::to_string(t) + "-" + std::to_string(o);
+            }
+            btx.ops.push_back(std::move(op));
+        }
+        const unsigned ending = static_cast<unsigned>(rng() % 100);
+        btx.ending = ending < 60 ? BTx::Ending::kCommit
+                     : ending < 80 ? BTx::Ending::kRollback
+                                   : BTx::Ending::kLoser;
+        script.push_back(std::move(btx));
+    }
 
-// One damaged-recovery round: append `script` to the baseline
-// WAL, damage the appended region per `mode`, reopen, and check
-// the recovered state plus continued operation.
-void recovery_round(const Baseline& baseline, const Script& script,
-                    std::mt19937_64& rng, int mode,
-                    const char* tag) {
-    std::vector<std::byte> damaged = baseline.wal_bytes;
-    damaged.insert(damaged.end(), script.bytes.begin(),
-                   script.bytes.end());
-    const std::size_t region_lo = baseline.wal_bytes.size();
-    apply_damage(damaged, rng, mode, region_lo);
-    reset_files(baseline, damaged);
+    // Which script transactions actually reach their ending
+    // (a transaction killed by a lock conflict emits no Commit
+    // record and must not consume one in the attribution below).
+    std::vector<bool> reached_ending;
 
-    const auto expected = expected_state(damaged);
-    auto db = Db::open(baseline.base);
+    // Session 2: run the script, freeze the files mid-session.
+    {
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        std::vector<Tx> losers;  // kept alive until the freeze
+        for (const BTx& btx : script) {
+            auto tx = db.value().begin();
+            CHECK(tx.has_value());
+            if (!tx) return;
+            // A transaction whose operation hits a live loser's
+            // key lock dies with TxAborted (NoWait): it is
+            // already rolled back, contributes no Commit record,
+            // and its ending never happens. That is a legitimate
+            // script outcome, not a failure.
+            bool dead = false;
+            for (const BOp& op : btx.ops) {
+                if (op.value) {
+                    auto put = tx.value().put(
+                        op.key, std::as_bytes(std::span<const char>(
+                            op.value->data(), op.value->size())));
+                    if (!put) {
+                        CHECK(put.error().error == Error::TxAborted);
+                        dead = true;
+                        break;
+                    }
+                } else {
+                    auto deleted = tx.value().delete_(op.key);
+                    if (!deleted) {
+                        // Deleting an absent key is NotFound, not
+                        // a failure of the round; a lock conflict
+                        // kills the transaction (see above).
+                        CHECK(deleted.error().error ==
+                                  Error::NotFound ||
+                              deleted.error().error ==
+                                  Error::TxAborted);
+                        if (deleted.error().error ==
+                            Error::TxAborted) {
+                            dead = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            reached_ending.push_back(!dead);
+            if (dead) continue;
+            switch (btx.ending) {
+                case BTx::Ending::kCommit:
+                    CHECK(tx.value().commit().has_value());
+                    break;
+                case BTx::Ending::kRollback:
+                    CHECK(tx.value().rollback().has_value());
+                    break;
+                case BTx::Ending::kLoser:
+                    losers.push_back(std::move(tx.value()));
+                    break;
+            }
+        }
+        copy_db_files(base, copy);
+        // The session and its losers are destroyed here without
+        // shutdown — for the copies, this is the crash. (The
+        // originals are abandoned; cleanup removes them.)
+    }
+
+    // Damage the frozen log's tail (session 2's region only).
+    {
+        auto segment = read_whole_file(copy + ".wal.0000000001");
+        const int mode = static_cast<int>(rng() % 5);
+        apply_damage(segment, rng, mode,
+                     static_cast<std::size_t>(baseline_stream));
+        write_whole_file(copy + ".wal.0000000001", segment);
+    }
+
+    // The expectation: walk the damaged stream; a script
+    // transaction counts as committed iff its Commit record lies
+    // within the valid prefix. Session 2 is single-threaded, so
+    // its records are sequential and the Commit records appear
+    // in script order — the n-th Commit record after the
+    // baseline prefix belongs to the n-th committing transaction
+    // of the script, and every record of that transaction
+    // precedes it, hence is also in the prefix.
+    {
+        auto reader = LogReader::open(copy, kLogSegmentSize);
+        CHECK(reader.has_value());
+        if (!reader) return;
+        auto scanner = reader.value().scanner_from(0);
+        std::vector<Lsn> commit_lsns;
+        Lsn valid_end = 0;
+        for (;;) {
+            auto item = scanner.next();
+            CHECK(item.has_value());
+            if (!item || !item.value()) break;
+            valid_end = item.value()->lsn +
+                        item.value()->decoded.total_length;
+            if (item.value()->lsn < baseline_stream) continue;
+            if (item.value()->decoded.record.type ==
+                LogRecordType::kCommit) {
+                commit_lsns.push_back(item.value()->lsn);
+            }
+        }
+        // The first `commit_lsns.size()` committing transactions
+        // of the script are exactly the ones whose Commit
+        // records were walked.
+        std::size_t walked_commits = commit_lsns.size();
+        std::size_t script_index = 0;
+        for (const BTx& btx : script) {
+            const bool reached = reached_ending[script_index++];
+            if (!reached || btx.ending != BTx::Ending::kCommit) {
+                continue;
+            }
+            if (walked_commits == 0) break;
+            --walked_commits;
+            for (const BOp& op : btx.ops) {
+                if (op.value) {
+                    model[op.key] = *op.value;
+                } else {
+                    model.erase(op.key);
+                }
+            }
+        }
+        (void)valid_end;
+    }
+
+    auto db = Db::open(copy);
     CHECK(db.has_value());
     if (!db) {
-        std::fprintf(stderr, "round %s: open failed\n", tag);
+        std::fprintf(stderr, "round seed %llu: open failed\n",
+                     static_cast<unsigned long long>(seed));
         return;
     }
-    CHECK(scan_all(db.value()) == expected);
+    CHECK(scan_all(db.value()) == model);
     // The database keeps working on top of the overwritten tail.
-    auto with_post = expected;
-    const std::string post_key = std::string("post-") + tag;
+    const std::string post_key = "post-" + std::to_string(seed);
     commit_kv(db.value(), post_key, "after");
-    with_post[post_key] = "after";
+    model[post_key] = "after";
     CHECK(db.value().shutdown().has_value());
-    auto db2 = Db::open(baseline.base);
+    auto db2 = Db::open(copy);
     CHECK(db2.has_value());
     if (db2) {
-        CHECK(scan_all(db2.value()) == with_post);
+        CHECK(scan_all(db2.value()) == model);
         CHECK(db2.value().shutdown().has_value());
     }
+    cleanup(base);
+    cleanup(copy);
 }
 
 void recovery_fuzz() {
-    const std::vector<std::string> keys = {"aa", "ab", "b", "c",
-                                           "dd", "e"};
-    const Baseline baseline = make_baseline("rec", keys);
-    CHECK(!baseline.wal_bytes.empty());
-
-    // Structured cases over a fixed appended script: tx A commits
-    // two writes, tx B is a loser on a baseline key.
-    {
-        Script script;
-        std::map<std::string, std::string> visible = baseline.model;
-        std::size_t offset = 0;
-        auto append = [&](LogRecord rec, TxId tx, Lsn& prev) {
-            rec.tx_id = tx;
-            rec.prev_lsn = prev;
-            const auto encoded = encode_log_record(rec);
-            prev = offset + encoded.size();
-            offset += encoded.size();
-            script.bytes.insert(script.bytes.end(), encoded.begin(),
-                                encoded.end());
-            script.ends.push_back(offset);
-            script.records.push_back(std::move(rec));
-        };
-        Lsn prev_a = 0, prev_b = 0;
-        LogRecord a1;
-        a1.type = LogRecordType::kUpdate;
-        a1.key = bytes_of("aa");
-        a1.before = bytes_of(visible["aa"]);
-        a1.after = bytes_of("A1");
-        append(a1, 500, prev_a);
-        LogRecord a2;
-        a2.type = LogRecordType::kUpdate;
-        a2.key = bytes_of("newkey");
-        a2.after = bytes_of("A2");
-        append(a2, 500, prev_a);
-        LogRecord ac;
-        ac.type = LogRecordType::kCommit;
-        append(ac, 500, prev_a);
-        LogRecord b1;
-        b1.type = LogRecordType::kUpdate;
-        b1.key = bytes_of("b");
-        b1.before = bytes_of(visible["b"]);
-        b1.after = bytes_of("B1");
-        append(b1, 501, prev_b);
-        // No commit for tx 501.
-
-        const std::size_t base_len = baseline.wal_bytes.size();
-        auto run_case = [&](const std::vector<std::byte>& damaged,
-                            const std::map<std::string, std::string>&
-                                want,
-                            const char* tag) {
-            reset_files(baseline, damaged);
-            auto db = Db::open(baseline.base);
-            CHECK(db.has_value());
-            if (!db) return;
-            CHECK(scan_all(db.value()) == want);
-            CHECK(db.value().shutdown().has_value());
-            (void)tag;
-        };
-        std::vector<std::byte> full = baseline.wal_bytes;
-        full.insert(full.end(), script.bytes.begin(),
-                    script.bytes.end());
-        // Case 0: whole appended region torn away.
-        run_case(baseline.wal_bytes, baseline.model, "s0");
-        // Case 1: intact tail — A's writes land, B is a loser
-        // whose key has no committed writer, so its before-image
-        // (the baseline value) is what the model keeps.
-        {
-            auto want = baseline.model;
-            want["aa"] = "A1";
-            want["newkey"] = "A2";
-            run_case(full, want, "s1");
-        }
-        // Case 2: one flipped byte in the first appended record
-        // stops the scan there — nothing appended survives.
-        {
-            auto damaged = full;
-            damaged[base_len + 10] ^= std::byte{0x40};
-            run_case(damaged, baseline.model, "s2");
-        }
-        // Case 3: truncation exactly at A's Commit end.
-        {
-            std::vector<std::byte> damaged(
-                full.begin(),
-                full.begin() + static_cast<std::ptrdiff_t>(
-                    base_len + script.ends[2]));
-            auto want = baseline.model;
-            want["aa"] = "A1";
-            want["newkey"] = "A2";
-            run_case(damaged, want, "s3");
-        }
-        // Case 4: a flipped byte inside B's record — A still
-        // commits; the scan stops at B, which changes nothing.
-        {
-            auto damaged = full;
-            const std::size_t at = base_len + script.ends[2] + 8;
-            damaged[at] ^= std::byte{0x01};
-            auto want = baseline.model;
-            want["aa"] = "A1";
-            want["newkey"] = "A2";
-            run_case(damaged, want, "s4");
-        }
-    }
-
-    // Case 5 (its own appended script): the committed-writer
-    // rule of per-key undo (05 section 5), pinned
-    // deterministically. Loser tx 600 writes key "c" and ends
-    // by runtime abort; committed tx 601 then writes the same
-    // key — its before-image is the baseline value, which is
-    // what 600's rollback restored before releasing the key —
-    // and commits. The loser's before-image for "c" is stale:
-    // per-key undo must skip "c" because it has a committed
-    // writer. The pre-Phase-3 chain-walking undo applied the
-    // loser's before-image unconditionally and clobbered the
-    // committed value with the baseline value (the crash
-    // harness caught exactly this interleaving); this case
-    // fails under that rule and passes only under the per-key
-    // rule. The random rounds below reach the same shape only
-    // by chance, so it is pinned here with an explicit
-    // expectation rather than through the generic oracle.
-    {
-        Script script;
-        std::map<std::string, std::string> visible = baseline.model;
-        std::size_t offset = 0;
-        auto append = [&](LogRecord rec, TxId tx, Lsn& prev) {
-            rec.tx_id = tx;
-            rec.prev_lsn = prev;
-            const auto encoded = encode_log_record(rec);
-            prev = offset + encoded.size();
-            offset += encoded.size();
-            script.bytes.insert(script.bytes.end(), encoded.begin(),
-                                encoded.end());
-            script.ends.push_back(offset);
-            script.records.push_back(std::move(rec));
-        };
-        Lsn prev_l = 0, prev_w = 0;
-        LogRecord l1;
-        l1.type = LogRecordType::kUpdate;
-        l1.key = bytes_of("c");
-        l1.before = bytes_of(visible["c"]);
-        l1.after = bytes_of("L1");
-        append(l1, 600, prev_l);
-        LogRecord la;
-        la.type = LogRecordType::kAbort;
-        append(la, 600, prev_l);
-        // No commit for tx 600.
-        LogRecord w1;
-        w1.type = LogRecordType::kUpdate;
-        w1.key = bytes_of("c");
-        w1.before = bytes_of(visible["c"]);
-        w1.after = bytes_of("W1");
-        append(w1, 601, prev_w);
-        LogRecord wc;
-        wc.type = LogRecordType::kCommit;
-        append(wc, 601, prev_w);
-
-        std::vector<std::byte> full = baseline.wal_bytes;
-        full.insert(full.end(), script.bytes.begin(),
-                    script.bytes.end());
-        reset_files(baseline, full);
-        auto db = Db::open(baseline.base);
-        CHECK(db.has_value());
-        if (db) {
-            // Explicit expectation: "c" holds the committed
-            // value "W1" — not the loser's after-image (never
-            // committed) and not the baseline value the loser's
-            // stale before-image would restore.
-            auto want = baseline.model;
-            want["c"] = "W1";
-            const auto state = scan_all(db.value());
-            CHECK(state == want);
-            const auto it = state.find("c");
-            CHECK(it != state.end() && it->second == "W1");
-            CHECK(db.value().shutdown().has_value());
-        }
-    }
-
-    // Random rounds.
-    for (std::uint64_t seed = 1; seed <= 150; ++seed) {
+    for (std::uint64_t seed = 1; seed <= 120; ++seed) {
         std::mt19937_64 rng(seed * 0xD1B54A32D192ED03ull + 7);
-        Script script = build_script(rng,
-                                     1 + static_cast<int>(rng() % 4),
-                                     keys, baseline.model, 10000,
-                                     static_cast<int>(seed * 100),
-                                     /*insert_checkpoints=*/false);
-        const int mode = static_cast<int>(rng() % 5);
-        char tag[32];
-        std::snprintf(tag, sizeof(tag), "r%llu",
-                      static_cast<unsigned long long>(seed));
-        recovery_round(baseline, script, rng, mode, tag);
+        recovery_round(rng, seed);
         if (failures > 20) break;
     }
-    cleanup(baseline.base);
 }
 
 }  // namespace

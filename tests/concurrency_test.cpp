@@ -60,6 +60,7 @@
 #include "wal/log_manager.hpp"
 #include "tree/tree.hpp"
 #include "tree_checker.hpp"
+#include "test_cleanup.hpp"
 
 namespace {
 
@@ -88,8 +89,7 @@ std::string scratch_path(const char* name) {
 }
 
 void cleanup(const std::string& base) {
-    ::unlink(base.c_str());
-    ::unlink((base + ".wal").c_str());
+    jomodb_test::remove_db_files(base);
 }
 
 // ------------------------------------------------------------------
@@ -942,20 +942,19 @@ int env_int(const char* name, int fallback) {
 void scenario_logmt() {
     const std::string base = scratch_path("logmt");
     cleanup(base);
-    auto db_file = File::open(base, O_RDWR | O_CREAT);
-    auto wal_file = File::open(base + ".wal", O_RDWR | O_CREAT);
-    CHECK(db_file.has_value() && wal_file.has_value());
-    if (!db_file || !wal_file) return;
-    DiskManager disk(std::move(db_file).value(),
-                     std::move(wal_file).value(), /*wal_end=*/0);
-    // A 512-byte buffer against 64-byte records: spills and claim
-    // writes are constant, and oversized records take the direct
-    // path. (Buffer size, thread counts and record counts can be
-    // overridden from the environment for soak runs; the defaults
-    // are the CTest configuration.)
+    // The segmented log manager (design-mvcc/03 section 5). The
+    // segment is sized so nothing rolls over: within one segment
+    // the stream is exactly the concatenation of the appended
+    // byte strings, which the read-back check at the end relies
+    // on. A 512-byte buffer against 64-byte records: spills and
+    // claim writes are constant, and oversized records take the
+    // direct path. (Buffer size, thread counts and record counts
+    // can be overridden from the environment for soak runs; the
+    // defaults are the CTest configuration.)
     const std::size_t buffer_capacity = static_cast<std::size_t>(
         env_int("JOMODB_LOGMT_BUFFER", 512));
-    LogManager log(disk, /*start_lsn=*/0, buffer_capacity);
+    LogManager log(base, /*segment_size=*/4 * 1024 * 1024, /*start_lsn=*/0,
+                   buffer_capacity);
 
     const int kAppenders = env_int("JOMODB_LOGMT_APPENDERS", 6);
     const int kFlushers = env_int("JOMODB_LOGMT_FLUSHERS", 2);
@@ -998,8 +997,8 @@ void scenario_logmt() {
             stderr,
             "logmt VIOLATION (%s) at sample %ld: flushed=%llu "
             "written=%llu next=%llu | immediate snapshot: "
-            "flushed=%llu written=%llu next=%llu buffer_base=%llu "
-            "write_in_flight=%d in_flight=[%llu,%llu) sticky=%d\n",
+            "flushed=%llu written=%llu next=%llu log_start=%llu "
+            "sticky=%d\n",
             sampler, sample_index,
             static_cast<unsigned long long>(f),
             static_cast<unsigned long long>(w),
@@ -1007,10 +1006,7 @@ void scenario_logmt() {
             static_cast<unsigned long long>(wm.flushed),
             static_cast<unsigned long long>(wm.written),
             static_cast<unsigned long long>(wm.next),
-            static_cast<unsigned long long>(wm.buffer_base),
-            wm.write_in_flight ? 1 : 0,
-            static_cast<unsigned long long>(wm.in_flight_begin),
-            static_cast<unsigned long long>(wm.in_flight_end),
+            static_cast<unsigned long long>(wm.log_start),
             log.sticky_error().has_value() ? 1 : 0);
     };
 
@@ -1026,21 +1022,6 @@ void scenario_logmt() {
             // single lock hold, so a violation it reports is
             // unambiguously a state the manager itself produced,
             // never a sampling artefact. Both must hold.
-            //
-            // History: this monitor once caught flushed > written
-            // (about 1 run in 40 under load). The snapshot taken
-            // inside report_violation showed the identical broken
-            // triple, proving the state real: a spill claim's
-            // completion assigned written_lsn_ = claim_end
-            // unconditionally, and a flush copy-write — which is
-            // outside the claim discipline and duplicates the
-            // claim's bytes — could already have advanced
-            // written_lsn_ past claim_end (and flushed_lsn_ with
-            // it) while the claim was in flight, so the late claim
-            // completion moved written_lsn_ backwards. The manager
-            // now advances written_lsn_ with a max at every site;
-            // tests/log_test.cpp's watermark_claim_flush_overlap
-            // is the unit-level regression test.
             const Lsn f = log.flushed_lsn();
             const Lsn w = log.written_lsn();
             const Lsn n = log.next_lsn();
@@ -1132,10 +1113,16 @@ void scenario_logmt() {
     }
     CHECK(tiles);
     CHECK(expect_lsn == total);
+    // No rollover happened, so the stream is segment 1's content:
+    // read it back from the segment file directly.
     std::vector<std::byte> actual(expected.size());
-    auto read = disk.wal_read_at(0, actual);
-    CHECK(read.has_value());
-    if (read) CHECK(actual == expected);
+    auto segment = File::open(base + ".wal.0000000001", O_RDONLY);
+    CHECK(segment.has_value());
+    if (segment) {
+        auto read = segment.value().read_at(0, actual);
+        CHECK(read.has_value());
+        if (read) CHECK(actual == expected);
+    }
     cleanup(base);
 }
 

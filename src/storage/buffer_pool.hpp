@@ -24,6 +24,17 @@ namespace jomodb {
 
 enum class LatchMode { kRead, kWrite };
 
+// Sentinel recLSN for a frame that carries no dirty-page-table
+// information: the page is clean, or it is dirty but no WAL
+// record for it has been appended yet (a freshly created page in
+// the window between the pool marking the frame dirty and the
+// transaction layer publishing it — see note_page_record). A
+// checkpoint's DPT snapshot skips such frames: the page's first
+// record, when it lands, is after the checkpoint's Begin record,
+// so analysis picks the page up from the scan instead (03
+// section 4.1).
+inline constexpr Lsn kNoRecLsn = ~Lsn{0};
+
 // The WAL-rule hook invoked before a dirty page is written back with
 // the page's LSN (04 section 5, step 1). Phase 1: DbInner injects a
 // no-op; Phase 3 wires it to the log manager's flush_up_to.
@@ -84,9 +95,56 @@ class BufferPool {
     // Write latch only — any other mode returns
     // Error::InvalidArgument.
     std::expected<PageGuard, ErrorState> new_page(PageId page_id, LatchMode mode);
+    // Like fetch, but the frame is filled from `image` instead of
+    // the disk: recovery's way of installing a PageImage record's
+    // content over a torn (checksum-failing) or missing page, the
+    // one case where fetch itself must fail (03 section 3.2). The
+    // frame is marked dirty; the caller stamps it. Write latch
+    // only, like new_page.
+    std::expected<PageGuard, ErrorState> load_image(PageId page_id,
+                                                    const PageImage& image);
     // Writes back every dirty frame (Db::close path, 04 section 5).
     // Attempts all frames; returns the first error encountered.
     std::expected<void, ErrorState> flush_all();
+
+    // Records that a WAL record at `lsn` now exists for
+    // `page_id` (design-mvcc/03 section 4.1's dirty page table).
+    // The logging sink calls this immediately after appending
+    // each record for a page it is modifying, while the page's
+    // guard is still held: if the frame was clean, this append is
+    // the page's first record since it was last known clean, so
+    // the frame becomes dirty with recLSN = `lsn`; if the frame
+    // was already dirty, the recLSN stands (only the FIRST record
+    // since clean counts — that is what makes the checkpoint's
+    // DPT snapshot agree with the recLSN analysis derives from
+    // its scan, 04 section 4.2). Marking the frame dirty here,
+    // rather than waiting for the guard's unpin, closes the
+    // window in which a page has records in the log but is not
+    // yet in the DPT — a checkpoint snapshotting in that window
+    // would publish a redo point past records whose page it never
+    // flushed. A page that is not resident cannot have a record
+    // appended for it (the sink holds its guard), so a lookup
+    // miss is a no-op.
+    void note_page_record(PageId page_id, Lsn lsn);
+    // The dirty page table snapshot of 03 section 4.1, step 2:
+    // (page ID, recLSN) for every resident dirty page that has a
+    // recLSN, sorted by page ID so checkpoint records are
+    // deterministic. Taken under the pool mutex, as the design
+    // prescribes ("under the transaction / buffer-pool
+    // bookkeeping mutex").
+    std::vector<std::pair<PageId, Lsn>> snapshot_dirty_pages() const;
+    // Writes back the listed pages that are still resident and
+    // dirty (the checkpoint protocol's step 3: exactly the DPT
+    // snapshot's pages). A listed page that is no longer resident
+    // was written back by its eviction; one that is resident but
+    // clean was written back since the snapshot; one being loaded
+    // or evicted has its write-back owned by the fetch in
+    // progress — all three are already durable or on their way,
+    // and the snapshot's recLSN keeps their records reachable for
+    // redo regardless, so skipping them cannot lose data.
+    // Attempts every listed page; returns the first error.
+    std::expected<void, ErrorState> flush_pages(
+        const std::vector<PageId>& page_ids);
 
   private:
     friend class PageGuard;
@@ -96,6 +154,12 @@ class BufferPool {
         std::optional<PageId> page_id;  // nullopt when the frame is empty
         std::uint32_t pin_count = 0;
         bool dirty = false;
+        // The page's recLSN for the dirty page table (03 section
+        // 4.1): the LSN of the first WAL record for this page
+        // since it was last known clean. Set by note_page_record
+        // on the clean-to-dirty transition; kNoRecLsn while the
+        // page is clean or still awaiting its first record.
+        Lsn rec_lsn = kNoRecLsn;
         bool ref_bit = false;    // Clock reference bit
         bool loading = false;    // a disk load into this frame is in progress
         bool evicting = false;   // the old page is being written back for reuse
@@ -108,7 +172,12 @@ class BufferPool {
         PageImage image{};
     };
 
-    std::expected<PageGuard, ErrorState> get_frame(PageId page_id, LatchMode mode, bool create);
+    // How a miss fills the frame: from disk (fetch), with zeros
+    // (new_page), or from a caller-supplied image (load_image).
+    enum class FillSource { kDisk, kZeros, kImage };
+    std::expected<PageGuard, ErrorState> get_frame(PageId page_id, LatchMode mode,
+                                                   FillSource fill,
+                                                   const PageImage* image);
     // Clock sweep (04 section 4). Precondition: mutex_ held.
     std::optional<std::size_t> pick_victim_locked();
     // Writes the frame's current page back: WAL hook, seal checksum,

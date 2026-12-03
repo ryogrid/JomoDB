@@ -1,6 +1,8 @@
 // Phase 1 unit tests: the RAII File class and the disk manager's
-// page I/O and raw WAL append/flush primitives. Plain main() +
-// checks, standard library only.
+// page I/O. (The disk manager's raw WAL primitives are gone: the
+// WAL lives in its own segment files under the log manager,
+// design-mvcc/03 section 5.) Plain main() + checks, standard
+// library only.
 
 #include <cstdio>
 #include <cstring>
@@ -12,6 +14,7 @@
 
 #include "storage/disk_manager.hpp"
 #include "storage/file.hpp"
+#include "test_cleanup.hpp"
 
 namespace {
 
@@ -34,8 +37,7 @@ std::string scratch_path(const char* name) {
 }
 
 void cleanup(const std::string& base) {
-    ::unlink(base.c_str());
-    ::unlink((base + ".wal").c_str());
+    jomodb_test::remove_db_files(base);
 }
 
 void file_basics() {
@@ -68,15 +70,13 @@ void file_basics() {
     ::unlink(path.c_str());
 }
 
-void disk_manager_pages_and_wal() {
+void disk_manager_pages() {
     const std::string base = scratch_path("dm");
     cleanup(base);
     auto db_file = File::open(base, O_RDWR | O_CREAT | O_TRUNC);
-    auto wal_file = File::open(base + ".wal", O_RDWR | O_CREAT | O_TRUNC);
-    CHECK(db_file.has_value() && wal_file.has_value());
-    if (!db_file || !wal_file) return;
-    DiskManager disk(std::move(db_file).value(),
-                     std::move(wal_file).value(), /*wal_end=*/0);
+    CHECK(db_file.has_value());
+    if (!db_file) return;
+    DiskManager disk(std::move(db_file).value());
 
     // Page write/read round-trip at page granularity.
     PageImage image{};
@@ -88,27 +88,6 @@ void disk_manager_pages_and_wal() {
     CHECK(disk.read_page(3, back).has_value());
     CHECK(back == image);
     CHECK(disk.sync_db().has_value());
-
-    // Raw WAL appends land at successive offsets (the future LSNs)
-    // and are readable back at those offsets.
-    const std::string rec1 = "first-record";
-    const std::string rec2 = "second";
-    auto off1 = disk.wal_append(std::as_bytes(std::span(rec1)));
-    CHECK(off1.has_value() && off1.value() == 0);
-    auto off2 = disk.wal_append(std::as_bytes(std::span(rec2)));
-    CHECK(off2.has_value() && off2.value() == rec1.size());
-    CHECK(disk.wal_size() == rec1.size() + rec2.size());
-    CHECK(disk.wal_flush().has_value());
-
-    auto wal_check = File::open(base + ".wal", O_RDONLY);
-    CHECK(wal_check.has_value());
-    if (wal_check) {
-        std::vector<std::byte> buf(rec1.size() + rec2.size());
-        CHECK(wal_check.value().read_at(0, buf).has_value());
-        CHECK(std::memcmp(buf.data(), rec1.data(), rec1.size()) == 0);
-        CHECK(std::memcmp(buf.data() + rec1.size(), rec2.data(),
-                           rec2.size()) == 0);
-    }
     disk.close_files();
     cleanup(base);
 }
@@ -117,7 +96,7 @@ void disk_manager_pages_and_wal() {
 
 int main() {
     file_basics();
-    disk_manager_pages_and_wal();
+    disk_manager_pages();
 
     if (failures != 0) {
         std::fprintf(stderr, "disk_test: %d check(s) failed\n", failures);

@@ -307,15 +307,29 @@ class Repl {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: jomodb-cli <dbfile>\n");
+    // jomodb-cli [--config <file>] <dbfile>
+    // --config names the configuration file the open reads
+    // (00-overview.md section 4.2); without it, the open
+    // discovers `<dbfile>.conf` next to the database, or falls
+    // back to the compiled-in defaults.
+    std::string config_path;
+    std::string path;
+    if (argc == 2) {
+        path = argv[1];
+    } else if (argc == 4 && std::string_view(argv[1]) == "--config") {
+        config_path = argv[2];
+        path = argv[3];
+    } else {
+        std::fprintf(stderr,
+                     "usage: jomodb-cli [--config <file>] <dbfile>\n");
         return 1;
     }
-    const std::string path = argv[1];
     // Db::open creates the database iff the file does not exist
     // (07 section 1), so existence beforehand decides the banner.
     const bool existed = std::filesystem::exists(path);
-    auto db = Db::open(path);
+    Options options;
+    options.config_path = config_path;
+    auto db = Db::open_with_options(path, options);
     if (!db) {
         std::fprintf(stderr, "jomodb-cli: cannot open '%s': [%s] %s\n",
                      path.c_str(), to_string(db.error().error),

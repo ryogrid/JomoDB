@@ -19,6 +19,8 @@
 #include "core/db_inner.hpp"
 #include "tree/tree.hpp"
 #include "tree_checker.hpp"
+#include "test_cleanup.hpp"
+#include "tree/page_change_sink.hpp"
 
 namespace {
 
@@ -45,8 +47,7 @@ std::string scratch_path(const char* name) {
 }
 
 void cleanup(const std::string& base) {
-    ::unlink(base.c_str());
-    ::unlink((base + ".wal").c_str());
+    jomodb_test::remove_db_files(base);
 }
 
 std::vector<std::byte> bytes_of(const std::string& s) {
@@ -94,6 +95,34 @@ struct Fixture {
     }
 };
 
+
+// A no-WAL PageChangeSink for this suite: the tree's structural
+// behaviour is what is under test, not logging, so the sink just
+// stamps each modified page with the next value of a counter and
+// marks it dirty — the shape of the transaction layer's sink
+// minus the log appends.
+class StampSink final : public PageChangeSink {
+  public:
+    std::expected<void, ErrorState> data_page_changed(
+        PageGuard& guard, const PageImage&) override {
+        return stamp(guard);
+    }
+    std::expected<void, ErrorState> structural_page_changed(
+        PageGuard& guard, const PageImage&) override {
+        return stamp(guard);
+    }
+    std::expected<void, ErrorState> page_created(PageGuard& guard) override {
+        return stamp(guard);
+    }
+
+  private:
+    std::expected<void, ErrorState> stamp(PageGuard& guard) {
+        TreePage(guard.bytes()).set_page_lsn(++counter_);
+        guard.mark_dirty();
+        return {};
+    }
+    Lsn counter_ = 0;
+};
 
 void check_tree(DbInner& inner, const char* where) {
     InvariantChecker checker(inner);
@@ -151,48 +180,49 @@ void check_full(Tree& tree, const Model& model) {
 void single_leaf_crud_and_validation() {
     Fixture f = Fixture::create("crud", 16);
     Tree tree(*f.inner);
+    StampSink sink;
     Model model;
 
     check_get(tree, model, "a");
-    auto missing_erase = tree.erase("a");
+    auto missing_erase = tree.erase("a", sink);
     CHECK(!missing_erase.has_value());
     CHECK(missing_erase.error().error == Error::NotFound);
 
-    CHECK(tree.put("a", bytes_of("1")).has_value());
+    CHECK(tree.put("a", bytes_of("1"), sink).has_value());
     model["a"] = bytes_of("1");
-    CHECK(tree.put("b", bytes_of("")).has_value());  // empty value
+    CHECK(tree.put("b", bytes_of(""), sink).has_value());  // empty value
     model["b"] = {};
     check_get(tree, model, "a");
     check_get(tree, model, "b");
 
-    CHECK(tree.put("a", bytes_of("22")).has_value());  // overwrite
+    CHECK(tree.put("a", bytes_of("22"), sink).has_value());  // overwrite
     model["a"] = bytes_of("22");
     check_get(tree, model, "a");
 
-    CHECK(tree.erase("a").has_value());
+    CHECK(tree.erase("a", sink).has_value());
     model.erase("a");
     check_get(tree, model, "a");
-    auto again = tree.erase("a");
+    auto again = tree.erase("a", sink);
     CHECK(!again.has_value());
     CHECK(again.error().error == Error::NotFound);
 
     // Validation (07): empty key, oversized key, malformed UTF-8,
     // oversized value.
-    auto empty_key = tree.put("", bytes_of("v"));
+    auto empty_key = tree.put("", bytes_of("v"), sink);
     CHECK(!empty_key.has_value());
     CHECK(empty_key.error().error == Error::InvalidArgument);
     auto empty_get = tree.get("");
     CHECK(!empty_get.has_value());
     CHECK(empty_get.error().error == Error::InvalidArgument);
     const std::string big_key(1025, 'k');
-    auto too_big = tree.put(big_key, bytes_of("v"));
+    auto too_big = tree.put(big_key, bytes_of("v"), sink);
     CHECK(!too_big.has_value());
     CHECK(too_big.error().error == Error::KeyTooLarge);
     const std::string bad_utf8("\xff\xfe", 2);
-    auto bad = tree.put(bad_utf8, bytes_of("v"));
+    auto bad = tree.put(bad_utf8, bytes_of("v"), sink);
     CHECK(!bad.has_value());
     CHECK(bad.error().error == Error::InvalidArgument);
-    auto too_large_value = tree.put("ok", pattern_value(4026, 1));
+    auto too_large_value = tree.put("ok", pattern_value(4026, 1), sink);
     CHECK(!too_large_value.has_value());
     CHECK(too_large_value.error().error == Error::ValueTooLarge);
     auto bad_scan = tree.scan_range("", bad_utf8);
@@ -207,16 +237,17 @@ void single_leaf_crud_and_validation() {
 void leaf_split_and_root_install() {
     Fixture f = Fixture::create("split", 8);
     Tree tree(*f.inner);
+    StampSink sink;
     Model model;
     char buf[16];
     for (int i = 0; i < 200; ++i) {
         std::snprintf(buf, sizeof(buf), "k%03d", i);
         auto v = pattern_value(64, static_cast<unsigned>(i));
-        CHECK(tree.put(buf, v).has_value());
+        CHECK(tree.put(buf, v, sink).has_value());
         model[buf] = v;
     }
     // The root must have been replaced by an internal node.
-    CHECK(f.inner->root_page_id() != 1);
+    CHECK(f.inner->root_page_id() != 2);
     PageImage img;
     CHECK(fetch_copy(*f.inner, f.inner->root_page_id(), img));
     CHECK(TreePage(img).type() == PageType::kInternal);
@@ -240,12 +271,13 @@ void leaf_split_and_root_install() {
 void three_level_growth() {
     Fixture f = Fixture::create("height", 8);
     Tree tree(*f.inner);
+    StampSink sink;
     Model model;
     char buf[16];
     for (int i = 0; i < 5000; ++i) {
         std::snprintf(buf, sizeof(buf), "n%05d", i);
         auto v = pattern_value(200, static_cast<unsigned>(i));
-        CHECK(tree.put(buf, v).has_value());
+        CHECK(tree.put(buf, v, sink).has_value());
         model[buf] = v;
     }
     PageImage img;
@@ -270,7 +302,7 @@ void three_level_growth() {
     for (int idx : order) {
         std::snprintf(buf, sizeof(buf), "s%05d", idx);
         auto v = pattern_value(300, static_cast<unsigned>(idx));
-        CHECK(tree2.put(buf, v).has_value());
+        CHECK(tree2.put(buf, v, sink).has_value());
         model2[buf] = v;
     }
     CHECK(fetch_copy(*g.inner, g.inner->root_page_id(), img));
@@ -283,19 +315,20 @@ void three_level_growth() {
 void erase_empties_leaf_no_merge() {
     Fixture f = Fixture::create("erase", 8);
     Tree tree(*f.inner);
+    StampSink sink;
     Model model;
     char buf[16];
     for (int i = 0; i < 60; ++i) {
         std::snprintf(buf, sizeof(buf), "a%02d", i);
         auto v = pattern_value(300, static_cast<unsigned>(i));
-        CHECK(tree.put(buf, v).has_value());
+        CHECK(tree.put(buf, v, sink).has_value());
         model[buf] = v;
     }
     // Erase a contiguous run long enough to empty at least one
     // whole leaf (a leaf here holds ~13 entries).
     for (int i = 10; i < 50; ++i) {
         std::snprintf(buf, sizeof(buf), "a%02d", i);
-        CHECK(tree.erase(buf).has_value());
+        CHECK(tree.erase(buf, sink).has_value());
         model.erase(buf);
     }
     check_tree(*f.inner, "erase");
@@ -328,23 +361,24 @@ void erase_empties_leaf_no_merge() {
 void boundary_sizes() {
     Fixture f = Fixture::create("bounds", 8);
     Tree tree(*f.inner);
+    StampSink sink;
     Model model;
 
     const std::string key1024(1024, 'K');
     const auto v1978 = pattern_value(1978, 3);
-    CHECK(tree.put(key1024, v1978).has_value());  // guaranteed limit
+    CHECK(tree.put(key1024, v1978, sink).has_value());  // guaranteed limit
     model[key1024] = v1978;
 
     const auto v4025 = pattern_value(4025, 4);
-    CHECK(tree.put("x", v4025).has_value());  // per-op limit, HK = 0
+    CHECK(tree.put("x", v4025, sink).has_value());  // per-op limit, HK = 0
     model["x"] = v4025;
 
     const std::string key1024b(1024, 'L');
     const auto v1979 = pattern_value(1979, 5);
-    CHECK(tree.put(key1024b, v1979).has_value());  // fits per-op here
+    CHECK(tree.put(key1024b, v1979, sink).has_value());  // fits per-op here
     model[key1024b] = v1979;
 
-    auto too_big = tree.put("y", pattern_value(4026, 6));
+    auto too_big = tree.put("y", pattern_value(4026, 6), sink);
     CHECK(!too_big.has_value());
     CHECK(too_big.error().error == Error::ValueTooLarge);
 
@@ -353,7 +387,7 @@ void boundary_sizes() {
     for (int i = 0; i < 300; ++i) {
         std::snprintf(buf, sizeof(buf), "m%03d", i);
         auto v = pattern_value(100, static_cast<unsigned>(i));
-        CHECK(tree.put(buf, v).has_value());
+        CHECK(tree.put(buf, v, sink).has_value());
         model[buf] = v;
     }
     check_tree(*f.inner, "bounds");
@@ -369,14 +403,14 @@ void boundary_sizes() {
     for (int i = 0; i < 19; ++i) {
         std::snprintf(buf, sizeof(buf), "o%02d", i);
         auto v = pattern_value(200, static_cast<unsigned>(i));
-        CHECK(tree2.put(buf, v).has_value());
+        CHECK(tree2.put(buf, v, sink).has_value());
         model2[buf] = v;
     }
-    CHECK(g.inner->root_page_id() == 1);  // still a single leaf
+    CHECK(g.inner->root_page_id() == 2);  // still a single leaf
     const auto big = pattern_value(1978, 9);
-    CHECK(tree2.put("o00", big).has_value());
+    CHECK(tree2.put("o00", big, sink).has_value());
     model2["o00"] = big;
-    CHECK(g.inner->root_page_id() != 1);  // the overwrite split it
+    CHECK(g.inner->root_page_id() != 2);  // the overwrite split it
     check_tree(*g.inner, "bounds2");
     check_full(tree2, model2);
     g.dispose();
@@ -402,10 +436,11 @@ std::string padded_key(char first, std::size_t len) {
 void internal_split_byte_boundary() {
     Fixture f = Fixture::create("ibound", 64);
     Tree tree(*f.inner);
+    StampSink sink;
     Model model;
     const auto put_big = [&](const std::string& k, unsigned seed) {
         const auto v = pattern_value(1978, seed);
-        CHECK(tree.put(k, v).has_value());
+        CHECK(tree.put(k, v, sink).has_value());
         model[k] = v;
     };
     // Each 1,024-byte key with a 1,978-byte value fills its leaf
@@ -446,20 +481,21 @@ void internal_split_byte_boundary() {
 void leaf_split_chain_fallback() {
     Fixture f = Fixture::create("chain", 16);
     Tree tree(*f.inner);
+    StampSink sink;
     Model model;
     const auto vc = bytes_of("");
-    CHECK(tree.put("a", vc).has_value());
+    CHECK(tree.put("a", vc, sink).has_value());
     model["a"] = vc;
     const std::string ka = padded_key('b', 1024);
     const auto va = pattern_value(1978, 11);
-    CHECK(tree.put(ka, va).has_value());
+    CHECK(tree.put(ka, va, sink).has_value());
     model[ka] = va;
-    CHECK(f.inner->page_count() == 2);  // both cells in the root leaf
+    CHECK(f.inner->page_count() == 3);  // both cells in the root leaf
     const std::string kb = padded_key('c', 1024);
     const auto vb = pattern_value(1978, 12);
-    CHECK(tree.put(kb, vb).has_value());
+    CHECK(tree.put(kb, vb, sink).has_value());
     model[kb] = vb;
-    CHECK(f.inner->page_count() == 5);  // the chain made 3 leaves
+    CHECK(f.inner->page_count() == 6);  // the chain made 3 leaves
     check_tree(*f.inner, "chain");
     check_full(tree, model);
     f.dispose();
@@ -480,18 +516,19 @@ void leaf_split_chain_fallback() {
 void split_value_too_large() {
     Fixture f = Fixture::create("toolarge", 16);
     Tree tree(*f.inner);
+    StampSink sink;
     Model model;
     for (int i = 0; i < 30; ++i) {
         const std::string k =
             "a" + std::to_string(1000 + i) + std::string(27, 'x');
         const auto v = pattern_value(30, static_cast<unsigned>(i));
-        CHECK(tree.put(k, v).has_value());
+        CHECK(tree.put(k, v, sink).has_value());
         model[k] = v;
     }
     const auto vn = bytes_of("");
-    CHECK(tree.put("n", vn).has_value());
+    CHECK(tree.put("n", vn, sink).has_value());
     model["n"] = vn;
-    auto r = tree.put("m", pattern_value(4025, 7));
+    auto r = tree.put("m", pattern_value(4025, 7), sink);
     CHECK(!r.has_value());
     CHECK(r.error().error == Error::ValueTooLarge);
     check_tree(*f.inner, "toolarge");
@@ -537,6 +574,7 @@ std::vector<std::byte> random_value(std::mt19937_64& rng) {
 void random_model_test(std::uint64_t seed) {
     Fixture f = Fixture::create("random", 4);  // tiny pool: evictions
     Tree tree(*f.inner);
+    StampSink sink;
     Model model;
     std::mt19937_64 rng(seed);
 
@@ -546,14 +584,14 @@ void random_model_test(std::uint64_t seed) {
         if (roll < 45) {
             const std::string key = random_key(rng);
             const auto value = random_value(rng);
-            auto r = tree.put(key, value);
+            auto r = tree.put(key, value, sink);
             CHECK(r.has_value());
             if (r) model[key] = value;
         } else if (roll < 65) {
             check_get(tree, model, random_key(rng));
         } else if (roll < 80) {
             const std::string key = random_key(rng);
-            auto r = tree.erase(key);
+            auto r = tree.erase(key, sink);
             const bool existed = model.erase(key) > 0;
             CHECK(r.has_value() == existed);
             if (!r) CHECK(r.error().error == Error::NotFound);

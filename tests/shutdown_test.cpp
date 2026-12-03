@@ -1,22 +1,22 @@
-// Graceful shutdown (Db::shutdown) and the CHECKPOINT WAL
-// record, added during Phase 6 at the owner's request. What is
-// pinned here, at the public API level except where the WAL
-// itself is the subject:
+// Graceful shutdown (Db::shutdown) and the shutdown checkpoint
+// (design-mvcc/03 section 4), added during Phase 6 at the
+// owner's request and migrated to the ARIES log with Phase 1.
+// What is pinned here, at the public API level except where the
+// WAL itself is the subject:
 //
 //   - shutdown aborts a still-active transaction: its writes are
 //     absent after reopen, previously committed data is intact,
 //     and its handle answers Error::DbClosed to everything.
 //   - shutdown makes the DB file sufficient on its own: after a
-//     successful shutdown, the test empties the WAL file
-//     and the reopened database must still hold the full
-//     committed state. Emptying the WAL is a test-harness action
-//     on a CLOSED database, not a system operation: the
-//     never-truncate invariant of 05 binds the implementation,
-//     and the property under test is exactly the guarantee
-//     07 section 1 makes for shutdown — the DB file, durable and
-//     complete, no longer needs the log. (It also discards the
-//     transaction-ID history the WAL carries; harmless here
-//     because nothing else survives to be confused by it.)
+//     successful shutdown, the test empties the WAL (an empty
+//     segment 1 replaces the real one) and the reopened database
+//     must still hold the full committed state — the meta page's
+//     clean-shutdown certificate (03 section 6.3) is what the
+//     reopen verifies. Emptying the WAL is a test-harness action
+//     on a CLOSED database, not a system operation: the property
+//     under test is exactly the guarantee 07 section 1 makes for
+//     shutdown — the DB file, durable and complete, no longer
+//     needs the log.
 //   - begin() after shutdown fails with Error::DbClosed, and a
 //     successful shutdown is idempotent (D17: shutdown is the
 //     only public termination — it releases the files itself,
@@ -26,16 +26,19 @@
 //     (shutdown_releases_file_descriptors, Linux only).
 //   - a poisoned Db (sticky WAL I/O error) gets an honest
 //     Error::Io from shutdown, never a claimed success.
-//   - the CHECKPOINT record is really in the WAL after shutdown
-//     — verified by walking the file with the project's own
-//     codec and analysis path, not by trusting the return value
-//     — with payload == its own LSN == the recovery point; and
-//     work committed after a checkpoint survives a crash state
-//     (file copies taken mid-session) with the record mid-log.
+//   - the checkpoint is really in the WAL after shutdown — a
+//     Begin/EndCheckpoint pair closing the log, the EndCheckpoint
+//     named by the meta page with the clean-shutdown flag set —
+//     verified by walking the segment with the project's own
+//     codec and analysis path, not by trusting the return value;
+//     and work committed after a checkpoint survives a crash
+//     state (file copies taken mid-session) with the checkpoint
+//     mid-log.
 
 #include <cstdio>
 #include <csignal>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <utility>
@@ -48,8 +51,11 @@
 
 #include "storage/file.hpp"
 #include "jomodb/jomodb.hpp"
+#include "storage/meta_page.hpp"
+#include "wal/log_manager.hpp"
 #include "wal/log_record.hpp"
 #include "recovery/recovery.hpp"
+#include "test_cleanup.hpp"
 
 namespace {
 
@@ -85,8 +91,7 @@ std::string scratch_path(const char* name) {
 }
 
 void cleanup(const std::string& base) {
-    ::unlink(base.c_str());
-    ::unlink((base + ".wal").c_str());
+    jomodb_test::remove_db_files(base);
 }
 
 std::span<const std::byte> bytes_of(std::string_view s) {
@@ -161,13 +166,68 @@ std::vector<std::byte> read_whole_file(const std::string& path) {
 }
 
 long wal_file_size(const std::string& base) {
-    auto file = File::open(base + ".wal", O_RDONLY);
+    // These scenarios' logs fit in segment 1, whose file size is
+    // the stream size.
+    auto file = File::open(base + ".wal.0000000001", O_RDONLY);
     CHECK(file.has_value());
     if (!file) return -1;
     auto size = file.value().size();
     CHECK(size.has_value());
     file.value().close();
     return size ? static_cast<long>(size.value()) : -1;
+}
+
+// The segment files of `base`, in index order.
+std::vector<std::string> segment_files(const std::string& base) {
+    std::vector<std::string> out;
+    for (int i = 1;; ++i) {
+        char suffix[32];
+        std::snprintf(suffix, sizeof suffix, ".wal.%010d", i);
+        const std::string path = base + suffix;
+        if (::access(path.c_str(), F_OK) != 0) break;
+        out.push_back(path);
+    }
+    return out;
+}
+
+// Copies a whole database (DB file + every segment) to `copy`,
+// byte for byte — the frozen crash state of the checkpoint
+// scenario.
+void copy_db_files(const std::string& base, const std::string& copy) {
+    write_whole_file(copy, read_whole_file(base));
+    int i = 1;
+    for (const std::string& segment : segment_files(base)) {
+        char suffix[32];
+        std::snprintf(suffix, sizeof suffix, ".wal.%010d", i++);
+        write_whole_file(copy + suffix, read_whole_file(segment));
+    }
+}
+
+// Empties the WAL of a CLOSED database: every segment removed,
+// an empty segment 1 left in its place so the file pair still
+// exists for Db::open.
+void empty_wal(const std::string& base) {
+    for (const std::string& segment : segment_files(base)) {
+        ::unlink(segment.c_str());
+    }
+    write_whole_file(base + ".wal.0000000001", {});
+}
+
+// The meta state an open would load (both copies read raw).
+MetaPage read_meta(const std::string& db_path) {
+    auto read_copy = [&](PageId id) {
+        auto file = File::open(db_path, O_RDONLY);
+        PageImage image{};
+        if (file) {
+            auto read = file.value().read_at(id * kPageSize, image);
+            (void)read;
+            file.value().close();
+        }
+        return image;
+    };
+    return select_meta_page(read_copy(kMetaCopyAPageId),
+                            read_copy(kMetaCopyBPageId))
+        .meta;
 }
 
 // Walks a WAL image with the project's own codec; returns the
@@ -250,7 +310,7 @@ void shutdown_flushes_db_file() {
         model = {{"a", "1b"}, {"c", "3"}};
         CHECK(db.value().shutdown().has_value());
     }
-    write_whole_file(base + ".wal", {});
+    empty_wal(base);
     auto db = Db::open(base);
     CHECK(db.has_value());
     if (!db) return;
@@ -362,10 +422,13 @@ void tx_handles_after_shutdown() {
 }
 
 // ----------------------------------------------------------------
-// The CHECKPOINT record is physically in the WAL after
-// shutdown, in the project's own codec/analysis view: exactly
-// one, last in the file, payload == its own LSN (the recovery
-// point), no transaction, no chain.
+// The shutdown checkpoint is physically in the WAL: a
+// Begin/EndCheckpoint pair closes the log (after the creation
+// checkpoint pair at its head), the EndCheckpoint is the last
+// record, and the meta page names it with the clean-shutdown
+// flag set — verified by walking the segment with the project's
+// own codec and running its analysis path, not by trusting the
+// shutdown return value.
 // ----------------------------------------------------------------
 void checkpoint_record_in_wal() {
     const std::string base = scratch_path("ckpt");
@@ -378,39 +441,49 @@ void checkpoint_record_in_wal() {
         commit_kv(db.value(), "b", "2");
         CHECK(db.value().shutdown().has_value());
     }
-    const auto wal = read_whole_file(base + ".wal");
+    const auto wal = read_whole_file(base + ".wal.0000000001");
     CHECK(!wal.empty());
     const auto records = walk_wal_image(wal);
-    int checkpoints = 0;
-    std::uint64_t checkpoint_offset = 0;
+    CHECK(records.size() >= 2);
+    int end_checkpoints = 0;
     for (const auto& [offset, decoded] : records) {
-        if (decoded.record.type != LogRecordType::kCheckpoint) {
-            continue;
+        if (decoded.record.type == LogRecordType::kEndCheckpoint) {
+            ++end_checkpoints;
         }
-        ++checkpoints;
-        checkpoint_offset = offset;
-        CHECK(decoded.record.tx_id == 0);
-        CHECK(decoded.record.prev_lsn == 0);
-        CHECK(decoded.record.checkpoint_lsn == offset);
-        CHECK(offset + decoded.total_length == wal.size());
     }
-    CHECK(checkpoints == 1);
-    // The project's own analysis path accepts the WAL unchanged:
-    // the record enters neither the committed nor the loser set,
-    // and analysis reports it as the replay start (D18).
-    auto file = File::open(base + ".wal", O_RDONLY);
-    CHECK(file.has_value());
-    if (file) {
-        auto analysis = analyze_wal(file.value(), wal.size());
+    CHECK(end_checkpoints == 2);  // creation + shutdown
+    const auto& [last_offset, last] = records.back();
+    CHECK(last.record.type == LogRecordType::kEndCheckpoint);
+    CHECK(last.record.tx_id == 0);
+    CHECK(last.record.prev_lsn == 0);
+    CHECK(last_offset + last.total_length == wal.size());
+    // The record before it is its BeginCheckpoint.
+    const auto& [begin_offset, begin] = records[records.size() - 2];
+    CHECK(begin.record.type == LogRecordType::kBeginCheckpoint);
+    CHECK(last.record.begin_checkpoint_lsn == begin_offset);
+    CHECK(last.record.redo_start_lsn == last_offset);
+    CHECK(last.record.att.empty());
+    CHECK(last.record.dpt.empty());
+    // The meta page names this EndCheckpoint and carries the
+    // clean-shutdown certificate.
+    const MetaPage meta = read_meta(base);
+    CHECK(meta.last_checkpoint_lsn == last_offset);
+    CHECK(meta.clean_shutdown);
+    CHECK(meta.log_end_at_shutdown == wal.size());
+    // The project's own analysis accepts the log unchanged and
+    // takes the fast path: nothing to redo or undo.
+    auto reader = LogReader::open(base, kLogSegmentSize);
+    CHECK(reader.has_value());
+    if (reader) {
+        auto analysis = analyze_log(reader.value(), meta);
         CHECK(analysis.has_value());
         if (analysis) {
             CHECK(analysis.value().valid_log_end == wal.size());
-            CHECK(analysis.value().committed.size() == 2);
-            CHECK(analysis.value().losers.empty());
-            CHECK(analysis.value().last_checkpoint_lsn ==
-                  checkpoint_offset);
+            CHECK(analysis.value().att.empty());
+            CHECK(analysis.value().last_checkpoint_end_lsn ==
+                  last_offset);
+            CHECK(analysis.value().fast_path);
         }
-        file.value().close();
     }
     cleanup(base);
 }
@@ -448,18 +521,17 @@ void checkpoint_then_more_work_survives_crash_state() {
         // WAL complete through the last commit, DB file possibly
         // behind. Closing the original afterwards does not touch
         // the copies.
-        write_whole_file(copy, read_whole_file(base));
-        write_whole_file(copy + ".wal", read_whole_file(base + ".wal"));
+        copy_db_files(base, copy);
         CHECK(db.value().shutdown().has_value());
     }
-    // The checkpoint is mid-log in the copied WAL: records
-    // follow it.
-    const auto copy_wal = read_whole_file(copy + ".wal");
+    // The shutdown checkpoint is mid-log in the copied WAL:
+    // records follow it.
+    const auto copy_wal = read_whole_file(copy + ".wal.0000000001");
     const auto records = walk_wal_image(copy_wal);
     CHECK(!records.empty());
     bool checkpoint_mid_log = false;
     for (const auto& [offset, decoded] : records) {
-        if (decoded.record.type == LogRecordType::kCheckpoint &&
+        if (decoded.record.type == LogRecordType::kEndCheckpoint &&
             offset + decoded.total_length <
                 static_cast<std::uint64_t>(copy_wal.size())) {
             checkpoint_mid_log = true;

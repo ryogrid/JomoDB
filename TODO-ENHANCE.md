@@ -78,12 +78,12 @@ instruction — its first incarnation pointed at the openrouter-lene line).
 
 ## Phase 1 — WAL and recovery (ARIES)
 
-- [ ] WAL record set per D4 (incl. FPI and checkpoint records)
-- [ ] Meta page: format, update points, double-write/torn-write safety
-- [ ] Checkpoint implementation with FPI; log truncation after checkpoint
-- [ ] ARIES recovery per D5: analysis building ATT/DPT from the meta
+- [x] WAL record set per D4 (incl. FPI and checkpoint records)
+- [x] Meta page: format, update points, double-write/torn-write safety
+- [x] Checkpoint implementation with FPI; log truncation after checkpoint
+- [x] ARIES recovery per D5: analysis building ATT/DPT from the meta
       page + the retained log tail only; redo; undo with CLR
-- [ ] Restart tests: graceful, crash, crash during recovery, torn meta
+- [x] Restart tests: graceful, crash, crash during recovery, torn meta
 
 ## Phase 2 — MVCC + 2PL + deadlock detection
 

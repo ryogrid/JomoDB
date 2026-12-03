@@ -28,6 +28,7 @@
 #include "core/db_inner.hpp"
 #include "jomodb/jomodb.hpp"
 #include "storage/page.hpp"
+#include "tree/page_change_sink.hpp"
 
 namespace jomodb {
 
@@ -58,19 +59,19 @@ class Tree {
     std::expected<Lookup, ErrorState> lookup(std::string_view key);
 
     // Inserts or overwrites (03 section 5). Every page the
-    // operation dirties is stamped with `stamp` as its page LSN
-    // (never lowered: a page keeps the newest stamp whose change
-    // it carries), so the buffer pool's WAL rule can order the
-    // write-back after the corresponding log record (05 section 3,
-    // step 4). The stamp is the record's END offset (its LSN +
-    // its length): flush_up_to is byte-prefix (05 section 4), so
-    // only an end offset makes flush_up_to(page LSN) cover the
-    // record itself. The transaction-less caller passes 0.
+    // operation modifies is reported to `sink` together with its
+    // before-image, still under the page's write latch; the sink
+    // appends the physiological WAL record and stamps the page
+    // with the record's LSN (design-mvcc/03 section 2.3). The
+    // per-operation value limit of 02 section 5 is checked against
+    // the leaf the key lands in, as before.
     std::expected<void, ErrorState> put(std::string_view key,
-                     std::span<const std::byte> value, Lsn stamp = 0);
+                     std::span<const std::byte> value,
+                     PageChangeSink& sink);
     // Removes `key`; Error::NotFound if it did not exist. No merge,
-    // no redistribution (03 section 7). `stamp` is as in put().
-    std::expected<void, ErrorState> erase(std::string_view key, Lsn stamp = 0);
+    // no redistribution (03 section 7). Reporting as in put().
+    std::expected<void, ErrorState> erase(std::string_view key,
+                                          PageChangeSink& sink);
 
     struct Entry {
         std::string key;
@@ -126,9 +127,12 @@ class Tree {
     // merged cell sequence `merged` (its current cells plus the
     // triggering cell, in key order), then posts the separator.
     // `leaf` is consumed (both split pages are unlatched before the
-    // posting re-descent begins).
+    // posting re-descent begins). `leaf_before` is the leaf's
+    // before-image, snapshotted by put() before any modification.
     std::expected<void, ErrorState> split_leaf(PageGuard leaf,
-                            const std::vector<LeafData>& merged, Lsn stamp);
+                            const std::vector<LeafData>& merged,
+                            const PageImage& leaf_before,
+                            PageChangeSink& sink);
     // The multi-page form of split_leaf, used when no two-way
     // split position fits: `merged` is partitioned into the groups
     // delimited by `starts` (group g = merged[starts[g],
@@ -138,14 +142,17 @@ class Tree {
                                   const std::vector<LeafData>& merged,
                                   const std::vector<std::size_t>& starts,
                                   const std::vector<std::byte>& old_high,
-                                  PageId old_right, Lsn stamp);
+                                  PageId old_right, const PageImage& leaf_before,
+                                  PageChangeSink& sink);
     // Splits the write-latched internal node `node` at `level` so
     // that it holds the merged separator sequence `merged`, then
-    // posts the separator that moves up.
+    // posts the separator that moves up. `node_before` is the
+    // node's before-image from post_separator().
     std::expected<void, ErrorState> split_internal(PageGuard node,
                                 const std::vector<SepData>& merged,
                                 PageId leftmost_child, std::uint16_t level,
-                                Lsn stamp);
+                                const PageImage& node_before,
+                                PageChangeSink& sink);
     // The multi-page form of split_internal: `starts` delimits
     // separator groups as in the partition function (group g =
     // merged[starts[g], starts[g + 1] - 1); the separator at
@@ -156,21 +163,25 @@ class Tree {
                                       std::uint16_t level,
                                       const std::vector<std::size_t>& starts,
                                       const std::vector<std::byte>& old_high,
-                                      PageId old_right, Lsn stamp);
+                                      PageId old_right,
+                                      const PageImage& node_before,
+                                      PageChangeSink& sink);
     // Posts the separator (split_key -> new_page) for the node
     // `split_page` that split at `split_level` (03 section 5,
     // step 4): by root installation if that node is still the root,
     // otherwise by a coupled re-descent to its parent.
     std::expected<void, ErrorState> post_separator(std::vector<std::byte> split_key,
                                 PageId new_page, PageId split_page,
-                                std::uint16_t split_level, Lsn stamp);
+                                std::uint16_t split_level,
+                                PageChangeSink& sink);
     // Prepares a new root above `split_page` and installs it via
     // the root latch. Returns ok(true) if installed, ok(false) if
     // the root changed meanwhile (the prepared page is then
     // unreachable, exactly as 03 section 5 prescribes).
     std::expected<bool, ErrorState> install_root(const std::vector<std::byte>& split_key,
                               PageId new_page, PageId split_page,
-                              std::uint16_t split_level, Lsn stamp);
+                              std::uint16_t split_level,
+                              PageChangeSink& sink);
 
     DbInner& inner_;
 };
